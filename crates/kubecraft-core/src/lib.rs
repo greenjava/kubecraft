@@ -6,6 +6,7 @@
 pub mod config;
 pub mod error;
 pub mod pods;
+pub mod resources;
 pub mod session;
 pub mod store;
 
@@ -14,5 +15,9 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use pods::{PodRow, list_pods};
+pub use resources::{
+    ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone, fetch_resources,
+    fetch_resources_from, list_resources, resource_def, resource_supported,
+};
 pub use session::{fetch_pods, fetch_pods_from};
 pub use store::KubeconfigStore;

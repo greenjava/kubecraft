@@ -11,7 +11,10 @@ use egui::{
     Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
-use kubecraft_core::{ContextInfo, KubeconfigStore, PodRow};
+use kubecraft_core::{
+    ContextInfo, KubeconfigStore, PodRow, ResourceDef, ResourceList, ResourceRow, Tone,
+    resource_def,
+};
 
 use crate::nav::{Page, section_for_page, sections};
 use crate::theme::{self, Palette};
@@ -48,6 +51,16 @@ enum WorkerEvent {
         context: ActiveContext,
         message: String,
     },
+    ResourcesLoaded {
+        context: ActiveContext,
+        title_key: &'static str,
+        list: ResourceList,
+    },
+    ResourcesFailed {
+        context: ActiveContext,
+        title_key: &'static str,
+        message: String,
+    },
 }
 
 enum LoadState {
@@ -56,6 +69,15 @@ enum LoadState {
     Ready(Vec<PodRow>),
     Failed(String),
 }
+
+enum ResourceLoad {
+    Idle,
+    Loading,
+    Ready(ResourceList),
+    Failed(String),
+}
+
+type ResourceKey = (Option<String>, String);
 
 /// Where a context came from: the user's kubeconfig (`--kubeconfig` or `$KUBECONFIG`
 /// and `~/.kube/config`) or one of the custom kubeconfigs stored by the app.
@@ -136,9 +158,14 @@ pub struct KubecraftApp {
     dark: bool,
     cluster_menu_open: bool,
     dock: DockState,
+    back_stack: Vec<Page>,
+    forward_stack: Vec<Page>,
     add_yaml: String,
     add_contexts: Vec<String>,
     add_error: Option<String>,
+    resource_key: Option<&'static str>,
+    resource_load: ResourceLoad,
+    selected_resource: Option<ResourceKey>,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -189,9 +216,14 @@ impl KubecraftApp {
             dark: options.dark,
             cluster_menu_open: false,
             dock: DockState::default(),
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
             add_yaml: String::new(),
             add_contexts: Vec::new(),
             add_error: None,
+            resource_key: None,
+            resource_load: ResourceLoad::Idle,
+            selected_resource: None,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -298,8 +330,13 @@ impl KubecraftApp {
         let previous = self.selected.clone();
         self.reload_inventory();
         if self.selected != previous {
+            self.back_stack.clear();
+            self.forward_stack.clear();
             self.connection = LoadState::Idle;
             self.selected_pod = None;
+            self.selected_resource = None;
+            self.resource_key = None;
+            self.resource_load = ResourceLoad::Idle;
             self.namespace_filter = None;
             if self.selected.is_some() {
                 self.start_load(ctx);
@@ -351,8 +388,13 @@ impl KubecraftApp {
             return;
         }
         self.selected = Some(active);
+        self.back_stack.clear();
+        self.forward_stack.clear();
         self.connection = LoadState::Idle;
         self.selected_pod = None;
+        self.selected_resource = None;
+        self.resource_key = None;
+        self.resource_load = ResourceLoad::Idle;
         self.namespace_filter = None;
         self.pod_filter.clear();
         self.page = Page::Overview;
@@ -417,19 +459,130 @@ impl KubecraftApp {
                         self.selected_pod = None;
                     }
                 }
+                WorkerEvent::ResourcesLoaded {
+                    context,
+                    title_key,
+                    list,
+                } => {
+                    if self.selected.as_ref() == Some(&context)
+                        && self.resource_key == Some(title_key)
+                    {
+                        if let Some((namespace, name)) = &self.selected_resource
+                            && !list
+                                .rows
+                                .iter()
+                                .any(|row| &row.namespace == namespace && &row.name == name)
+                        {
+                            self.selected_resource = None;
+                        }
+                        self.resource_load = ResourceLoad::Ready(list);
+                    }
+                }
+                WorkerEvent::ResourcesFailed {
+                    context,
+                    title_key,
+                    message,
+                } => {
+                    if self.selected.as_ref() == Some(&context)
+                        && self.resource_key == Some(title_key)
+                    {
+                        self.resource_load = ResourceLoad::Failed(message);
+                        self.selected_resource = None;
+                    }
+                }
             }
         }
     }
 
-    fn open_page(&mut self, page: Page) {
+    fn start_resource_load(&mut self, ctx: &egui::Context, title_key: &'static str) {
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.resource_key = Some(title_key);
+        self.resource_load = ResourceLoad::Loading;
+        self.selected_resource = None;
+        runtime.spawn(async move {
+            let result = match &active.source {
+                ContextSource::Default => {
+                    kubecraft_core::fetch_resources(&active.name, title_key).await
+                }
+                ContextSource::File(path) => {
+                    kubecraft_core::fetch_resources_from(path, &active.name, title_key).await
+                }
+            };
+            let event = match result {
+                Ok(list) => WorkerEvent::ResourcesLoaded {
+                    context: active,
+                    title_key,
+                    list,
+                },
+                Err(error) => WorkerEvent::ResourcesFailed {
+                    context: active,
+                    title_key,
+                    message: error.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+            repaint.request_repaint();
+        });
+    }
+
+    fn ensure_resource_load(&mut self, ctx: &egui::Context) {
+        let Page::Resource(title_key) = self.page else {
+            return;
+        };
+        if title_key == "nav-pods"
+            || !kubecraft_core::resource_supported(title_key)
+            || self.selected.is_none()
+        {
+            return;
+        }
+        if self.resource_key != Some(title_key) || matches!(self.resource_load, ResourceLoad::Idle)
+        {
+            self.start_resource_load(ctx, title_key);
+        }
+    }
+
+    fn set_page(&mut self, page: Page) {
         if self.page != page {
             self.selected_pod = None;
+            self.selected_resource = None;
+            self.resource_key = None;
+            self.resource_load = ResourceLoad::Idle;
+            self.pod_filter.clear();
         }
         self.page = page;
         if let Some(section) = section_for_page(page) {
             self.expanded.insert(section.to_owned());
         }
         self.cluster_menu_open = false;
+    }
+
+    fn open_page(&mut self, page: Page) {
+        if self.page != page {
+            self.back_stack.push(self.page);
+            self.forward_stack.clear();
+        }
+        self.set_page(page);
+    }
+
+    fn go_back(&mut self) {
+        if let Some(previous) = self.back_stack.pop() {
+            self.forward_stack.push(self.page);
+            self.set_page(previous);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(next) = self.forward_stack.pop() {
+            self.back_stack.push(self.page);
+            self.set_page(next);
+        }
     }
 
     fn selected_context(&self) -> Option<&ContextInfo> {
@@ -444,6 +597,8 @@ impl KubecraftApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut navigate = None;
+        let mut go_back = false;
+        let mut go_forward = false;
         let mut toggle_theme = false;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -459,8 +614,30 @@ impl KubecraftApp {
             {
                 navigate = Some(Page::Welcome);
             }
-            let _ = icon_button(ui, p, ph::ARROW_LEFT, &t("back-tooltip"), false, false);
-            let _ = icon_button(ui, p, ph::ARROW_RIGHT, &t("forward-tooltip"), false, false);
+            if icon_button(
+                ui,
+                p,
+                ph::ARROW_LEFT,
+                &t("back-tooltip"),
+                !self.back_stack.is_empty(),
+                false,
+            )
+            .clicked()
+            {
+                go_back = true;
+            }
+            if icon_button(
+                ui,
+                p,
+                ph::ARROW_RIGHT,
+                &t("forward-tooltip"),
+                !self.forward_stack.is_empty(),
+                false,
+            )
+            .clicked()
+            {
+                go_forward = true;
+            }
             if let Some(error) = &self.runtime_error {
                 ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
             }
@@ -479,6 +656,10 @@ impl KubecraftApp {
         });
         if let Some(page) = navigate {
             self.open_page(page);
+        } else if go_back {
+            self.go_back();
+        } else if go_forward {
+            self.go_forward();
         }
         if toggle_theme {
             self.dark = !self.dark;
@@ -708,6 +889,9 @@ impl KubecraftApp {
             Page::Overview => self.overview_ui(ui, p),
             Page::AddCluster => self.add_cluster_ui(ui, p),
             Page::Resource("nav-pods") => self.pods_page_ui(ui, p),
+            Page::Resource(title_key) if kubecraft_core::resource_supported(title_key) => {
+                self.resource_page_ui(ui, p, title_key)
+            }
             Page::Resource(title_key) => self.placeholder_ui(ui, p, title_key),
         }
     }
@@ -1020,6 +1204,7 @@ impl KubecraftApp {
 
     fn pods_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut start = false;
+        let mut refresh = false;
         Frame::new()
             .fill(p.main_bg)
             .inner_margin(Margin::same(16))
@@ -1030,7 +1215,9 @@ impl KubecraftApp {
                     .inner_margin(Margin::same(0))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        self.pods_toolbar(ui, p);
+                        if self.resource_toolbar(ui, p) {
+                            refresh = true;
+                        }
 
                         let failure = match &self.connection {
                             LoadState::Failed(message) => Some(message.clone()),
@@ -1084,40 +1271,57 @@ impl KubecraftApp {
                         }
                     });
             });
-        if start {
+        if start || refresh {
             self.start_load(ui.ctx());
         }
     }
 
-    fn pods_toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn resource_toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let namespaces = self.available_namespaces();
-        let count = match &self.connection {
-            LoadState::Ready(pods) => {
-                filtered_pods(pods, self.namespace_filter.as_deref(), &self.pod_filter).len()
-            }
-            _ => 0,
+        let namespaced = page_is_namespaced(self.page);
+        let namespace_filter = if namespaced {
+            self.namespace_filter.as_deref()
+        } else {
+            None
         };
+        let count = match self.page {
+            Page::Resource("nav-pods") => match &self.connection {
+                LoadState::Ready(pods) => {
+                    filtered_pods(pods, namespace_filter, &self.pod_filter).len()
+                }
+                _ => 0,
+            },
+            _ => match &self.resource_load {
+                ResourceLoad::Ready(list) => {
+                    filtered_resources(&list.rows, namespace_filter, &self.pod_filter).len()
+                }
+                _ => 0,
+            },
+        };
+        let mut refresh = false;
         Frame::new()
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let current = self
-                        .namespace_filter
-                        .clone()
-                        .unwrap_or_else(|| t("all-namespaces"));
-                    ui.menu_button(format!("{current}  {}", ph::CARET_DOWN), |ui| {
-                        ui.set_min_width(200.0);
-                        if ui.button(t("all-namespaces")).clicked() {
-                            self.namespace_filter = None;
-                            ui.close();
-                        }
-                        for namespace in &namespaces {
-                            if ui.button(namespace).clicked() {
-                                self.namespace_filter = Some(namespace.clone());
+                    if namespaced {
+                        let current = self
+                            .namespace_filter
+                            .clone()
+                            .unwrap_or_else(|| t("all-namespaces"));
+                        ui.menu_button(format!("{current}  {}", ph::CARET_DOWN), |ui| {
+                            ui.set_min_width(200.0);
+                            if ui.button(t("all-namespaces")).clicked() {
+                                self.namespace_filter = None;
                                 ui.close();
                             }
-                        }
-                    });
+                            for namespace in &namespaces {
+                                if ui.button(namespace).clicked() {
+                                    self.namespace_filter = Some(namespace.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         Frame::new()
                             .fill(p.input_bg)
@@ -1135,10 +1339,15 @@ impl KubecraftApp {
                                         egui::TextEdit::singleline(&mut self.pod_filter)
                                             .frame(Frame::NONE)
                                             .desired_width(220.0)
-                                            .hint_text(t("search-pods-placeholder")),
+                                            .hint_text(t("search-resource-placeholder")),
                                     );
                                 });
                             });
+                        if icon_button(ui, p, ph::ARROW_CLOCKWISE, &t("refresh-pods"), true, false)
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
                         ui.label(
                             RichText::new(format!("{count} {}", t("items-label")))
                                 .size(12.0)
@@ -1147,6 +1356,7 @@ impl KubecraftApp {
                     });
                 });
             });
+        refresh
     }
 
     fn available_namespaces(&self) -> Vec<String> {
@@ -1157,6 +1367,192 @@ impl KubecraftApp {
         namespaces.sort();
         namespaces.dedup();
         namespaces
+    }
+
+    fn resource_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette, title_key: &'static str) {
+        let mut refresh = false;
+        let mut retry = false;
+        Frame::new()
+            .fill(p.main_bg)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(3.0)
+                    .inner_margin(Margin::same(0))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        if self.resource_toolbar(ui, p) {
+                            refresh = true;
+                        }
+                        let failure = match &self.resource_load {
+                            ResourceLoad::Failed(message) => Some(message.clone()),
+                            _ => None,
+                        };
+                        if let Some(message) = failure {
+                            Frame::new().inner_margin(16).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(t("error-title"))
+                                        .strong()
+                                        .color(p.color_soft_error),
+                                );
+                                ui.label(RichText::new(message).color(p.text_primary));
+                                ui.add_space(8.0);
+                                if ui.button(t("retry")).clicked() {
+                                    retry = true;
+                                }
+                            });
+                        } else if matches!(self.resource_load, ResourceLoad::Loading) {
+                            Frame::new().inner_margin(32).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(t("loading-pods")).color(p.text_primary),
+                                    );
+                                });
+                            });
+                        } else if matches!(self.resource_load, ResourceLoad::Idle) {
+                            Frame::new().inner_margin(32).show(ui, |ui| {
+                                ui.spinner();
+                            });
+                        } else {
+                            let clicked = {
+                                let ResourceLoad::Ready(list) = &self.resource_load else {
+                                    return;
+                                };
+                                let Some(def) = resource_def(title_key) else {
+                                    return;
+                                };
+                                let namespace_filter = if def.namespaced {
+                                    self.namespace_filter.as_deref()
+                                } else {
+                                    None
+                                };
+                                let filtered = filtered_resources(
+                                    &list.rows,
+                                    namespace_filter,
+                                    &self.pod_filter,
+                                );
+                                resources_table(
+                                    ui,
+                                    p,
+                                    &def,
+                                    &filtered,
+                                    self.selected_resource.as_ref(),
+                                )
+                            };
+                            if clicked.is_some() {
+                                self.selected_resource = clicked;
+                            }
+                        }
+                    });
+            });
+        if refresh || retry {
+            self.start_resource_load(ui.ctx(), title_key);
+        }
+    }
+
+    fn resource_details(&mut self, ui: &mut egui::Ui, p: &Palette, title_key: &'static str) {
+        let Some(selected) = self.selected_resource.clone() else {
+            return;
+        };
+        let Some(def) = resource_def(title_key) else {
+            return;
+        };
+        let row = match &self.resource_load {
+            ResourceLoad::Ready(list) => list
+                .rows
+                .iter()
+                .find(|row| row.namespace == selected.0 && row.name == selected.1)
+                .cloned(),
+            _ => None,
+        };
+        let mut close = false;
+        Frame::new()
+            .fill(p.content_bg)
+            .inner_margin(Margin::same(0))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ph::CUBE).size(20.0).color(p.primary));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(selected.1.as_str())
+                                        .strong()
+                                        .color(p.text_accent),
+                                );
+                                ui.label(
+                                    RichText::new(t(title_key)).size(11.0).color(p.text_primary),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(ph::X).size(16.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text(t("close-details"))
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+                Frame::new()
+                    .fill(p.layout_tabs_bg)
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t("pod-details"))
+                                .size(13.0)
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                    });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+                        let Some(row) = &row else {
+                            ui.label(RichText::new(t("no-value")).color(p.text_primary));
+                            return;
+                        };
+                        let name_label = t("pod-name");
+                        let namespace_label = t("pod-namespace");
+                        let age_label = t("pod-created-label");
+                        let namespace_value =
+                            row.namespace.clone().unwrap_or_else(|| t("no-value"));
+                        let metadata = [
+                            (name_label.as_str(), row.name.clone(), None),
+                            (namespace_label.as_str(), namespace_value, None),
+                            (age_label.as_str(), row.age.clone(), None),
+                        ];
+                        detail_section(ui, p, &t("pod-details-metadata"), &metadata);
+                        ui.add_space(16.0);
+                        if !def.columns.is_empty() {
+                            let labels: Vec<String> =
+                                def.columns.iter().map(|key| t(key)).collect();
+                            let cells: Vec<(&str, String, Option<Color32>)> = labels
+                                .iter()
+                                .zip(&row.cells)
+                                .map(|(label, cell)| {
+                                    (
+                                        label.as_str(),
+                                        cell.text.clone(),
+                                        Some(tone_color(p, cell.tone)),
+                                    )
+                                })
+                                .collect();
+                            detail_section(ui, p, &t("pod-details"), &cells);
+                        }
+                    });
+                });
+            });
+        if close {
+            self.selected_resource = None;
+        }
     }
 
     fn placeholder_ui(&mut self, ui: &mut egui::Ui, p: &Palette, title_key: &str) {
@@ -1393,6 +1789,8 @@ impl KubecraftApp {
             _ => None,
         };
         let mut close = false;
+        let mut open_logs = false;
+        let mut open_terminal = false;
         Frame::new()
             .fill(p.content_bg)
             .inner_margin(Margin::same(0))
@@ -1426,16 +1824,23 @@ impl KubecraftApp {
                                 {
                                     close = true;
                                 }
-                                ui.label(
-                                    RichText::new(t("logs-action"))
-                                        .size(12.0)
-                                        .color(p.color_info),
-                                );
-                                ui.label(
-                                    RichText::new(t("edit-resource"))
-                                        .size(12.0)
-                                        .color(p.color_info),
-                                );
+                                if icon_button(
+                                    ui,
+                                    p,
+                                    ph::TERMINAL_WINDOW,
+                                    &t("terminal-action"),
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    open_terminal = true;
+                                }
+                                if icon_button(ui, p, ph::LIST, &t("logs-action"), true, false)
+                                    .clicked()
+                                {
+                                    open_logs = true;
+                                }
                             });
                         });
                     });
@@ -1496,6 +1901,12 @@ impl KubecraftApp {
             });
         if close {
             self.selected_pod = None;
+        }
+        if open_logs {
+            self.open_dock_tab(DockKind::Logs);
+        }
+        if open_terminal {
+            self.open_dock_tab(DockKind::Terminal);
         }
     }
 
@@ -1623,6 +2034,7 @@ impl eframe::App for KubecraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_kubeconfig_changes(ui.ctx());
         self.drain_events();
+        self.ensure_resource_load(ui.ctx());
         let p = Palette::of(self.dark);
         let status_fill = if matches!(self.connection, LoadState::Failed(_)) {
             p.color_error
@@ -1678,9 +2090,16 @@ impl eframe::App for KubecraftApp {
             )
             .show(ui, |ui| self.dock_ui(ui, &p));
 
-        let details_open = self.page == Page::Resource("nav-pods") && self.selected_pod.is_some();
-        if details_open {
-            egui::Panel::right("pod-details")
+        let generic_key = match self.page {
+            Page::Resource(key) if key != "nav-pods" && kubecraft_core::resource_supported(key) => {
+                Some(key)
+            }
+            _ => None,
+        };
+        let pods_details = self.page == Page::Resource("nav-pods") && self.selected_pod.is_some();
+        let generic_details = generic_key.is_some() && self.selected_resource.is_some();
+        if pods_details || generic_details {
+            egui::Panel::right("details")
                 .resizable(true)
                 .default_size(380.0)
                 .min_size(280.0)
@@ -1690,7 +2109,13 @@ impl eframe::App for KubecraftApp {
                         .fill(p.content_bg)
                         .inner_margin(Margin::same(0)),
                 )
-                .show(ui, |ui| self.details(ui, &p));
+                .show(ui, |ui| {
+                    if pods_details {
+                        self.details(ui, &p);
+                    } else if let Some(key) = generic_key {
+                        self.resource_details(ui, &p, key);
+                    }
+                });
         }
 
         egui::CentralPanel::default()
@@ -2092,6 +2517,195 @@ fn card(ui: &mut egui::Ui, p: &Palette, width: f32, title: &str, add: impl FnOnc
     });
 }
 
+fn page_is_namespaced(page: Page) -> bool {
+    match page {
+        Page::Resource("nav-pods") => true,
+        Page::Resource(key) => resource_def(key).is_some_and(|def| def.namespaced),
+        _ => true,
+    }
+}
+
+fn tone_color(p: &Palette, tone: Tone) -> Color32 {
+    match tone {
+        Tone::Normal => p.text_accent,
+        Tone::Muted => p.text_primary,
+        Tone::Success => p.color_success,
+        Tone::Warning => p.color_warning,
+        Tone::Error => p.color_error,
+    }
+}
+
+fn filtered_resources<'a>(
+    rows: &'a [ResourceRow],
+    namespace: Option<&str>,
+    filter: &str,
+) -> Vec<&'a ResourceRow> {
+    let query = filter.trim().to_lowercase();
+    rows.iter()
+        .filter(|row| namespace.is_none_or(|wanted| row.namespace.as_deref() == Some(wanted)))
+        .filter(|row| {
+            query.is_empty()
+                || row.name.to_lowercase().contains(&query)
+                || row
+                    .namespace
+                    .as_ref()
+                    .is_some_and(|namespace| namespace.to_lowercase().contains(&query))
+                || row.age.to_lowercase().contains(&query)
+                || row
+                    .cells
+                    .iter()
+                    .any(|cell| cell.text.to_lowercase().contains(&query))
+        })
+        .collect()
+}
+
+fn column_width(key: &str) -> f32 {
+    match key {
+        "col-roles" | "col-hosts" | "col-address" | "col-volume" | "col-claim" | "col-object"
+        | "col-access-modes" | "col-external-ip" | "col-ports" | "col-reference"
+        | "col-holders" | "col-addresses" | "col-policy-types" | "col-reclaim-policy"
+        | "col-storage-class" | "col-provisioner" | "col-schedule" => 160.0,
+        "col-status" => 120.0,
+        "col-reason" => 150.0,
+        "col-message" => 260.0,
+        _ => 100.0,
+    }
+}
+
+fn resources_table(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    def: &ResourceDef,
+    rows: &[&ResourceRow],
+    selected: Option<&ResourceKey>,
+) -> Option<ResourceKey> {
+    const PAD: f32 = 16.0;
+    let mut other: Vec<(&'static str, f32)> = Vec::new();
+    if def.namespaced {
+        other.push(("col-namespace", 150.0));
+    }
+    for key in def.columns {
+        other.push((*key, column_width(key)));
+    }
+    other.push(("col-age", 70.0));
+    let fixed: f32 = other.iter().map(|(_, width)| *width).sum();
+    let table_width = ui.available_width().max(PAD * 2.0 + 180.0 + fixed);
+    let name_width = (table_width - PAD * 2.0 - fixed).max(180.0);
+
+    let mut clicked = None;
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(table_width);
+            ui.set_max_width(table_width);
+
+            let headings: Vec<String> = std::iter::once(t("col-name"))
+                .chain(other.iter().map(|(key, _)| t(key)))
+                .collect();
+            let widths: Vec<f32> = std::iter::once(name_width)
+                .chain(other.iter().map(|(_, width)| *width))
+                .collect();
+            let (header_rect, _) = ui.allocate_exact_size(vec2(table_width, 32.0), Sense::hover());
+            ui.painter()
+                .rect_filled(header_rect, 0.0, p.table_header_bg);
+            {
+                let mut x = header_rect.left() + PAD;
+                for (heading, width) in headings.iter().zip(&widths) {
+                    let cell = Rect::from_min_size(
+                        pos2(x, header_rect.top()),
+                        vec2(*width, header_rect.height()),
+                    );
+                    draw_cell(
+                        ui,
+                        header_rect,
+                        cell,
+                        heading,
+                        p.table_header_color,
+                        13.0,
+                        Align2::LEFT_CENTER,
+                    );
+                    x += width;
+                }
+            }
+
+            if rows.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered_justified(|ui| {
+                    ui.label(RichText::new(t("no-resources")).color(p.text_primary));
+                });
+                return;
+            }
+
+            for (index, row) in rows.iter().enumerate() {
+                let is_selected = selected.is_some_and(|(namespace, name)| {
+                    namespace == &row.namespace && name == &row.name
+                });
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(table_width, 32.0), Sense::click());
+                let bg = if is_selected || response.hovered() {
+                    p.table_selected
+                } else if index % 2 == 1 {
+                    p.table_stripe
+                } else {
+                    p.content_bg
+                };
+                ui.painter().rect_filled(rect, 0.0, bg);
+                if is_selected {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.left_top(), vec2(4.0, rect.height())),
+                        0.0,
+                        p.primary,
+                    );
+                }
+                let name_color = if is_selected {
+                    p.table_header_color
+                } else {
+                    p.text_accent
+                };
+                let mut x = rect.left() + PAD;
+                let mut column = 0;
+                let mut draw = |text: &str, color: Color32, width: f32| {
+                    let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
+                    draw_cell(ui, rect, cell, text, color, 13.0, Align2::LEFT_CENTER);
+                    x += width;
+                };
+                draw(&row.name, name_color, widths[column]);
+                column += 1;
+                if def.namespaced {
+                    draw(
+                        row.namespace.as_deref().unwrap_or("—"),
+                        if is_selected {
+                            p.table_header_color
+                        } else {
+                            p.text_primary
+                        },
+                        widths[column],
+                    );
+                    column += 1;
+                }
+                for (cell_index, _) in def.columns.iter().enumerate() {
+                    if let Some(cell) = row.cells.get(cell_index) {
+                        draw(&cell.text, tone_color(p, cell.tone), widths[column]);
+                    }
+                    column += 1;
+                }
+                draw(
+                    &row.age,
+                    if is_selected {
+                        p.table_header_color
+                    } else {
+                        p.text_primary
+                    },
+                    widths[column],
+                );
+                if response.clicked() {
+                    clicked = Some((row.namespace.clone(), row.name.clone()));
+                }
+            }
+        });
+    clicked
+}
+
 fn filtered_pods<'a>(pods: &'a [PodRow], namespace: Option<&str>, filter: &str) -> Vec<&'a PodRow> {
     let query = filter.trim().to_lowercase();
     pods.iter()
@@ -2386,5 +3000,42 @@ mod tests {
         assert_eq!(initials("prod"), "PR");
         assert_eq!(initials("prod-eu-west"), "PE");
         assert_eq!(initials(""), "?");
+    }
+
+    fn resource_row(name: &str, namespace: Option<&str>, cell: &str) -> ResourceRow {
+        ResourceRow {
+            name: name.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            age: "3d".to_owned(),
+            cells: vec![kubecraft_core::ResourceCell {
+                text: cell.to_owned(),
+                tone: Tone::Normal,
+            }],
+            raw: Default::default(),
+        }
+    }
+
+    #[test]
+    fn resource_filter_matches_name_namespace_and_cells() {
+        let rows = vec![
+            resource_row("api", Some("payments"), "2/2"),
+            resource_row("worker", Some("batch"), "0/1"),
+        ];
+        assert_eq!(filtered_resources(&rows, None, "api").len(), 1);
+        assert_eq!(filtered_resources(&rows, None, "payments").len(), 1);
+        assert_eq!(filtered_resources(&rows, None, "0/1").len(), 1);
+        assert_eq!(filtered_resources(&rows, Some("batch"), "").len(), 1);
+        assert_eq!(
+            filtered_resources(&rows, Some("payments"), "worker").len(),
+            0
+        );
+    }
+
+    #[test]
+    fn cluster_scoped_pages_ignore_namespace_filtering() {
+        assert!(!page_is_namespaced(Page::Resource("nav-nodes")));
+        assert!(!page_is_namespaced(Page::Resource("nav-namespaces")));
+        assert!(page_is_namespaced(Page::Resource("nav-deployments")));
+        assert!(page_is_namespaced(Page::Resource("nav-pods")));
     }
 }

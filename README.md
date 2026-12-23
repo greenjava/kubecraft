@@ -51,9 +51,22 @@ The window follows the Freelens workspace layout in native egui:
 The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primary,
 `#36393e` sidebar, `#1e2124` main background, `#262b2f` content panels).
 
+## Supported resource pages
+
+Pods plus a generic browser for built-in Kubernetes kinds: Nodes, Namespaces,
+Deployments, Daemon Sets, Stateful Sets, Replica Sets, Replication Controllers, Jobs,
+Cron Jobs, Config Maps, Secrets (type and key count only), Resource Quotas, Limit Ranges,
+Horizontal/Vertical Pod Autoscalers, Pod Disruption Budgets, Priority Classes, Runtime
+Classes, Leases, Services, Endpoints, Endpoint Slices, Ingresses, Ingress Classes,
+Network Policies, Persistent Volumes, Persistent Volume Claims, Storage Classes, Volume
+Attachments, Events and Custom Resource Definitions. Each page has the shared namespace
+filter (for namespaced kinds), text filter, refresh action, per-kind columns and a
+details drawer. Helm, Favorites, Workloads Overview and User Management remain
+placeholders for later milestones.
+
 ## Status
 
-Milestone 1: Freelens-style application shell, kubeconfig context inventory, cluster
-connection, overview, pod listing with details drawer. Resource browser for other
-kinds, actions, terminal, port-forward and the WebAssembly extension host come next.
-See `docs/ARCHITECTURE.md`.
+Milestone 2: Freelens-style workspace, kubeconfig sources and file picker/paste flow,
+context switching and navigation history, generic resource browser with details drawer,
+pod details with dock shortcuts. Live watches, actions, real logs/terminal and the
+WebAssembly extension host come next. See `docs/ARCHITECTURE.md`.

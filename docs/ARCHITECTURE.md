@@ -19,6 +19,15 @@ with context header and category tree, main resource area, right details drawer,
 dock and teal status bar. Icons come from Phosphor; colours come from `theme::Palette`,
 which carries the Freelens dark and light theme tokens.
 
+## Resource browser
+
+`kubecraft-core::resources` maps sidebar page keys to `ResourceDef` values containing the
+group, version, kind, plural, scope, localized column keys and a cell extractor over the
+raw JSON object. Lists use dynamic Kubernetes APIs (`Api::dynamic`), so adding a kind is
+one definition and its extractor. Pods keep a typed model for their dedicated table.
+Cells carry a semantic `Tone` for status colours. Secret cells expose only type and key
+count, never values.
+
 ## Kubeconfig sources
 
 The main inventory comes from `--kubeconfig`, `$KUBECONFIG` (multiple files are merged by
