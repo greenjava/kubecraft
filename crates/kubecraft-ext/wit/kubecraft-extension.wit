@@ -1,0 +1,82 @@
+package kubecraft:extension@0.1.0;
+
+/// Shared value types of the Kubecraft extension contract.
+interface types {
+    enum log-level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// Identifies one Kubernetes object without carrying its body.
+    record resource-ref {
+        api-version: string,
+        kind: string,
+        namespace: option<string>,
+        name: string,
+    }
+
+    /// A read request the host authorises against the extension's manifest capabilities.
+    record list-request {
+        api-version: string,
+        kind: string,
+        namespace: option<string>,
+        label-selector: option<string>,
+    }
+
+    /// A command the extension contributes to menus and the command palette.
+    record command {
+        id: string,
+        title: string,
+        description: option<string>,
+    }
+
+    record ui-column {
+        title: string,
+        width: option<u32>,
+    }
+
+    record ui-table {
+        columns: list<ui-column>,
+        rows: list<list<string>>,
+    }
+
+    /// Declarative view nodes rendered by the host with the active theme.
+    variant ui-node {
+        heading(string),
+        text(string),
+        badge(string),
+        table(ui-table),
+        button(string),
+    }
+}
+
+/// Services the host exposes to an extension.
+interface host {
+    use types.{list-request, log-level, resource-ref};
+
+    /// Lists object references the manifest permits reading.
+    read-resources: func(request: list-request) -> result<list<resource-ref>, string>;
+    /// Namespaces visible to the extension.
+    list-namespaces: func() -> result<list<string>, string>;
+    /// Writes one line to the host's extension log.
+    log: func(level: log-level, message: string);
+}
+
+/// Entry points an extension exports.
+interface extension {
+    use types.{command, ui-node};
+
+    /// Commands contributed to the host.
+    list-commands: func() -> list<command>;
+    /// Builds the declarative view of a command.
+    render-command: func(id: string) -> result<list<ui-node>, string>;
+    /// Runs a button action in a previously rendered view.
+    handle-action: func(id: string) -> result<_, string>;
+}
+
+world kubecraft-extension {
+    import host;
+    export extension;
+}

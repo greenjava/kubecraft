@@ -1,0 +1,30 @@
+[workspace]
+members = [
+  "crates/kubecraft",
+  "crates/kubecraft-core",
+  "crates/kubecraft-ext",
+  "crates/kubecraft-l10n",
+]
+default-members = [
+  "crates/kubecraft",
+  "crates/kubecraft-core",
+  "crates/kubecraft-ext",
+  "crates/kubecraft-l10n",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,43 @@
+# Kubecraft architecture
+
+Kubecraft separates the headless Kubernetes back end from the immediate-mode UI so every
+feature can be tested and automated without a window.
+
+## Crates
+
+| Crate | Responsibility |
+| --- | --- |
+| `kubecraft-core` | Kubeconfig inventory, client sessions, resource queries, later watches and actions. No egui dependency. |
+| `kubecraft` | egui/eframe application: window, theme, context browser, resource views, worker bridge. |
+| `kubecraft-l10n` | Fluent message catalogs and lookup. English in `locales/en` is the source language. |
+| `kubecraft-ext` | Extension manifest types and validation, and the component-model WIT contract for extensions. |
+
+## UI layout
+
+The window mirrors the Freelens layout and palette: top navigation bar, cluster sidebar
+with context header and category tree, main resource area, right details drawer, bottom
+dock and teal status bar. Icons come from Phosphor; colours come from `theme::Palette`,
+which carries the Freelens dark and light theme tokens.
+
+## Threading
+
+The UI thread never performs network I/O. A Tokio multi-threaded runtime owned by the
+application runs connection and query tasks. Tasks send plain result values back over a
+channel; the egui context is asked to repaint when a result is ready and the UI drains the
+channel at the start of the next frame.
+
+## Extensions (planned)
+
+Extensions are WebAssembly components loaded in a sandboxed host runtime. They receive
+capability-scoped access to cluster data and contribute commands and declarative views;
+the host renders those views with the application theme so keyboard, accessibility and
+automation work uniformly. Extensions never receive a native rendering context and do not
+depend on Freelens or Lens APIs.
+
+The first contract lives in `crates/kubecraft-ext/wit/kubecraft-extension.wit`; manifests
+are parsed and validated by `kubecraft-ext`.
+
+## Non-goals
+
+- Electron, Tauri or embedded browser engines in the core application.
+- Compatibility with existing JavaScript extensions from other Kubernetes IDEs.

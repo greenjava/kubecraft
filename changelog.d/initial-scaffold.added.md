@@ -1,0 +1,1 @@
+- Add the Kubecraft workspace: native egui application shell, kubeconfig context inventory, cluster connection and pod listing, Fluent localization catalogs, and the WebAssembly extension contract skeleton.

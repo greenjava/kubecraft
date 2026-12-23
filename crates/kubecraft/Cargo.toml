@@ -1,0 +1,19 @@
+[package]
+name = "kubecraft"
+description = "Kubecraft - a native Kubernetes IDE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kubecraft"
+path = "src/main.rs"
+
+[dependencies]
+kubecraft-core = { path = "../kubecraft-core" }
+kubecraft-l10n = { path = "../kubecraft-l10n" }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.37"
+egui-pop-phosphor = "0.15"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

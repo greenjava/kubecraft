@@ -1,0 +1,160 @@
+//! Cluster-wide pod listing.
+
+use jiff::Timestamp;
+use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
+use kube::api::{Api, ListParams};
+
+use crate::error::CoreError;
+
+/// The columns Kubecraft shows for a pod.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodRow {
+    pub name: String,
+    pub namespace: String,
+    pub phase: String,
+    /// Ready containers over total containers, for example `2/3`.
+    pub ready: String,
+    pub restarts: i32,
+    pub node: String,
+    /// Compact age since creation, in kubectl style (`12s`, `4m`, `3h`, `8d`).
+    pub age: String,
+}
+
+impl PodRow {
+    /// Converts a Kubernetes pod object into the row model.
+    pub fn from_pod(pod: Pod) -> Self {
+        let name = pod.metadata.name.unwrap_or_default();
+        let namespace = pod.metadata.namespace.unwrap_or_default();
+        let age = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map_or_else(String::new, |time| {
+                format_age_secs(Timestamp::now().duration_since(time.0).as_secs())
+            });
+        let declared = pod
+            .spec
+            .as_ref()
+            .map(|spec| spec.containers.len())
+            .unwrap_or(0);
+        let node = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.clone())
+            .unwrap_or_default();
+        let status = pod.status.unwrap_or_default();
+        let containers = status.container_statuses.unwrap_or_default();
+        let total = if containers.is_empty() {
+            declared
+        } else {
+            containers.len()
+        };
+        let ready = containers
+            .iter()
+            .filter(|container| container.ready)
+            .count();
+        let restarts = containers
+            .iter()
+            .map(|container| container.restart_count)
+            .sum();
+        Self {
+            name,
+            namespace,
+            phase: status.phase.unwrap_or_else(|| "Unknown".to_owned()),
+            ready: format!("{ready}/{total}"),
+            restarts,
+            node,
+            age,
+        }
+    }
+}
+
+/// Formats an age in seconds the way `kubectl get` does.
+pub fn format_age_secs(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 120 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else if secs < 365 * 86_400 {
+        format!("{}d", secs / 86_400)
+    } else {
+        format!("{}y", secs / (365 * 86_400))
+    }
+}
+
+/// Lists pods across all namespaces, sorted by namespace and name.
+pub async fn list_pods(client: Client) -> Result<Vec<PodRow>, CoreError> {
+    let api: Api<Pod> = Api::all(client);
+    let list = api
+        .list(&ListParams::default())
+        .await
+        .map_err(|error| CoreError::Api(error.to_string()))?;
+    let mut rows: Vec<PodRow> = list.items.into_iter().map(PodRow::from_pod).collect();
+    rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pod(value: serde_json::Value) -> Pod {
+        serde_json::from_value(value).expect("valid pod fixture")
+    }
+
+    #[test]
+    fn ready_containers_and_restarts_come_from_container_statuses() {
+        let row = PodRow::from_pod(pod(serde_json::json!({
+            "metadata": { "name": "api-1", "namespace": "shop" },
+            "spec": { "nodeName": "node-a", "containers": [{ "name": "api" }, { "name": "proxy" }] },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [
+                    { "name": "api", "ready": true, "restartCount": 3 },
+                    { "name": "proxy", "ready": false, "restartCount": 1 }
+                ]
+            }
+        })));
+        assert_eq!(row.ready, "1/2");
+        assert_eq!(row.restarts, 4);
+        assert_eq!(row.node, "node-a");
+        assert_eq!(row.phase, "Running");
+        assert_eq!(row.namespace, "shop");
+    }
+
+    #[test]
+    fn pending_pod_without_statuses_counts_declared_containers() {
+        let row = PodRow::from_pod(pod(serde_json::json!({
+            "metadata": { "name": "worker-0", "namespace": "batch" },
+            "spec": { "containers": [{ "name": "worker" }] },
+            "status": { "phase": "Pending" }
+        })));
+        assert_eq!(row.ready, "0/1");
+        assert_eq!(row.restarts, 0);
+        assert_eq!(row.node, "");
+    }
+
+    #[test]
+    fn missing_status_falls_back_to_unknown() {
+        let row = PodRow::from_pod(pod(serde_json::json!({
+            "metadata": { "name": "orphan", "namespace": "default" },
+            "spec": { "containers": [] }
+        })));
+        assert_eq!(row.phase, "Unknown");
+        assert_eq!(row.ready, "0/0");
+    }
+
+    #[test]
+    fn ages_use_kubectl_style_units() {
+        assert_eq!(format_age_secs(-5), "0s");
+        assert_eq!(format_age_secs(42), "42s");
+        assert_eq!(format_age_secs(300), "5m");
+        assert_eq!(format_age_secs(7200), "2h");
+        assert_eq!(format_age_secs(3 * 86_400), "3d");
+        assert_eq!(format_age_secs(400 * 86_400), "1y");
+    }
+}
