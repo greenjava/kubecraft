@@ -51,22 +51,31 @@ The window follows the Freelens workspace layout in native egui:
 The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primary,
 `#36393e` sidebar, `#1e2124` main background, `#262b2f` content panels).
 
-## Supported resource pages
+## Features
 
-Pods plus a generic browser for built-in Kubernetes kinds: Nodes, Namespaces,
-Deployments, Daemon Sets, Stateful Sets, Replica Sets, Replication Controllers, Jobs,
-Cron Jobs, Config Maps, Secrets (type and key count only), Resource Quotas, Limit Ranges,
-Horizontal/Vertical Pod Autoscalers, Pod Disruption Budgets, Priority Classes, Runtime
-Classes, Leases, Services, Endpoints, Endpoint Slices, Ingresses, Ingress Classes,
-Network Policies, Persistent Volumes, Persistent Volume Claims, Storage Classes, Volume
-Attachments, Events and Custom Resource Definitions. Each page has the shared namespace
-filter (for namespaced kinds), text filter, refresh action, per-kind columns and a
-details drawer. Helm, Favorites, Workloads Overview and User Management remain
-placeholders for later milestones.
+- **Pages**: Pods, Nodes, Namespaces, Workloads Overview, Deployments, Daemon Sets,
+  Stateful Sets, Replica Sets, Replication Controllers, Jobs, Cron Jobs, Config Maps,
+  Secrets (type and key count only), Resource Quotas, Limit Ranges, Horizontal/Vertical
+  Pod Autoscalers, Pod Disruption Budgets, Priority Classes, Runtime Classes, Leases,
+  Mutating/Validating webhook configs placeholders, Services, Endpoints, Endpoint Slices,
+  Ingresses, Ingress Classes, Network Policies, Persistent Volumes, Persistent Volume
+  Claims, Storage Classes, Volume Attachments, Events, Custom Resource Definitions,
+  User Management (Service Accounts, Roles, Role Bindings, Cluster Roles, Cluster Role
+  Bindings), Helm Releases and Charts (through the `helm` CLI when installed).
+- **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
+  in `favorites.json` in the user configuration folder and listed on the Favorites page.
+- **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with a
+  refresh action.
+- **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
+  Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
+  from the details drawer.
+- **Navigation**: back/forward history, context switcher, shared namespace and text
+  filters, refresh per page, details drawer.
 
 ## Status
 
-Milestone 2: Freelens-style workspace, kubeconfig sources and file picker/paste flow,
-context switching and navigation history, generic resource browser with details drawer,
-pod details with dock shortcuts. Live watches, actions, real logs/terminal and the
-WebAssembly extension host come next. See `docs/ARCHITECTURE.md`.
+Milestone 3: Freelens-style workspace with kubeconfig management, generic resource
+browser, favorites, Helm CLI pages, pod logs, delete/scale/YAML actions and navigation
+history. Still to come: interactive pod terminal, live watches, metrics graphs, remaining
+webhook/admission pages and the active WebAssembly extension host. See
+`docs/ARCHITECTURE.md`.

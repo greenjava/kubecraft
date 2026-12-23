@@ -156,8 +156,14 @@ pub fn sections() -> Vec<NavSection> {
             id: "user-management",
             title_key: "nav-usermanagement",
             icon: ph::USERS,
-            page: Some(Page::Resource("nav-usermanagement")),
-            children: Vec::new(),
+            page: None,
+            children: vec![
+                child("nav-serviceaccounts"),
+                child("nav-roles"),
+                child("nav-rolebindings"),
+                child("nav-clusterroles"),
+                child("nav-clusterrolebindings"),
+            ],
         },
         NavSection {
             id: "custom-resources",
@@ -207,6 +213,11 @@ pub fn section_for_page(page: Page) -> Option<&'static str> {
             | "nav-storageclasses"
             | "nav-volumeattachments" => Some("storage"),
             "nav-charts" | "nav-releases" => Some("helm"),
+            "nav-serviceaccounts"
+            | "nav-roles"
+            | "nav-rolebindings"
+            | "nav-clusterroles"
+            | "nav-clusterrolebindings" => Some("user-management"),
             "nav-crd-definitions" => Some("custom-resources"),
             _ => None,
         },

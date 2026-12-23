@@ -45,6 +45,9 @@ pub struct ResourceRow {
 pub struct ResourceList {
     /// Localization keys of the kind-specific columns, between Name/Namespace and Age.
     pub columns: Vec<&'static str>,
+    pub namespaced: bool,
+    /// Whether rows carry a creation age column.
+    pub has_age: bool,
     pub rows: Vec<ResourceRow>,
 }
 
@@ -70,6 +73,17 @@ pub fn resource_supported(title_key: &'static str) -> bool {
 /// Looks up the resource definition for a sidebar page.
 pub fn resource_def(title_key: &'static str) -> Option<ResourceDef> {
     let def = match title_key {
+        "nav-pods" => ResourceDef {
+            title_key,
+            group: "",
+            version: "v1",
+            api_version: "v1",
+            kind: "Pod",
+            plural: "pods",
+            namespaced: true,
+            columns: &[],
+            cells: no_cells,
+        },
         "nav-nodes" => ResourceDef {
             title_key,
             group: "",
@@ -428,6 +442,61 @@ pub fn resource_def(title_key: &'static str) -> Option<ResourceDef> {
             ],
             cells: event_cells,
         },
+        "nav-serviceaccounts" => ResourceDef {
+            title_key,
+            group: "",
+            version: "v1",
+            api_version: "v1",
+            kind: "ServiceAccount",
+            plural: "serviceaccounts",
+            namespaced: true,
+            columns: &["col-secrets"],
+            cells: serviceaccount_cells,
+        },
+        "nav-roles" => ResourceDef {
+            title_key,
+            group: "rbac.authorization.k8s.io",
+            version: "v1",
+            api_version: "rbac.authorization.k8s.io/v1",
+            kind: "Role",
+            plural: "roles",
+            namespaced: true,
+            columns: &["col-rules"],
+            cells: rules_cells,
+        },
+        "nav-rolebindings" => ResourceDef {
+            title_key,
+            group: "rbac.authorization.k8s.io",
+            version: "v1",
+            api_version: "rbac.authorization.k8s.io/v1",
+            kind: "RoleBinding",
+            plural: "rolebindings",
+            namespaced: true,
+            columns: &["col-role"],
+            cells: rolebinding_cells,
+        },
+        "nav-clusterroles" => ResourceDef {
+            title_key,
+            group: "rbac.authorization.k8s.io",
+            version: "v1",
+            api_version: "rbac.authorization.k8s.io/v1",
+            kind: "ClusterRole",
+            plural: "clusterroles",
+            namespaced: false,
+            columns: &["col-rules"],
+            cells: rules_cells,
+        },
+        "nav-clusterrolebindings" => ResourceDef {
+            title_key,
+            group: "rbac.authorization.k8s.io",
+            version: "v1",
+            api_version: "rbac.authorization.k8s.io/v1",
+            kind: "ClusterRoleBinding",
+            plural: "clusterrolebindings",
+            namespaced: false,
+            columns: &["col-role"],
+            cells: rolebinding_cells,
+        },
         "nav-crd-definitions" => ResourceDef {
             title_key,
             group: "apiextensions.k8s.io",
@@ -496,6 +565,8 @@ pub async fn list_resources(client: Client, def: ResourceDef) -> Result<Resource
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(ResourceList {
         columns: def.columns.to_vec(),
+        namespaced: def.namespaced,
+        has_age: true,
         rows,
     })
 }
@@ -1031,6 +1102,20 @@ fn event_cells(raw: &Value) -> Vec<ResourceCell> {
     ]
 }
 
+fn serviceaccount_cells(raw: &Value) -> Vec<ResourceCell> {
+    vec![plain(list_len(raw, &["secrets"]).to_string())]
+}
+
+fn rules_cells(raw: &Value) -> Vec<ResourceCell> {
+    vec![plain(list_len(raw, &["rules"]).to_string())]
+}
+
+fn rolebinding_cells(raw: &Value) -> Vec<ResourceCell> {
+    let kind = text_at(raw, &["roleRef", "kind"]).unwrap_or_else(|| "Role".to_owned());
+    let name = text_at(raw, &["roleRef", "name"]).unwrap_or_else(|| "—".to_owned());
+    vec![plain(format!("{kind}/{name}"))]
+}
+
 fn crd_cells(raw: &Value) -> Vec<ResourceCell> {
     let group = text_at(raw, &["spec", "group"]).unwrap_or_else(|| "—".to_owned());
     let scope = text_at(raw, &["spec", "scope"]).unwrap_or_else(|| "—".to_owned());
@@ -1049,6 +1134,11 @@ fn crd_cells(raw: &Value) -> Vec<ResourceCell> {
         })
         .unwrap_or_default();
     vec![plain(group), plain(scope), plain(join_or_dash(&versions))]
+}
+
+/// Renders a raw object as YAML for the details view.
+pub fn yaml_for_raw(raw: &Value) -> String {
+    serde_yaml::to_string(raw).unwrap_or_else(|_| raw.to_string())
 }
 
 #[cfg(test)]

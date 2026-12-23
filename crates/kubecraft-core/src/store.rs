@@ -21,14 +21,19 @@ pub struct KubeconfigStore {
     dir: PathBuf,
 }
 
+/// The user configuration directory of Kubecraft.
+pub fn config_dir() -> Result<PathBuf, CoreError> {
+    let dirs = ProjectDirs::from("app", "kubecraft", "Kubecraft").ok_or_else(|| {
+        CoreError::Store("cannot determine the user configuration directory".to_owned())
+    })?;
+    Ok(dirs.config_dir().to_path_buf())
+}
+
 impl KubeconfigStore {
     /// Opens the store under the user's configuration directory.
     pub fn open_default() -> Result<Self, CoreError> {
-        let dirs = ProjectDirs::from("app", "kubecraft", "Kubecraft").ok_or_else(|| {
-            CoreError::Store("cannot determine the user configuration directory".to_owned())
-        })?;
         Ok(Self {
-            dir: dirs.config_dir().join(KUBECONFIG_DIR),
+            dir: config_dir()?.join(KUBECONFIG_DIR),
         })
     }
 

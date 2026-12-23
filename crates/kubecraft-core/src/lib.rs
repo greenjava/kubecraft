@@ -3,8 +3,12 @@
 //! This crate has no user-interface dependency so kubeconfig handling, sessions and
 //! resource queries can be tested, scripted and reused without a window.
 
+pub mod actions;
 pub mod config;
 pub mod error;
+pub mod favorites;
+pub mod helm;
+pub mod logs;
 pub mod pods;
 pub mod resources;
 pub mod session;
@@ -17,7 +21,7 @@ pub use error::CoreError;
 pub use pods::{PodRow, list_pods};
 pub use resources::{
     ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone, fetch_resources,
-    fetch_resources_from, list_resources, resource_def, resource_supported,
+    fetch_resources_from, list_resources, resource_def, resource_supported, yaml_for_raw,
 };
 pub use session::{fetch_pods, fetch_pods_from};
 pub use store::KubeconfigStore;

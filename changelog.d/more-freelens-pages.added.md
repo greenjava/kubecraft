@@ -1,0 +1,3 @@
+- Add Favorites with sidebar pin stars and persisted keys, Workloads Overview, Helm Releases and Charts pages (via the helm CLI), and User Management RBAC resource pages.
+- Add real pod log retrieval in the dock Logs tab with refresh, opened from pod details.
+- Add delete confirmation dialogs for pods and resources, scale dialogs for workloads, and editable YAML with save in the resource details drawer.

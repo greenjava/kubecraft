@@ -43,6 +43,16 @@ application runs connection and query tasks. Tasks send plain result values back
 channel; the egui context is asked to repaint when a result is ready and the UI drains the
 channel at the start of the next frame.
 
+## Actions, logs and Helm
+
+`kubecraft-core::actions` deletes pods and built-in resources, patches `spec.replicas`
+for workloads, and replaces resources from edited YAML through dynamic Kubernetes APIs.
+`kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
+the local `helm` binary (`list --all-namespaces --all -o json` and `repo list -o json`),
+parses the JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a
+clear error when helm is missing. Favorites are persisted as a JSON list of sidebar keys
+in the user configuration directory.
+
 ## Extensions (planned)
 
 Extensions are WebAssembly components loaded in a sandboxed host runtime. They receive
