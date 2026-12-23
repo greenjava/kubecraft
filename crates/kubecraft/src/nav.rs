@@ -7,6 +7,7 @@ use egui_phosphor::regular as ph;
 pub enum Page {
     Welcome,
     Overview,
+    AddCluster,
     /// A resource view; the value is the localization key of the page title.
     Resource(&'static str),
 }
@@ -209,6 +210,6 @@ pub fn section_for_page(page: Page) -> Option<&'static str> {
             "nav-crd-definitions" => Some("custom-resources"),
             _ => None,
         },
-        Page::Welcome => None,
+        Page::Welcome | Page::AddCluster => None,
     }
 }

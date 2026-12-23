@@ -1,0 +1,2 @@
+- Add clusters from kubeconfig inside the app by pasting YAML or choosing a file, stored as private files under the user configuration folder and reloaded on change.
+- Enable system clipboard integration so pasted kubeconfig text works in the editor.

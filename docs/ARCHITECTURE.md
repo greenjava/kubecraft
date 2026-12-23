@@ -19,6 +19,14 @@ with context header and category tree, main resource area, right details drawer,
 dock and teal status bar. Icons come from Phosphor; colours come from `theme::Palette`,
 which carries the Freelens dark and light theme tokens.
 
+## Kubeconfig sources
+
+The main inventory comes from `--kubeconfig`, `$KUBECONFIG` (multiple files are merged by
+`kube-rs`) or `~/.kube/config`. Kubeconfigs added in the app are written to
+`<config>/kubeconfigs` with owner-only permissions on Unix and loaded alongside the main
+inventory; each context keeps its source so connections use the matching file. A two-second
+fingerprint check reloads contexts when kubeconfig files change on disk.
+
 ## Threading
 
 The UI thread never performs network I/O. A Tokio multi-threaded runtime owned by the

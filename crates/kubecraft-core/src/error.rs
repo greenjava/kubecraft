@@ -9,6 +9,8 @@ pub enum CoreError {
     Connect(String),
     /// A Kubernetes API request failed.
     Api(String),
+    /// A custom kubeconfig could not be stored or listed.
+    Store(String),
 }
 
 impl fmt::Display for CoreError {
@@ -17,6 +19,7 @@ impl fmt::Display for CoreError {
             Self::Kubeconfig(message) => write!(f, "kubeconfig: {message}"),
             Self::Connect(message) => write!(f, "connection: {message}"),
             Self::Api(message) => write!(f, "Kubernetes API: {message}"),
+            Self::Store(message) => write!(f, "kubeconfig store: {message}"),
         }
     }
 }

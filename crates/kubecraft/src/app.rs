@@ -2,15 +2,16 @@
 //! bar, cluster sidebar, resource pages, details drawer, bottom dock and status bar.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{
     Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText,
     Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
-use kubecraft_core::{ContextInfo, Inventory, PodRow};
+use kubecraft_core::{ContextInfo, KubeconfigStore, PodRow};
 
 use crate::nav::{Page, section_for_page, sections};
 use crate::theme::{self, Palette};
@@ -39,8 +40,14 @@ impl Default for StartOptions {
 }
 
 enum WorkerEvent {
-    Loaded { context: String, pods: Vec<PodRow> },
-    Failed { context: String, message: String },
+    Loaded {
+        context: ActiveContext,
+        pods: Vec<PodRow>,
+    },
+    Failed {
+        context: ActiveContext,
+        message: String,
+    },
 }
 
 enum LoadState {
@@ -49,6 +56,32 @@ enum LoadState {
     Ready(Vec<PodRow>),
     Failed(String),
 }
+
+/// Where a context came from: the user's kubeconfig (`--kubeconfig` or `$KUBECONFIG`
+/// and `~/.kube/config`) or one of the custom kubeconfigs stored by the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContextSource {
+    Default,
+    File(PathBuf),
+}
+
+/// The cluster context currently open in the workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveContext {
+    name: String,
+    source: ContextSource,
+}
+
+/// One context of the merged inventory, with its origin.
+#[derive(Clone, Debug)]
+struct ContextEntry {
+    info: ContextInfo,
+    source: ContextSource,
+    custom: bool,
+}
+
+/// File sizes and modification times used to detect kubeconfig changes.
+type ConfigFingerprint = Vec<(PathBuf, Option<SystemTime>, u64)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DockKind {
@@ -87,10 +120,12 @@ pub struct KubecraftApp {
     runtime_error: Option<String>,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
-    kubeconfig_path: Option<PathBuf>,
-    inventory: Inventory,
+    main_source: ContextSource,
+    store: Option<KubeconfigStore>,
+    store_error: Option<String>,
+    contexts: Vec<ContextEntry>,
     inventory_error: Option<String>,
-    selected: Option<String>,
+    selected: Option<ActiveContext>,
     connection: LoadState,
     page: Page,
     expanded: HashSet<String>,
@@ -101,6 +136,11 @@ pub struct KubecraftApp {
     dark: bool,
     cluster_menu_open: bool,
     dock: DockState,
+    add_yaml: String,
+    add_contexts: Vec<String>,
+    add_error: Option<String>,
+    last_config_check: Instant,
+    config_fingerprint: ConfigFingerprint,
 }
 
 impl KubecraftApp {
@@ -110,20 +150,6 @@ impl KubecraftApp {
         cc.egui_ctx.set_fonts(fonts);
         theme::apply(&cc.egui_ctx, options.dark);
 
-        let (inventory, inventory_error) = match &options.kubeconfig_path {
-            Some(path) => kubecraft_core::load_inventory_from(path),
-            None => kubecraft_core::load_inventory(),
-        }
-        .map_or_else(
-            |error| (Inventory::default(), Some(error.to_string())),
-            |inventory| (inventory, None),
-        );
-        let selected = inventory.current_context.clone().or_else(|| {
-            inventory
-                .contexts
-                .first()
-                .map(|context| context.name.clone())
-        });
         let (tx, rx) = mpsc::channel();
         let (runtime, runtime_error) = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -132,12 +158,13 @@ impl KubecraftApp {
             Ok(runtime) => (Some(runtime), None),
             Err(error) => (None, Some(error.to_string())),
         };
-        let page = match options.page.as_deref() {
-            Some("welcome") => Page::Welcome,
-            Some("pods") if selected.is_some() => Page::Resource("nav-pods"),
-            Some("overview") if selected.is_some() => Page::Overview,
-            _ if selected.is_some() => Page::Overview,
-            _ => Page::Welcome,
+        let (store, store_error) = match KubeconfigStore::open_default() {
+            Ok(store) => (Some(store), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let main_source = match &options.kubeconfig_path {
+            Some(path) => ContextSource::File(path.clone()),
+            None => ContextSource::Default,
         };
         let mut expanded = HashSet::new();
         expanded.insert("workloads".to_owned());
@@ -146,12 +173,14 @@ impl KubecraftApp {
             runtime_error,
             tx,
             rx,
-            kubeconfig_path: options.kubeconfig_path,
-            inventory,
-            inventory_error,
-            selected,
+            main_source,
+            store,
+            store_error,
+            contexts: Vec::new(),
+            inventory_error: None,
+            selected: None,
             connection: LoadState::Idle,
-            page,
+            page: Page::Welcome,
             expanded,
             sidebar_filter: String::new(),
             pod_filter: String::new(),
@@ -160,6 +189,21 @@ impl KubecraftApp {
             dark: options.dark,
             cluster_menu_open: false,
             dock: DockState::default(),
+            add_yaml: String::new(),
+            add_contexts: Vec::new(),
+            add_error: None,
+            last_config_check: Instant::now(),
+            config_fingerprint: Vec::new(),
+        };
+        app.reload_inventory();
+        let has_context = app.selected.is_some();
+        app.page = match options.page.as_deref() {
+            Some("welcome") => Page::Welcome,
+            Some("add-cluster") => Page::AddCluster,
+            Some("pods") if has_context => Page::Resource("nav-pods"),
+            Some("overview") if has_context => Page::Overview,
+            _ if has_context => Page::Overview,
+            _ => Page::Welcome,
         };
         if app.selected.is_some() {
             app.start_load(&cc.egui_ctx);
@@ -167,41 +211,146 @@ impl KubecraftApp {
         app
     }
 
+    fn default_selection(&self) -> Option<ActiveContext> {
+        self.contexts
+            .iter()
+            .find(|entry| entry.info.is_current && entry.source == self.main_source)
+            .or_else(|| self.contexts.iter().find(|entry| entry.info.is_current))
+            .or_else(|| self.contexts.first())
+            .map(|entry| ActiveContext {
+                name: entry.info.name.clone(),
+                source: entry.source.clone(),
+            })
+    }
+
     fn reload_inventory(&mut self) {
-        let result = match &self.kubeconfig_path {
-            Some(path) => kubecraft_core::load_inventory_from(path),
-            None => kubecraft_core::load_inventory(),
-        };
-        match result {
-            Ok(inventory) => {
-                self.inventory = inventory;
-                self.inventory_error = None;
-                let still_valid = self
-                    .selected
-                    .as_deref()
-                    .is_some_and(|name| self.inventory.context(name).is_some());
-                if !still_valid {
-                    self.selected = self
-                        .inventory
-                        .current_context
-                        .clone()
-                        .or_else(|| self.inventory.contexts.first().map(|c| c.name.clone()));
+        let mut contexts = Vec::new();
+        let mut errors = Vec::new();
+
+        match &self.main_source {
+            ContextSource::Default => match kubecraft_core::load_inventory() {
+                Ok(inventory) => {
+                    contexts.extend(inventory.contexts.into_iter().map(|info| ContextEntry {
+                        info,
+                        source: ContextSource::Default,
+                        custom: false,
+                    }))
                 }
+                Err(error) => errors.push(error.to_string()),
+            },
+            ContextSource::File(path) => match kubecraft_core::load_inventory_from(path) {
+                Ok(inventory) => {
+                    contexts.extend(inventory.contexts.into_iter().map(|info| ContextEntry {
+                        info,
+                        source: ContextSource::File(path.clone()),
+                        custom: false,
+                    }))
+                }
+                Err(error) => errors.push(error.to_string()),
+            },
+        }
+
+        if let Some(store) = &self.store {
+            match store.files() {
+                Ok(files) => {
+                    for path in files {
+                        match kubecraft_core::load_inventory_from(&path) {
+                            Ok(inventory) => {
+                                contexts.extend(inventory.contexts.into_iter().map(|info| {
+                                    ContextEntry {
+                                        info,
+                                        source: ContextSource::File(path.clone()),
+                                        custom: true,
+                                    }
+                                }));
+                            }
+                            Err(error) => {
+                                errors.push(format!("{}: {error}", path.display()));
+                            }
+                        }
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
             }
-            Err(error) => self.inventory_error = Some(error.to_string()),
+        } else if let Some(error) = &self.store_error {
+            errors.push(error.clone());
+        }
+
+        self.contexts = contexts;
+        self.inventory_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join(" · "))
+        };
+        let still_valid = self.selected.as_ref().is_some_and(|selected| {
+            self.contexts
+                .iter()
+                .any(|entry| entry.source == selected.source && entry.info.name == selected.name)
+        });
+        if !still_valid {
+            self.selected = self.default_selection();
+        }
+        self.config_fingerprint = self.watch_fingerprint();
+    }
+
+    /// Re-reads the kubeconfigs and refreshes the connection when the active context changed.
+    fn reload_contexts(&mut self, ctx: &egui::Context) {
+        let previous = self.selected.clone();
+        self.reload_inventory();
+        if self.selected != previous {
+            self.connection = LoadState::Idle;
+            self.selected_pod = None;
+            self.namespace_filter = None;
+            if self.selected.is_some() {
+                self.start_load(ctx);
+            } else if !matches!(self.page, Page::Welcome | Page::AddCluster) {
+                self.page = Page::Welcome;
+            }
         }
     }
 
-    fn open_context(&mut self, ctx: &egui::Context, name: String) {
+    fn watch_fingerprint(&self) -> ConfigFingerprint {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        match &self.main_source {
+            ContextSource::Default => paths.extend(default_kubeconfig_paths()),
+            ContextSource::File(path) => paths.push(path.clone()),
+        }
+        if let Some(store) = &self.store
+            && let Ok(files) = store.files()
+        {
+            paths.extend(files);
+        }
+        let mut items: ConfigFingerprint = paths
+            .into_iter()
+            .map(|path| match std::fs::metadata(&path) {
+                Ok(meta) => (path, meta.modified().ok(), meta.len()),
+                Err(_) => (path, None, 0),
+            })
+            .collect();
+        items.sort();
+        items
+    }
+
+    fn poll_kubeconfig_changes(&mut self, ctx: &egui::Context) {
+        if self.last_config_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_config_check = Instant::now();
+        if self.watch_fingerprint() != self.config_fingerprint {
+            self.reload_contexts(ctx);
+        }
+    }
+
+    fn open_context(&mut self, ctx: &egui::Context, active: ActiveContext) {
         self.cluster_menu_open = false;
-        let already_ready = self.selected.as_deref() == Some(name.as_str())
+        let already_ready = self.selected.as_ref() == Some(&active)
             && matches!(self.connection, LoadState::Ready(_));
         if already_ready {
             self.page = Page::Overview;
             self.selected_pod = None;
             return;
         }
-        self.selected = Some(name);
+        self.selected = Some(active);
         self.connection = LoadState::Idle;
         self.selected_pod = None;
         self.namespace_filter = None;
@@ -211,25 +360,29 @@ impl KubecraftApp {
     }
 
     fn start_load(&mut self, ctx: &egui::Context) {
-        let Some(context) = self.selected.clone() else {
+        let Some(active) = self.selected.clone() else {
             return;
         };
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
         let tx = self.tx.clone();
-        let path = self.kubeconfig_path.clone();
         let repaint = ctx.clone();
         self.connection = LoadState::Loading;
         runtime.spawn(async move {
-            let result = match path.as_deref() {
-                Some(path) => kubecraft_core::fetch_pods_from(path, &context).await,
-                None => kubecraft_core::fetch_pods(&context).await,
+            let result = match &active.source {
+                ContextSource::Default => kubecraft_core::fetch_pods(&active.name).await,
+                ContextSource::File(path) => {
+                    kubecraft_core::fetch_pods_from(path, &active.name).await
+                }
             };
             let event = match result {
-                Ok(pods) => WorkerEvent::Loaded { context, pods },
+                Ok(pods) => WorkerEvent::Loaded {
+                    context: active,
+                    pods,
+                },
                 Err(error) => WorkerEvent::Failed {
-                    context,
+                    context: active,
                     message: error.to_string(),
                 },
             };
@@ -242,7 +395,7 @@ impl KubecraftApp {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 WorkerEvent::Loaded { context, pods } => {
-                    if self.selected.as_deref() == Some(context.as_str()) {
+                    if self.selected.as_ref() == Some(&context) {
                         if let Some((namespace, name)) = &self.selected_pod
                             && !pods
                                 .iter()
@@ -259,7 +412,7 @@ impl KubecraftApp {
                     }
                 }
                 WorkerEvent::Failed { context, message } => {
-                    if self.selected.as_deref() == Some(context.as_str()) {
+                    if self.selected.as_ref() == Some(&context) {
                         self.connection = LoadState::Failed(message);
                         self.selected_pod = None;
                     }
@@ -280,9 +433,11 @@ impl KubecraftApp {
     }
 
     fn selected_context(&self) -> Option<&ContextInfo> {
-        self.selected
-            .as_deref()
-            .and_then(|name| self.inventory.context(name))
+        let selected = self.selected.as_ref()?;
+        self.contexts
+            .iter()
+            .find(|entry| entry.source == selected.source && entry.info.name == selected.name)
+            .map(|entry| &entry.info)
     }
 
     // ---------------------------------------------------------------- top bar
@@ -348,8 +503,8 @@ impl KubecraftApp {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let right = match &self.selected {
-                    Some(name) if self.page != Page::Welcome => {
-                        format!("{}  •  {name}", t("app-version"))
+                    Some(active) if self.page != Page::Welcome => {
+                        format!("{}  •  {}", t("app-version"), active.name)
                     }
                     _ => t("app-version"),
                 };
@@ -362,7 +517,11 @@ impl KubecraftApp {
 
     fn sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        let name = self.selected.clone().unwrap_or_else(|| t("app-title"));
+        let name = self
+            .selected
+            .as_ref()
+            .map(|active| active.name.clone())
+            .unwrap_or_else(|| t("app-title"));
         let (header_response, header_rect) = cluster_header(ui, p, &name);
         if header_response.clicked() {
             self.cluster_menu_open = !self.cluster_menu_open;
@@ -460,10 +619,12 @@ impl KubecraftApp {
     }
 
     fn cluster_menu(&mut self, ui: &mut egui::Ui, p: &Palette, header_rect: Rect) {
-        let contexts = self.inventory.contexts.clone();
+        let contexts = self.contexts.clone();
         let selected = self.selected.clone();
-        let mut chosen = None;
+        let inventory_error = self.inventory_error.clone();
+        let mut chosen: Option<ActiveContext> = None;
         let mut refresh = false;
+        let mut open_add = false;
         let menu_pos = pos2(header_rect.left(), header_rect.bottom() + 2.0);
         let area = egui::Area::new(egui::Id::unique("cluster-menu"))
             .order(egui::Order::Foreground)
@@ -482,26 +643,34 @@ impl KubecraftApp {
                                 .color(p.text_primary),
                         );
                         ui.add_space(4.0);
-                        if let Some(error) = &self.inventory_error {
+                        if let Some(error) = &inventory_error {
                             ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
                         }
-                        for context in &contexts {
-                            let active = selected.as_deref() == Some(context.name.as_str());
-                            if menu_item(
-                                ui,
-                                p,
-                                ph::CUBE,
-                                &context.name,
-                                Some(context.server.as_deref().unwrap_or(&context.cluster)),
-                                active,
-                            )
-                            .clicked()
+                        for entry in &contexts {
+                            let info = &entry.info;
+                            let active = selected.as_ref().is_some_and(|active| {
+                                active.source == entry.source && active.name == info.name
+                            });
+                            let mut subtitle =
+                                info.server.clone().unwrap_or_else(|| info.cluster.clone());
+                            if entry.custom {
+                                subtitle = format!("{subtitle} · {}", t("custom-badge"));
+                            }
+                            if menu_item(ui, p, ph::CUBE, &info.name, Some(&subtitle), active)
+                                .clicked()
                             {
-                                chosen = Some(context.name.clone());
+                                chosen = Some(ActiveContext {
+                                    name: info.name.clone(),
+                                    source: entry.source.clone(),
+                                });
                             }
                         }
                         ui.add_space(4.0);
                         ui.separator();
+                        if menu_item(ui, p, ph::PLUS, &t("cluster-menu-add"), None, false).clicked()
+                        {
+                            open_add = true;
+                        }
                         if menu_item(
                             ui,
                             p,
@@ -520,11 +689,14 @@ impl KubecraftApp {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cluster_menu_open = false;
         }
-        if let Some(name) = chosen {
-            self.open_context(ui.ctx(), name);
+        if let Some(active) = chosen {
+            self.open_context(ui.ctx(), active);
+        } else if open_add {
+            self.cluster_menu_open = false;
+            self.open_page(Page::AddCluster);
         } else if refresh {
             self.cluster_menu_open = false;
-            self.reload_inventory();
+            self.reload_contexts(ui.ctx());
         }
     }
 
@@ -534,16 +706,18 @@ impl KubecraftApp {
         match self.page {
             Page::Welcome => self.welcome_ui(ui, p),
             Page::Overview => self.overview_ui(ui, p),
+            Page::AddCluster => self.add_cluster_ui(ui, p),
             Page::Resource("nav-pods") => self.pods_page_ui(ui, p),
             Page::Resource(title_key) => self.placeholder_ui(ui, p, title_key),
         }
     }
 
     fn welcome_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let contexts = self.inventory.contexts.clone();
+        let contexts = self.contexts.clone();
         let inventory_error = self.inventory_error.clone();
-        let mut opened = None;
+        let mut opened: Option<ActiveContext> = None;
         let mut refresh = false;
+        let mut open_add = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(56.0);
@@ -584,14 +758,18 @@ impl KubecraftApp {
                     ui.label(RichText::new(error).size(12.0).color(p.text_primary));
                 } else if contexts.is_empty() {
                     ui.label(RichText::new(t("welcome-no-contexts")).color(p.text_primary));
-                } else {
+                }
+                if !contexts.is_empty() {
                     ui.allocate_ui_with_layout(
                         vec2(480.0, 0.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
-                            for context in &contexts {
-                                if welcome_context_row(ui, p, context).clicked() {
-                                    opened = Some(context.name.clone());
+                            for entry in &contexts {
+                                if welcome_context_row(ui, p, entry).clicked() {
+                                    opened = Some(ActiveContext {
+                                        name: entry.info.name.clone(),
+                                        source: entry.source.clone(),
+                                    });
                                 }
                                 ui.add_space(7.0);
                             }
@@ -599,15 +777,26 @@ impl KubecraftApp {
                     );
                 }
                 ui.add_space(10.0);
-                if ui.button(t("refresh-contexts")).clicked() {
-                    refresh = true;
-                }
+                ui.allocate_ui_with_layout(
+                    vec2(360.0, 0.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if ui.button(t("welcome-add-cluster")).clicked() {
+                            open_add = true;
+                        }
+                        if ui.button(t("refresh-contexts")).clicked() {
+                            refresh = true;
+                        }
+                    },
+                );
             });
         });
-        if let Some(name) = opened {
-            self.open_context(ui.ctx(), name);
+        if let Some(active) = opened {
+            self.open_context(ui.ctx(), active);
+        } else if open_add {
+            self.open_page(Page::AddCluster);
         } else if refresh {
-            self.reload_inventory();
+            self.reload_contexts(ui.ctx());
         }
     }
 
@@ -1018,6 +1207,178 @@ impl KubecraftApp {
             });
     }
 
+    fn add_cluster_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut browse = false;
+        let mut changed = false;
+        let mut save = false;
+        Frame::new()
+            .fill(p.main_bg)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(3.0)
+                    .inner_margin(24)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(t("add-cluster-title"))
+                                .size(20.0)
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t("add-cluster-note")).color(p.text_secondary));
+                        ui.add_space(12.0);
+                        if ui.button(t("add-cluster-choose-file")).clicked() {
+                            browse = true;
+                        }
+                        ui.add_space(10.0);
+                        Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.input_border))
+                            .corner_radius(3.0)
+                            .inner_margin(8)
+                            .show(ui, |ui| {
+                                let response = ui.add(
+                                    egui::TextEdit::multiline(&mut self.add_yaml)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(18)
+                                        .hint_text(t("add-cluster-editor-hint")),
+                                );
+                                changed = response.changed();
+                            });
+                        if changed {
+                            self.validate_add_cluster();
+                        }
+                        ui.add_space(8.0);
+                        if let Some(error) = &self.add_error {
+                            ui.label(
+                                RichText::new(t("add-cluster-errors"))
+                                    .strong()
+                                    .color(p.color_soft_error),
+                            );
+                            ui.label(RichText::new(error.as_str()).color(p.color_soft_error));
+                            ui.add_space(8.0);
+                        }
+                        if !self.add_contexts.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    t("add-cluster-contexts"),
+                                    self.add_contexts.join(", ")
+                                ))
+                                .color(p.text_primary),
+                            );
+                            ui.add_space(8.0);
+                        }
+                        let label = if self.add_contexts.len() == 1 {
+                            t("add-cluster-single")
+                        } else {
+                            t("add-cluster-plural")
+                        };
+                        if ui
+                            .add_enabled(!self.add_contexts.is_empty(), egui::Button::new(label))
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                    });
+            });
+        if browse
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title(t("add-cluster-choose-file"))
+                .pick_file()
+        {
+            self.load_add_file(&path);
+        }
+        if save {
+            self.commit_add_cluster(ui.ctx());
+        }
+    }
+
+    fn validate_add_cluster(&mut self) {
+        if self.add_yaml.trim().is_empty() {
+            self.add_contexts.clear();
+            self.add_error = None;
+            return;
+        }
+        match kubecraft_core::inventory_from_yaml(&self.add_yaml) {
+            Ok(inventory) => {
+                self.add_contexts = inventory
+                    .contexts
+                    .into_iter()
+                    .map(|context| context.name)
+                    .collect();
+                self.add_error = if self.add_contexts.is_empty() {
+                    Some(t("add-cluster-empty"))
+                } else {
+                    None
+                };
+            }
+            Err(error) => {
+                self.add_contexts.clear();
+                self.add_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn load_add_file(&mut self, path: &Path) {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                self.add_yaml = content;
+                self.validate_add_cluster();
+            }
+            Err(error) => {
+                self.add_contexts.clear();
+                self.add_error = Some(format!("{}: {error}", t("add-cluster-file-error")));
+            }
+        }
+    }
+
+    fn commit_add_cluster(&mut self, ctx: &egui::Context) {
+        if self.add_contexts.is_empty() {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.add_error = Some(format!(
+                "{}: {}",
+                t("add-cluster-store-error"),
+                self.store_error.clone().unwrap_or_default()
+            ));
+            return;
+        };
+        let added_contexts = self.add_contexts.clone();
+        match store.add(&self.add_yaml) {
+            Ok(path) => {
+                self.reload_inventory();
+                let source = ContextSource::File(path);
+                let first = added_contexts.first().and_then(|name| {
+                    self.contexts
+                        .iter()
+                        .find(|entry| entry.source == source && &entry.info.name == name)
+                        .map(|entry| ActiveContext {
+                            name: entry.info.name.clone(),
+                            source: entry.source.clone(),
+                        })
+                });
+                self.add_yaml.clear();
+                self.add_contexts.clear();
+                self.add_error = None;
+                if let Some(active) = first {
+                    self.open_context(ctx, active);
+                } else {
+                    self.page = Page::Welcome;
+                }
+            }
+            Err(error) => {
+                self.add_error = Some(format!("{}: {error}", t("add-cluster-store-error")));
+            }
+        }
+    }
+
     // ------------------------------------------------------------ details pane
 
     fn details(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1260,6 +1621,7 @@ impl KubecraftApp {
 
 impl eframe::App for KubecraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_kubeconfig_changes(ui.ctx());
         self.drain_events();
         let p = Palette::of(self.dark);
         let status_fill = if matches!(self.connection, LoadState::Failed(_)) {
@@ -1622,7 +1984,23 @@ fn menu_item(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn welcome_context_row(ui: &mut egui::Ui, p: &Palette, context: &ContextInfo) -> egui::Response {
+fn default_kubeconfig_paths() -> Vec<PathBuf> {
+    if let Some(value) = std::env::var_os("KUBECONFIG") {
+        let paths: Vec<PathBuf> = std::env::split_paths(&value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| vec![PathBuf::from(home).join(".kube").join("config")])
+        .unwrap_or_default()
+}
+
+fn welcome_context_row(ui: &mut egui::Ui, p: &Palette, entry: &ContextEntry) -> egui::Response {
+    let context = &entry.info;
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
     let bg = if response.hovered() {
@@ -1650,10 +2028,13 @@ fn welcome_context_row(ui: &mut egui::Ui, p: &Palette, context: &ContextInfo) ->
         FontId::new(14.5, FontFamily::Proportional),
         p.text_accent,
     );
-    let subtitle = context
+    let mut subtitle = context
         .server
-        .as_deref()
-        .unwrap_or(context.cluster.as_str());
+        .clone()
+        .unwrap_or_else(|| context.cluster.clone());
+    if entry.custom {
+        subtitle = format!("{subtitle} · {}", t("custom-badge"));
+    }
     painter.text(
         pos2(rect.left() + 38.0, rect.top() + 36.0),
         Align2::LEFT_CENTER,

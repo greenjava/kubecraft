@@ -7,8 +7,12 @@ pub mod config;
 pub mod error;
 pub mod pods;
 pub mod session;
+pub mod store;
 
-pub use config::{ContextInfo, Inventory, load_inventory, load_inventory_from};
+pub use config::{
+    ContextInfo, Inventory, inventory_from_yaml, load_inventory, load_inventory_from,
+};
 pub use error::CoreError;
 pub use pods::{PodRow, list_pods};
 pub use session::{fetch_pods, fetch_pods_from};
+pub use store::KubeconfigStore;

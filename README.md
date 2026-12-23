@@ -23,10 +23,16 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+Kubeconfig is read from `--kubeconfig <file>`, `$KUBECONFIG`, or `~/.kube/config`. Additional
+kubeconfigs can be added in the app from the cluster menu or the welcome page
+(*Add cluster from kubeconfig*): paste YAML or choose a file. They are stored as private files
+under the user configuration folder (`$XDG_CONFIG_HOME/kubecraft/kubeconfigs` on Linux) and
+are not merged into `~/.kube/config`. Changes to kubeconfig files are picked up automatically.
+
 Run options:
 
 ```
-kubecraft [--kubeconfig <path>] [--language <code>] [--help]
+kubecraft [--kubeconfig <path>] [--language <code>] [--page <view>] [--light] [--help]
 ```
 
 ## Interface

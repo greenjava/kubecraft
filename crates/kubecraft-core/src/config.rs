@@ -40,6 +40,13 @@ pub fn load_inventory() -> Result<Inventory, CoreError> {
     Ok(inventory_from(kubeconfig))
 }
 
+/// Parses a kubeconfig YAML document into the inventory of contexts it defines.
+pub fn inventory_from_yaml(yaml: &str) -> Result<Inventory, CoreError> {
+    let kubeconfig =
+        Kubeconfig::from_yaml(yaml).map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+    Ok(inventory_from(kubeconfig))
+}
+
 /// Reads the kubeconfig from an explicit path.
 pub fn load_inventory_from(path: &Path) -> Result<Inventory, CoreError> {
     let kubeconfig =
@@ -127,5 +134,12 @@ users:
         let staging = inventory.context("staging").expect("staging context");
         assert!(!staging.is_current);
         assert_eq!(staging.namespace, None);
+    }
+
+    #[test]
+    fn pasted_yaml_is_parsed_and_malformed_yaml_is_refused() {
+        let inventory = inventory_from_yaml(KUBECONFIG).expect("fixture parses");
+        assert_eq!(inventory.contexts.len(), 2);
+        assert!(inventory_from_yaml("clusters: [unterminated").is_err());
     }
 }
