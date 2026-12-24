@@ -18,7 +18,7 @@ jobs:
       contents: read
       pull-requests: write
       statuses: write
-    uses: greenjava/ai-review-kit/.github/workflows/review.yml@v0.4.2
+    uses: greenjava/ai-review-kit/.github/workflows/review.yml@v0.5.1
     with:
       backend: mistral-agents
       model: mistral-5-flash
