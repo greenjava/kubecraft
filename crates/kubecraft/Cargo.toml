@@ -47,7 +47,7 @@ icons = [
 binaries = [{ path = "kubecraft", main = true }]
 
 [package.metadata.packager.deb]
-depends = ["libxkbcommon0", "libwayland-client0"]
+depends = ["libxkbcommon0", "libxkbcommon-x11-0", "libwayland-client0"]
 
 [package.metadata.packager.macos]
 minimum-system-version = "12.0"
@@ -63,3 +63,7 @@ assets = [
   { source = "../../assets/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/kubecraft.png", mode = "644" },
   { source = "../../LICENSE", dest = "/usr/share/licenses/kubecraft/LICENSE", mode = "644", doc = true },
 ]
+
+[package.metadata.generate-rpm.requires]
+# winit loads this dynamically on X11, so ldd-based auto requirements miss it.
+"libxkbcommon-x11.so.0()(64bit)" = ""

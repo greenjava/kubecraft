@@ -106,36 +106,10 @@ jobs:
       - name: Build Kubecraft
         run: cargo build --release --locked -p kubecraft --target "$TARGET"
 
-      - name: Stage AppImage launcher
+      - name: Prepare AppImage launcher and libraries
         timeout-minutes: 5
         shell: bash
-        run: |
-          # cargo-packager caches a downloaded AppRun without execute permission; preinstall a
-          # checksum-verified copy so appimagetool can run.
-          arch="${TARGET%%-*}"
-          case "$arch" in
-            x86_64) checksum=f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f ;;
-            aarch64) checksum=072f17c0895a85c490282fe5395c5007e5fc75da727e553b3b8fb680feb11578 ;;
-            *) echo "::error::Unsupported AppImage architecture $arch"; exit 1 ;;
-          esac
-          launcher="AppRun-$arch"
-          download="$RUNNER_TEMP/$launcher"
-          tools_dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/$launcher" -o "$download"
-          printf '%s  %s\n' "$checksum" "$download" | sha256sum --check
-          install -Dm755 "$download" "$tools_dir/$launcher"
-
-          # winit opens xkbcommon-x11 dynamically; include the native libraries in the AppImage.
-          multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
-          {
-            printf '\n[package.metadata.packager.appimage.files]\n'
-            for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
-              if [ -s "/usr/lib/$multiarch/$lib" ]; then
-                printf '"/usr/lib/%s/%s" = "usr/lib/%s"\n' "$multiarch" "$lib" "$lib"
-              fi
-            done
-          } >> crates/kubecraft/Cargo.toml
+        run: bash scripts/prepare-appimage.sh "$TARGET"
 
       - name: Install packagers
         timeout-minutes: 20
@@ -161,7 +135,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-${{ matrix.target }}
-          path: dist/
+          path: |
+            dist/${{ matrix.target }}/*.deb
+            dist/${{ matrix.target }}/*.rpm
+            dist/${{ matrix.target }}/*.AppImage
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -200,6 +177,7 @@ jobs:
       - name: Package NSIS installer
         shell: bash
         run: |
+          mkdir -p dist/windows
           cargo packager --release -p kubecraft --target "x86_64-pc-windows-msvc" \
             --formats nsis --out-dir dist/windows
           if ! compgen -G "dist/windows/*.exe" >/dev/null; then
@@ -212,7 +190,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-x64
-          path: dist/
+          path: dist/windows/*.exe
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -234,6 +212,7 @@ jobs:
     timeout-minutes: 60
     env:
       TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,16 +237,32 @@ jobs:
         run: cargo install cargo-packager --locked --version 0.11.8
 
       - name: Package unsigned app and DMG
+        shell: bash
         run: |
+          out="dist/macos-$TARGET"
+          mkdir -p "$out"
           cargo packager --release -p kubecraft --target "$TARGET" \
-            --formats app,dmg --out-dir "dist/macos-$TARGET"
-          find "dist/macos-$TARGET" -type f
+            --formats app,dmg --out-dir "$out"
+          app=$(find "$out" -maxdepth 3 -type d -name '*.app' -print -quit)
+          dmg=$(find "$out" -maxdepth 3 -type f -name '*.dmg' -print -quit)
+          if [ -z "$app" ] || [ -z "$dmg" ]; then
+            echo "::error::Expected a .app bundle and a DMG in $out"
+            find "$out"
+            exit 1
+          fi
+          mv "$dmg" "dist/Kubecraft-${GITHUB_REF_NAME}-${ARCH}.dmg"
+          tar -czf "dist/Kubecraft-${GITHUB_REF_NAME}-${ARCH}.app.tar.gz" \
+            -C "$(dirname "$app")" "$(basename "$app")"
+          rm -rf "$out"
+          ls -lh "dist/Kubecraft-${GITHUB_REF_NAME}-${ARCH}".*
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-${{ matrix.target }}
-          path: dist/
+          path: |
+            dist/*.dmg
+            dist/*.app.tar.gz
           if-no-files-found: error
           retention-days: 7
           overwrite: true

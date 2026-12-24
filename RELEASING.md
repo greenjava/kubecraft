@@ -18,32 +18,43 @@ Preview the notes for a tag with:
 node scripts/changelog.mjs notes v0.1.0
 ```
 
-After a release is published, archive its fragments in a regular PR against `dev`:
+After a release is published, archive its fragments in a regular PR against `dev` from a
+clone that has the release tag (`v0.1.0` by default):
 
 ```sh
 node scripts/changelog.mjs archive 0.1.0 2026-12-24
 ```
 
-This inserts a dated `## [0.1.0] - 2026-12-24` section into `CHANGELOG.md` and removes the
-archived fragment files, leaving `changelog.d/README.md` in place. Commit the result with a
-changelog-type fragment/changelog PR; the change is archived on the next release.
+The script reads the release fragments from the tag `v0.1.0` (or an explicit third `ref`
+argument), inserts a dated `## [0.1.0] - 2026-12-24` section into `CHANGELOG.md`, and
+deletes only fragments whose working-tree content still matches the tag. Fragments added
+or edited after the tag are preserved for the next release, and `changelog.d/README.md`
+stays in place. Commit the result in a changelog PR.
 
 ## Release checklist
 
 1. **Green `dev`**: all feature PRs are merged into `dev` and CI plus review are green.
    Check `cargo test --workspace` and the changelog fragments you expect.
 2. **Version**: set `version = "X.Y.Z"` under `[workspace.package]` in the root `Cargo.toml`
-   (workspace members inherit it). Run
-   `node scripts/check-release-tag.mjs vX.Y.Z` to confirm the tag name matches. Commit on a
-   release PR into `dev` if the version differs from the previous release.
-3. **Fast-forward `main` to `dev`**:
+   (workspace members inherit it). Run `cargo check --workspace` so `Cargo.lock` records the
+   new workspace version (release checks use `--locked`), then
+   `node scripts/check-release-tag.mjs vX.Y.Z` to confirm the tag name matches. Commit both
+   `Cargo.toml` and `Cargo.lock` in a release PR into `dev` if the version differs from the
+   previous release.
+3. **Fetch `dev`, then fast-forward `main` to it**:
 
    ```sh
+   git fetch origin
+   git switch dev
+   git pull --ff-only origin dev
    git switch main
    git pull --ff-only origin main
    git merge --ff-only dev
    git push origin main
    ```
+
+   Check that the local `dev` you promoted is the reviewed `origin/dev` tip (CI green)
+   before merging into `main`.
 
 4. **Tag the release** on `main` and push the tag:
 
@@ -85,8 +96,9 @@ published, prefer a new patch release over replacing the tag.
 | macOS arm64 / x64 | `.app` directory in DMG | Built on `macos-15` (arm64) and `macos-15-intel` (x64); one DMG per architecture, **unsigned** for now. |
 
 Runtime expectations on Linux: glibc 2.35+, a desktop session with X11 or Wayland, and the
-usual desktop libraries (`libxkbcommon0`, `libwayland-client0`). The DEB declares those
-dependencies; RPM users should install the equivalent libraries if missing.
+usual desktop libraries (`libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`). The
+DEB declares those dependencies, and the RPM explicitly requires the provider of
+`libxkbcommon-x11.so.0()(64bit)` because winit loads it dynamically on X11.
 
 Every release build uses `--locked` so `Cargo.lock` must be committed and current. Release
 artifacts are written under `dist/` in each packaging job and uploaded as workflow
@@ -100,13 +112,22 @@ The same package steps run locally on each target OS after installing
 ```sh
 cargo install cargo-packager --locked --version 0.11.8
 cargo build --release --locked -p kubecraft
+mkdir -p dist
+
+# Linux AppImage: stage AppRun and the xkbcommon library mappings first, then restore the manifest
+bash scripts/prepare-appimage.sh
 cargo packager --release -p kubecraft --out-dir dist
-# Linux only:
+git checkout -- crates/kubecraft/Cargo.toml
+
+# Linux RPM (after building):
+cargo install cargo-generate-rpm --locked --version 0.21.1
 cargo generate-rpm -p crates/kubecraft -o dist
 ```
 
-Format selection is automatic from the metadata in `crates/kubecraft/Cargo.toml`; restrict
-it with `--formats deb,appimage`, `--formats nsis` or `--formats app,dmg` as needed.
+On Windows use `--formats nsis --out-dir dist\windows` (create the directory first) and on
+macOS `--formats app,dmg --out-dir dist\macos` (create it first); the workflow renames the
+DMG and archives the `.app` bundle per architecture before uploading. Format selection is
+also automatic from the metadata in `crates/kubecraft/Cargo.toml`.
 
 ## What is not automated yet
 
