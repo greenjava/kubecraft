@@ -53,6 +53,18 @@ parses the JSON into the same `ResourceList` rows as Kubernetes resources, and s
 clear error when helm is missing. Favorites are persisted as a JSON list of sidebar keys
 in the user configuration directory.
 
+## Live watch, terminal and metrics
+
+`kubecraft-core::watch` lists a resource, keeps a map keyed by namespace/name, consumes
+Kubernetes watch events, pushes snapshots to the UI and reconnects after stream closure.
+The app runs at most one watch for the active context/page behind a `tokio::sync::watch`
+stop channel. `kubecraft-core::terminal` opens an interactive TTY exec through the
+Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout with
+an async input channel and output events; the dock renders sanitized monospace output and
+a command input line. `kubecraft-core::metrics` lists `PodMetrics` from
+`metrics.k8s.io/v1beta1`, parses CPU/memory quantities, and the overview keeps a 48-sample
+history for CPU and memory sparklines and top-pod bars.
+
 ## Extensions (planned)
 
 Extensions are WebAssembly components loaded in a sandboxed host runtime. They receive

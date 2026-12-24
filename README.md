@@ -66,6 +66,13 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with a
   refresh action.
+- **Terminal**: pod details open an interactive `/bin/sh` session in the bottom dock over
+  the Kubernetes exec WebSocket; commands are sent from an input line and output appears
+  live in the terminal pane.
+- **Live watch**: while viewing pods, the overview, or a built-in resource page, Kubernetes
+  watch streams keep the table updated in real time and reconnect automatically.
+- **Metrics**: the cluster overview queries metrics-server (`metrics.k8s.io/v1beta1`) every
+  five seconds and draws CPU and memory sparklines plus the top pods by CPU and memory.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
   Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
   from the details drawer.
@@ -74,8 +81,9 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
 
 ## Status
 
-Milestone 3: Freelens-style workspace with kubeconfig management, generic resource
-browser, favorites, Helm CLI pages, pod logs, delete/scale/YAML actions and navigation
-history. Still to come: interactive pod terminal, live watches, metrics graphs, remaining
-webhook/admission pages and the active WebAssembly extension host. See
+Milestone 4: Freelens-style workspace with kubeconfig management, generic resource
+browser, favorites, Helm CLI pages, pod logs and line-based interactive terminal, live
+watch streams, metrics-server graphs, delete/scale/YAML actions and navigation history.
+Still to come: remaining webhook/admission pages and the active WebAssembly extension
+host; terminal is line-oriented rather than a full VT emulator. See
 `docs/ARCHITECTURE.md`.

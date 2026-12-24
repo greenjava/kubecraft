@@ -1,0 +1,3 @@
+- Stream pods, the overview and built-in resource pages with Kubernetes watch streams that update tables live and reconnect on closure.
+- Add an interactive pod terminal in the dock over the Kubernetes exec WebSocket with line input and live sanitized output.
+- Query metrics-server every five seconds on the cluster overview and draw CPU and memory sparklines plus top pods by CPU and memory.

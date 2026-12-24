@@ -9,19 +9,24 @@ pub mod error;
 pub mod favorites;
 pub mod helm;
 pub mod logs;
+pub mod metrics;
 pub mod pods;
 pub mod resources;
 pub mod session;
 pub mod store;
+pub mod terminal;
+pub mod watch;
 
 pub use config::{
     ContextInfo, Inventory, inventory_from_yaml, load_inventory, load_inventory_from,
 };
 pub use error::CoreError;
+pub use metrics::{MetricSample, fetch_pod_metrics, fetch_pod_metrics_from};
 pub use pods::{PodRow, list_pods};
 pub use resources::{
     ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone, fetch_resources,
-    fetch_resources_from, list_resources, resource_def, resource_supported, yaml_for_raw,
+    fetch_resources_from, list_resources, resource_def, resource_supported, row_from_object,
+    yaml_for_raw,
 };
 pub use session::{fetch_pods, fetch_pods_from};
 pub use store::KubeconfigStore;

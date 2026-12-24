@@ -571,6 +571,11 @@ pub async fn list_resources(client: Client, def: ResourceDef) -> Result<Resource
     })
 }
 
+/// Converts a dynamic Kubernetes object into a table row for `def`.
+pub fn row_from_object(def: &ResourceDef, object: DynamicObject) -> ResourceRow {
+    resource_row(def, object)
+}
+
 fn resource_row(def: &ResourceDef, object: DynamicObject) -> ResourceRow {
     let raw = serde_json::to_value(&object).unwrap_or(Value::Null);
     let name = object.metadata.name.clone().unwrap_or_default();

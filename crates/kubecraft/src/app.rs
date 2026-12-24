@@ -1,7 +1,7 @@
 //! Kubecraft's main window, reproducing the Freelens workspace layout: top navigation
 //! bar, cluster sidebar, resource pages, details drawer, bottom dock and status bar.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,8 +11,10 @@ use egui::{
     Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
+use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::{
-    ContextInfo, KubeconfigStore, PodRow, ResourceList, ResourceRow, Tone, resource_def,
+    ContextInfo, KubeconfigStore, MetricSample, PodRow, ResourceList, ResourceRow, Tone,
+    resource_def,
 };
 
 use crate::nav::{NavSection, Page, section_for_page, sections};
@@ -72,6 +74,49 @@ enum WorkerEvent {
         refresh: ActionRefresh,
         result: Result<(), String>,
     },
+    TerminalOutput {
+        data: Vec<u8>,
+    },
+    TerminalClosed {
+        error: Option<String>,
+    },
+    PodsWatched {
+        context: ActiveContext,
+        pods: Vec<PodRow>,
+    },
+    ResourceWatched {
+        context: ActiveContext,
+        title_key: &'static str,
+        list: ResourceList,
+    },
+    MetricsLoaded {
+        context: ActiveContext,
+        samples: Vec<MetricSample>,
+    },
+    MetricsFailed {
+        context: ActiveContext,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchTarget {
+    Pods,
+    Resource(&'static str),
+}
+
+enum MetricsState {
+    Idle,
+    Loading,
+    Ready(Vec<MetricSample>),
+    Failed(String),
+}
+
+enum TerminalState {
+    Idle,
+    Starting,
+    Running,
+    Closed(Option<String>),
 }
 
 enum LoadState {
@@ -223,6 +268,16 @@ pub struct KubecraftApp {
     show_yaml: bool,
     yaml_buffer: String,
     yaml_key: Option<ResourceKey>,
+    terminal_state: TerminalState,
+    terminal_output: String,
+    terminal_input: Option<tokio::sync::mpsc::UnboundedSender<TerminalInput>>,
+    terminal_line: String,
+    terminal_pod: Option<(String, String)>,
+    watch_stop: Option<tokio::sync::watch::Sender<bool>>,
+    watch_target: Option<(ActiveContext, WatchTarget)>,
+    metrics: MetricsState,
+    metrics_history: VecDeque<(f64, f64)>,
+    last_metrics_refresh: Instant,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -292,6 +347,16 @@ impl KubecraftApp {
             show_yaml: false,
             yaml_buffer: String::new(),
             yaml_key: None,
+            terminal_state: TerminalState::Idle,
+            terminal_output: String::new(),
+            terminal_input: None,
+            terminal_line: String::new(),
+            terminal_pod: None,
+            watch_stop: None,
+            watch_target: None,
+            metrics: MetricsState::Idle,
+            metrics_history: VecDeque::new(),
+            last_metrics_refresh: Instant::now() - Duration::from_secs(10),
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -398,6 +463,11 @@ impl KubecraftApp {
         let previous = self.selected.clone();
         self.reload_inventory();
         if self.selected != previous {
+            self.stop_watch();
+            self.close_terminal();
+            self.metrics = MetricsState::Idle;
+            self.metrics_history.clear();
+            self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
             self.back_stack.clear();
             self.forward_stack.clear();
             self.connection = LoadState::Idle;
@@ -456,6 +526,11 @@ impl KubecraftApp {
             return;
         }
         self.selected = Some(active);
+        self.stop_watch();
+        self.close_terminal();
+        self.metrics = MetricsState::Idle;
+        self.metrics_history.clear();
+        self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
         self.back_stack.clear();
         self.forward_stack.clear();
         self.connection = LoadState::Idle;
@@ -506,19 +581,7 @@ impl KubecraftApp {
             match event {
                 WorkerEvent::Loaded { context, pods } => {
                     if self.selected.as_ref() == Some(&context) {
-                        if let Some((namespace, name)) = &self.selected_pod
-                            && !pods
-                                .iter()
-                                .any(|pod| &pod.namespace == namespace && &pod.name == name)
-                        {
-                            self.selected_pod = None;
-                        }
-                        if let Some(namespace) = &self.namespace_filter
-                            && !pods.iter().any(|pod| &pod.namespace == namespace)
-                        {
-                            self.namespace_filter = None;
-                        }
-                        self.connection = LoadState::Ready(pods);
+                        self.apply_pods(pods);
                     }
                 }
                 WorkerEvent::Failed { context, message } => {
@@ -575,8 +638,289 @@ impl KubecraftApp {
                     }
                     Err(message) => self.action_error = Some(message),
                 },
+                WorkerEvent::TerminalOutput { data } => {
+                    if matches!(
+                        self.terminal_state,
+                        TerminalState::Starting | TerminalState::Running
+                    ) {
+                        self.terminal_state = TerminalState::Running;
+                    }
+                    self.terminal_output
+                        .push_str(&String::from_utf8_lossy(&data));
+                    if self.terminal_output.len() > 200_000 {
+                        let mut split = self.terminal_output.len() - 180_000;
+                        while split < self.terminal_output.len()
+                            && !self.terminal_output.is_char_boundary(split)
+                        {
+                            split += 1;
+                        }
+                        self.terminal_output.drain(..split);
+                    }
+                }
+                WorkerEvent::TerminalClosed { error } => {
+                    self.terminal_input = None;
+                    self.terminal_state = TerminalState::Closed(error);
+                }
+                WorkerEvent::PodsWatched { context, pods } => {
+                    if self.selected.as_ref() == Some(&context)
+                        && matches!(self.page, Page::Overview | Page::Resource("nav-pods"))
+                    {
+                        self.apply_pods(pods);
+                    }
+                }
+                WorkerEvent::ResourceWatched {
+                    context,
+                    title_key,
+                    list,
+                } => {
+                    if self.selected.as_ref() == Some(&context)
+                        && self.resource_key == Some(title_key)
+                        && self.page == Page::Resource(title_key)
+                    {
+                        if let Some((namespace, name)) = &self.selected_resource
+                            && !list
+                                .rows
+                                .iter()
+                                .any(|row| &row.namespace == namespace && &row.name == name)
+                        {
+                            self.selected_resource = None;
+                        }
+                        self.resource_load = ResourceLoad::Ready(list);
+                    }
+                }
+                WorkerEvent::MetricsLoaded { context, samples } => {
+                    if self.selected.as_ref() == Some(&context) {
+                        let cpu: f64 = samples.iter().map(|sample| sample.cpu_millicores).sum();
+                        let memory: f64 = samples.iter().map(|sample| sample.memory_bytes).sum();
+                        self.metrics_history.push_back((cpu, memory));
+                        while self.metrics_history.len() > 48 {
+                            self.metrics_history.pop_front();
+                        }
+                        self.metrics = MetricsState::Ready(samples);
+                    }
+                }
+                WorkerEvent::MetricsFailed { context, message } => {
+                    if self.selected.as_ref() == Some(&context)
+                        && !matches!(self.metrics, MetricsState::Ready(_))
+                    {
+                        self.metrics = MetricsState::Failed(message);
+                    }
+                }
             }
         }
+    }
+
+    fn apply_pods(&mut self, pods: Vec<PodRow>) {
+        if let Some((namespace, name)) = &self.selected_pod
+            && !pods
+                .iter()
+                .any(|pod| &pod.namespace == namespace && &pod.name == name)
+        {
+            self.selected_pod = None;
+        }
+        if let Some(namespace) = &self.namespace_filter
+            && !pods.iter().any(|pod| &pod.namespace == namespace)
+        {
+            self.namespace_filter = None;
+        }
+        self.connection = LoadState::Ready(pods);
+    }
+
+    fn stop_watch(&mut self) {
+        if let Some(stop) = self.watch_stop.take() {
+            let _ = stop.send(true);
+        }
+        self.watch_target = None;
+    }
+
+    fn close_terminal(&mut self) {
+        if let Some(input) = self.terminal_input.take() {
+            let _ = input.send(TerminalInput::Close);
+        }
+        self.terminal_state = TerminalState::Idle;
+        self.terminal_output.clear();
+        self.terminal_line.clear();
+        self.terminal_pod = None;
+    }
+
+    fn open_terminal_for_pod(
+        &mut self,
+        ctx: &egui::Context,
+        namespace: String,
+        name: String,
+        container: Option<String>,
+    ) {
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        self.close_terminal();
+        self.open_dock_tab(DockKind::Terminal);
+        let title = format!("{} · {}", t("dock-terminal"), name);
+        if let Some(tab) = self
+            .dock
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.kind == DockKind::Terminal)
+        {
+            tab.title = title;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.terminal_input = Some(input_tx);
+        self.terminal_state = TerminalState::Starting;
+        self.terminal_output.clear();
+        self.terminal_pod = Some((namespace.clone(), name.clone()));
+        let request = TerminalRequest {
+            kubeconfig: match &active.source {
+                ContextSource::Default => None,
+                ContextSource::File(path) => Some(path.clone()),
+            },
+            context: active.name,
+            namespace,
+            pod: name,
+            container,
+        };
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(async move {
+            kubecraft_core::terminal::run_terminal(request, input_rx, move |event| {
+                let worker_event = match event {
+                    TerminalEvent::Output(data) => WorkerEvent::TerminalOutput { data },
+                    TerminalEvent::Closed(error) => WorkerEvent::TerminalClosed { error },
+                };
+                let _ = tx.send(worker_event);
+                repaint.request_repaint();
+            })
+            .await;
+        });
+    }
+
+    fn ensure_watch(&mut self, ctx: &egui::Context) {
+        let desired: Option<(ActiveContext, WatchTarget)> = match (&self.selected, self.page) {
+            (Some(active), Page::Overview | Page::Resource("nav-pods"))
+                if matches!(self.connection, LoadState::Ready(_)) =>
+            {
+                Some((active.clone(), WatchTarget::Pods))
+            }
+            (Some(active), Page::Resource(key))
+                if key != "nav-pods"
+                    && kubecraft_core::resource_supported(key)
+                    && matches!(self.resource_load, ResourceLoad::Ready(_)) =>
+            {
+                Some((active.clone(), WatchTarget::Resource(key)))
+            }
+            _ => None,
+        };
+        if self.watch_target == desired {
+            return;
+        }
+        self.stop_watch();
+        let Some((active, target)) = desired else {
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let kubeconfig = match &active.source {
+            ContextSource::Default => None,
+            ContextSource::File(path) => Some(path.clone()),
+        };
+        let context_name = active.name.clone();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        match target {
+            WatchTarget::Pods => {
+                let context = active.clone();
+                runtime.spawn(async move {
+                    kubecraft_core::watch::watch_pods(
+                        kubeconfig,
+                        context_name,
+                        stop_rx,
+                        move |pods| {
+                            let _ = tx.send(WorkerEvent::PodsWatched {
+                                context: context.clone(),
+                                pods,
+                            });
+                            repaint.request_repaint();
+                        },
+                    )
+                    .await;
+                });
+            }
+            WatchTarget::Resource(title_key) => {
+                let context = active.clone();
+                runtime.spawn(async move {
+                    kubecraft_core::watch::watch_resource(
+                        title_key,
+                        kubeconfig,
+                        context_name,
+                        stop_rx,
+                        move |list| {
+                            let _ = tx.send(WorkerEvent::ResourceWatched {
+                                context: context.clone(),
+                                title_key,
+                                list,
+                            });
+                            repaint.request_repaint();
+                        },
+                    )
+                    .await;
+                });
+            }
+        }
+        self.watch_stop = Some(stop_tx);
+        self.watch_target = Some((active, target));
+    }
+
+    fn ensure_metrics(&mut self, ctx: &egui::Context) {
+        if self.page != Page::Overview
+            || !matches!(self.connection, LoadState::Ready(_))
+            || self.selected.is_none()
+        {
+            return;
+        }
+        if matches!(self.metrics, MetricsState::Loading)
+            || self.last_metrics_refresh.elapsed() < Duration::from_secs(5)
+        {
+            return;
+        }
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        self.last_metrics_refresh = Instant::now();
+        if !matches!(self.metrics, MetricsState::Ready(_)) {
+            self.metrics = MetricsState::Loading;
+        }
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(async move {
+            let result = match &active.source {
+                ContextSource::Default => {
+                    kubecraft_core::metrics::fetch_pod_metrics(&active.name).await
+                }
+                ContextSource::File(path) => {
+                    kubecraft_core::metrics::fetch_pod_metrics_from(path, &active.name).await
+                }
+            };
+            let event = match result {
+                Ok(samples) => WorkerEvent::MetricsLoaded {
+                    context: active,
+                    samples,
+                },
+                Err(error) => WorkerEvent::MetricsFailed {
+                    context: active,
+                    message: error.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+            repaint.request_repaint();
+        });
     }
 
     fn start_logs_load(&mut self, ctx: &egui::Context, namespace: String, name: String) {
@@ -1441,86 +1785,97 @@ impl KubecraftApp {
     fn overview_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut start = false;
         let mut open_pods = false;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.label(
-                    RichText::new(t("overview-title"))
-                        .size(20.0)
-                        .strong()
-                        .color(p.text_accent),
-                );
-                ui.add_space(10.0);
-                if let Some(context) = self.selected_context().cloned() {
-                    let none = t("no-value");
-                    let facts = [
-                        ("context-label", context.name.clone()),
-                        ("cluster-label", context.cluster.clone()),
-                        (
-                            "api-server-label",
-                            context.server.clone().unwrap_or_else(|| none.clone()),
-                        ),
-                        (
-                            "namespace-label",
-                            context
-                                .namespace
-                                .clone()
-                                .unwrap_or_else(|| "All".to_owned()),
-                        ),
-                    ];
-                    info_strip(ui, p, &facts);
-                }
-                ui.add_space(16.0);
+                Frame::new()
+                    .fill(p.main_bg)
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        ui.label(
+                            RichText::new(t("overview-title"))
+                                .size(20.0)
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.add_space(10.0);
+                        if let Some(context) = self.selected_context().cloned() {
+                            let none = t("no-value");
+                            let facts = [
+                                ("context-label", context.name.clone()),
+                                ("cluster-label", context.cluster.clone()),
+                                (
+                                    "api-server-label",
+                                    context.server.clone().unwrap_or_else(|| none.clone()),
+                                ),
+                                (
+                                    "namespace-label",
+                                    context
+                                        .namespace
+                                        .clone()
+                                        .unwrap_or_else(|| "All".to_owned()),
+                                ),
+                            ];
+                            info_strip(ui, p, &facts);
+                        }
+                        ui.add_space(16.0);
 
-                let failure = match &self.connection {
-                    LoadState::Failed(message) => Some(message.clone()),
-                    _ => None,
-                };
-                if let Some(message) = failure {
-                    Frame::new()
-                        .fill(p.content_bg)
-                        .corner_radius(4.0)
-                        .inner_margin(16)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(t("error-title"))
-                                    .strong()
-                                    .color(p.color_soft_error),
-                            );
-                            ui.label(RichText::new(message).color(p.text_primary));
-                            ui.add_space(8.0);
-                            if ui.button(t("retry")).clicked() {
-                                start = true;
+                        let failure = match &self.connection {
+                            LoadState::Failed(message) => Some(message.clone()),
+                            _ => None,
+                        };
+                        if let Some(message) = failure {
+                            Frame::new()
+                                .fill(p.content_bg)
+                                .corner_radius(4.0)
+                                .inner_margin(16)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(t("error-title"))
+                                            .strong()
+                                            .color(p.color_soft_error),
+                                    );
+                                    ui.label(RichText::new(message).color(p.text_primary));
+                                    ui.add_space(8.0);
+                                    if ui.button(t("retry")).clicked() {
+                                        start = true;
+                                    }
+                                });
+                        } else if matches!(self.connection, LoadState::Loading) {
+                            Frame::new()
+                                .fill(p.content_bg)
+                                .corner_radius(4.0)
+                                .inner_margin(32)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(t("connecting")).color(p.text_primary),
+                                        );
+                                    });
+                                });
+                        } else if matches!(self.connection, LoadState::Idle) {
+                            Frame::new()
+                                .fill(p.content_bg)
+                                .corner_radius(4.0)
+                                .inner_margin(16)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(t("pods-idle-hint")).color(p.text_primary),
+                                    );
+                                    ui.add_space(8.0);
+                                    if ui.button(t("connect-load-pods")).clicked() {
+                                        start = true;
+                                    }
+                                });
+                        } else {
+                            if self.overview_cards(ui, p) {
+                                open_pods = true;
                             }
-                        });
-                } else if matches!(self.connection, LoadState::Loading) {
-                    Frame::new()
-                        .fill(p.content_bg)
-                        .corner_radius(4.0)
-                        .inner_margin(32)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(t("connecting")).color(p.text_primary));
-                            });
-                        });
-                } else if matches!(self.connection, LoadState::Idle) {
-                    Frame::new()
-                        .fill(p.content_bg)
-                        .corner_radius(4.0)
-                        .inner_margin(16)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(t("pods-idle-hint")).color(p.text_primary));
-                            ui.add_space(8.0);
-                            if ui.button(t("connect-load-pods")).clicked() {
-                                start = true;
-                            }
-                        });
-                } else if self.overview_cards(ui, p) {
-                    open_pods = true;
-                }
+                            self.metrics_ui(ui, p);
+                        }
+                    });
             });
         if open_pods {
             self.open_page(Page::Resource("nav-pods"));
@@ -1654,6 +2009,122 @@ impl KubecraftApp {
                 }
             });
         open_pods
+    }
+
+    fn metrics_ui(&self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(16.0);
+        match &self.metrics {
+            MetricsState::Failed(message) if self.metrics_history.is_empty() => {
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(4.0)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t("metrics-unavailable"))
+                                .strong()
+                                .color(p.color_soft_error),
+                        );
+                        ui.label(
+                            RichText::new(message.as_str())
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                    });
+            }
+            MetricsState::Idle | MetricsState::Loading if self.metrics_history.is_empty() => {
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(4.0)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(t("metrics-loading")).color(p.text_primary));
+                        });
+                    });
+            }
+            MetricsState::Ready(samples) => {
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(4.0)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(t("metrics-title"))
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.add_space(8.0);
+                        let (cpu_total, mem_total) =
+                            self.metrics_history.back().copied().unwrap_or((0.0, 0.0));
+                        let cpu_values: Vec<f64> =
+                            self.metrics_history.iter().map(|(cpu, _)| *cpu).collect();
+                        let mem_values: Vec<f64> = self
+                            .metrics_history
+                            .iter()
+                            .map(|(_, memory)| *memory)
+                            .collect();
+                        ui.horizontal_top(|ui| {
+                            let width = ((ui.available_width() - 24.0) / 2.0).max(200.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(width, 110.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  {}",
+                                            t("metrics-cpu"),
+                                            format_cpu(cpu_total)
+                                        ))
+                                        .size(13.0)
+                                        .color(p.text_primary),
+                                    );
+                                    sparkline(ui, p, &cpu_values, p.color_info, 70.0);
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(width, 110.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  {}",
+                                            t("metrics-memory"),
+                                            format_memory(mem_total)
+                                        ))
+                                        .size(13.0)
+                                        .color(p.text_primary),
+                                    );
+                                    sparkline(ui, p, &mem_values, p.color_success, 70.0);
+                                },
+                            );
+                        });
+                        ui.add_space(12.0);
+                        metric_bars(
+                            ui,
+                            p,
+                            &t("metrics-top-cpu"),
+                            samples,
+                            |sample| sample.cpu_millicores,
+                            format_cpu,
+                            p.color_info,
+                        );
+                        ui.add_space(10.0);
+                        metric_bars(
+                            ui,
+                            p,
+                            &t("metrics-top-memory"),
+                            samples,
+                            |sample| sample.memory_bytes,
+                            format_memory,
+                            p.color_success,
+                        );
+                    });
+            }
+            _ => {}
+        }
     }
 
     fn pods_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2640,7 +3111,7 @@ impl KubecraftApp {
             self.start_logs_load(ui.ctx(), selected.0.clone(), selected.1.clone());
         }
         if open_terminal {
-            self.open_dock_tab(DockKind::Terminal);
+            self.open_terminal_for_pod(ui.ctx(), selected.0.clone(), selected.1.clone(), None);
         }
         if ask_delete {
             self.delete_target = Some(DeleteTarget::Pod {
@@ -2707,7 +3178,16 @@ impl KubecraftApp {
             },
         );
         if let Some(kind) = add_kind {
-            self.open_dock_tab(kind);
+            match kind {
+                DockKind::Terminal => {
+                    if let Some((namespace, name)) = self.selected_pod.clone() {
+                        self.open_terminal_for_pod(ui.ctx(), namespace, name, None);
+                    } else {
+                        self.open_dock_tab(DockKind::Terminal);
+                    }
+                }
+                DockKind::Logs => self.open_dock_tab(DockKind::Logs),
+            }
         }
         if let Some(id) = select_tab {
             self.dock.active = Some(id);
@@ -2730,17 +3210,115 @@ impl KubecraftApp {
         {
             match kind {
                 DockKind::Terminal => {
-                    let message = t("dock-terminal-placeholder");
-                    Frame::new()
-                        .fill(p.dock_info_bg)
-                        .inner_margin(Margin::same(16))
-                        .show(ui, |ui| {
-                            ui.set_min_size(vec2(ui.available_width(), 150.0));
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(56.0);
-                                ui.label(RichText::new(message).color(p.text_primary));
+                    if self.terminal_pod.is_none()
+                        && matches!(self.terminal_state, TerminalState::Idle)
+                    {
+                        let message = t("terminal-hint");
+                        Frame::new()
+                            .fill(p.dock_info_bg)
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.set_min_size(vec2(ui.available_width(), 150.0));
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(56.0);
+                                    ui.label(RichText::new(message).color(p.text_primary));
+                                });
                             });
-                        });
+                    } else {
+                        Frame::new()
+                            .fill(p.dock_info_bg)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_size(vec2(ui.available_width(), 150.0));
+                                ui.horizontal(|ui| match &self.terminal_state {
+                                    TerminalState::Starting => {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(t("terminal-starting"))
+                                                .size(12.0)
+                                                .color(p.text_primary),
+                                        );
+                                    }
+                                    TerminalState::Running => {
+                                        ui.label(
+                                            RichText::new(t("terminal-connected"))
+                                                .size(12.0)
+                                                .color(p.color_success),
+                                        );
+                                    }
+                                    TerminalState::Closed(None) => {
+                                        ui.label(
+                                            RichText::new(t("terminal-closed"))
+                                                .size(12.0)
+                                                .color(p.text_primary),
+                                        );
+                                    }
+                                    TerminalState::Closed(Some(error)) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {error}",
+                                                t("terminal-closed")
+                                            ))
+                                            .size(12.0)
+                                            .color(p.color_soft_error),
+                                        );
+                                    }
+                                    TerminalState::Idle => {}
+                                });
+                                let available = (ui.available_height() - 40.0).max(80.0);
+                                let cleaned = sanitize_terminal_output(&self.terminal_output);
+                                Frame::new().fill(p.main_bg).inner_margin(8).show(ui, |ui| {
+                                    ui.set_min_size(vec2(ui.available_width(), available - 16.0));
+                                    egui::ScrollArea::vertical()
+                                        .stick_to_bottom(true)
+                                        .max_height(available - 16.0)
+                                        .show(ui, |ui| {
+                                            if cleaned.is_empty() {
+                                                ui.label(
+                                                    RichText::new(t("terminal-starting"))
+                                                        .color(p.text_primary),
+                                                );
+                                            } else {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(cleaned)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(p.text_accent),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                        });
+                                });
+                                if self.terminal_input.is_some() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let response = ui.add(
+                                            egui::TextEdit::singleline(&mut self.terminal_line)
+                                                .hint_text(t("terminal-input-hint"))
+                                                .desired_width(
+                                                    (ui.available_width() - 44.0).max(120.0),
+                                                ),
+                                        );
+                                        let entered = response.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let send_clicked =
+                                            ui.button(RichText::new(ph::CARET_RIGHT)).clicked();
+                                        if entered || send_clicked {
+                                            if let Some(input) = &self.terminal_input {
+                                                let mut line =
+                                                    std::mem::take(&mut self.terminal_line);
+                                                line.push('\n');
+                                                let _ = input
+                                                    .send(TerminalInput::Data(line.into_bytes()));
+                                            }
+                                            response.request_focus();
+                                        }
+                                    });
+                                }
+                            });
+                    }
                 }
                 DockKind::Logs => {
                     Frame::new()
@@ -2830,7 +3408,15 @@ impl KubecraftApp {
     }
 
     fn close_dock_tab(&mut self, id: u64) {
+        let closing_terminal = self
+            .dock
+            .tabs
+            .iter()
+            .any(|tab| tab.id == id && tab.kind == DockKind::Terminal);
         self.dock.tabs.retain(|tab| tab.id != id);
+        if closing_terminal {
+            self.close_terminal();
+        }
         if self.dock.active == Some(id) {
             self.dock.active = self.dock.tabs.last().map(|tab| tab.id);
         }
@@ -2855,6 +3441,8 @@ impl eframe::App for KubecraftApp {
             }
         }
         self.ensure_resource_load(ui.ctx());
+        self.ensure_watch(ui.ctx());
+        self.ensure_metrics(ui.ctx());
         let p = Palette::of(self.dark);
         let status_fill = if matches!(self.connection, LoadState::Failed(_)) {
             p.color_error
@@ -3384,6 +3972,167 @@ fn page_is_namespaced(page: Page) -> bool {
     }
 }
 
+fn sanitize_terminal_output(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if ch == '\r' {
+            continue;
+        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+fn format_cpu(millicores: f64) -> String {
+    if millicores >= 1000.0 {
+        format!("{:.2} cores", millicores / 1000.0)
+    } else {
+        format!("{millicores:.0}m")
+    }
+}
+
+fn format_memory(bytes: f64) -> String {
+    let gib = bytes / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 1.0 {
+        format!("{gib:.2} GiB")
+    } else {
+        format!("{:.1} MiB", bytes / (1024.0 * 1024.0))
+    }
+}
+
+fn shorten_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        name.to_owned()
+    } else {
+        let mut short: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    }
+}
+
+fn sparkline(ui: &mut egui::Ui, p: &Palette, values: &[f64], color: Color32, height: f32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, p.main_bg);
+    for index in 1..4 {
+        let y = rect.top() + rect.height() * index as f32 / 4.0;
+        ui.painter().line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0, p.border),
+        );
+    }
+    if values.len() < 2 {
+        return;
+    }
+    let max = values.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+    let points: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let x = rect.left() + rect.width() * index as f32 / (values.len() - 1) as f32;
+            let y =
+                rect.bottom() - (rect.height() * (*value / max) as f32).clamp(0.0, rect.height());
+            pos2(x, y)
+        })
+        .collect();
+    for pair in points.windows(2) {
+        ui.painter()
+            .line_segment([pair[0], pair[1]], Stroke::new(2.0, color));
+    }
+}
+
+fn metric_bars(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    samples: &[MetricSample],
+    value: impl Fn(&MetricSample) -> f64,
+    format: impl Fn(f64) -> String,
+    color: Color32,
+) {
+    ui.label(RichText::new(title).size(12.0).color(p.text_primary));
+    let mut sorted: Vec<&MetricSample> = samples.iter().collect();
+    sorted.sort_by(|a, b| {
+        value(b)
+            .partial_cmp(&value(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    sorted.truncate(5);
+    let max = sorted
+        .first()
+        .map(|sample| value(sample))
+        .unwrap_or(0.0)
+        .max(1.0);
+    for sample in sorted {
+        let amount = value(sample);
+        let label = match &sample.namespace {
+            Some(namespace) => format!("{namespace}/{}", sample.name),
+            None => sample.name.clone(),
+        };
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(190.0, 16.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(shorten_name(&label, 28))
+                                .size(12.0)
+                                .color(p.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                },
+            );
+            let bar_width = (ui.available_width() - 86.0).max(60.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(bar_width, 12.0), Sense::hover());
+            ui.painter().rect_filled(rect, 2.0, p.layout_bg);
+            let fill = rect.width() * (amount / max).clamp(0.0, 1.0) as f32;
+            if fill > 0.0 {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(rect.min, vec2(fill, rect.height())),
+                    2.0,
+                    color,
+                );
+            }
+            ui.label(
+                RichText::new(format(amount))
+                    .size(12.0)
+                    .color(p.text_accent),
+            );
+        });
+    }
+}
+
 fn tone_color(p: &Palette, tone: Tone) -> Color32 {
     match tone {
         Tone::Normal => p.text_accent,
@@ -3902,5 +4651,11 @@ mod tests {
         assert!(!page_is_namespaced(Page::Resource("nav-namespaces")));
         assert!(page_is_namespaced(Page::Resource("nav-deployments")));
         assert!(page_is_namespaced(Page::Resource("nav-pods")));
+    }
+
+    #[test]
+    fn terminal_output_strips_ansi_and_control_sequences() {
+        let raw = "\u{1b}[32mhello\u{1b}[0m\r\nworld\u{7}";
+        assert_eq!(sanitize_terminal_output(raw), "hello\nworld");
     }
 }
