@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   tests:
-    uses: greenjava/ai-review-kit/.github/workflows/tests.yml@v0.5.1
+    uses: greenjava/ai-review-kit/.github/workflows/tests.yml@v0.6.0
     with:
       setup_command: |
         export PATH="$HOME/.cargo/bin:$PATH"
@@ -23,6 +23,11 @@ jobs:
         fi
         export PATH="$HOME/.cargo/bin:$PATH"
         rustup default stable
+        rustup component add rustfmt clippy
       test_command: |
         export PATH="$HOME/.cargo/bin:$PATH"
-        cargo test --locked --workspace
+        status=0
+        cargo fmt --all --check || status=1
+        cargo clippy --locked --workspace --all-targets -- -D warnings || status=1
+        cargo test --locked --workspace || status=1
+        exit "$status"

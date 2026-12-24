@@ -3,6 +3,14 @@ limits, concurrency, secrets, capability checks and mismatches with docs or the
 PR description. Skip style nitpicks already caught by rustfmt or Clippy. Do not
 review `Cargo.lock` unless dependency changes affect security or supply chain.
 
+Read the changed files thoroughly: read large files in full with read_file
+line ranges and use search_code to check usages of new fields, error flags,
+state and helpers across the workspace. Verify every new error field is consumed
+and surfaced, partial failures and stale async results are handled, unavailable
+metrics are not shown as zero, and Kubernetes semantics (pod-level resources,
+pod overhead, restartable init containers) are respected. Treat failing cargo
+fmt, clippy or test output as blocking findings with the exact error.
+
 - `crates/kubecraft-core/**`: this crate is headless and must not depend on egui
   or UI state. Flag panics (`unwrap`, `expect`, indexing) in non-test code,
   blocking I/O in async tasks, unbounded memory growth, missing error
