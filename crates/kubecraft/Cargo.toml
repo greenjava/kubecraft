@@ -23,3 +23,43 @@ egui-winit = { version = "0.37", default-features = false, features = ["clipboar
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 rfd = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+# Release packaging (cargo-packager). Paths are relative to this crate; release builds run through
+# .github/workflows/release.yml. RPM is built separately by cargo-generate-rpm below.
+[package.metadata.packager]
+product-name = "Kubecraft"
+identifier = "dev.kubecraft.desktop"
+description = "A native Kubernetes IDE"
+long-description = "Kubecraft is a native desktop Kubernetes IDE with kubeconfig context management, a resource browser, live watches, pod logs, a VT terminal, metrics graphs, Helm pages and WebAssembly extensions."
+homepage = "https://github.com/greenjava/kubecraft"
+publisher = "Kubecraft"
+authors = ["Kubecraft contributors"]
+category = "DeveloperTool"
+license-file = "../../LICENSE"
+resources = [{ src = "../../LICENSE", target = "licenses/LICENSE" }]
+icons = [
+  "../../assets/icons/32x32.png",
+  "../../assets/icons/128x128.png",
+  "../../assets/icons/icon.png",
+  "../../assets/icons/icon.ico",
+  "../../assets/icons/icon.icns",
+]
+binaries = [{ path = "kubecraft", main = true }]
+
+[package.metadata.packager.deb]
+depends = ["libxkbcommon0", "libwayland-client0"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "12.0"
+
+[package.metadata.generate-rpm]
+name = "kubecraft"
+summary = "A native Kubernetes IDE"
+license = "GPL-3.0-only"
+url = "https://github.com/greenjava/kubecraft"
+assets = [
+  { source = "target/release/kubecraft", dest = "/usr/bin/kubecraft", mode = "755" },
+  { source = "../../installer/kubecraft.desktop", dest = "/usr/share/applications/kubecraft.desktop", mode = "644" },
+  { source = "../../assets/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/kubecraft.png", mode = "644" },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/kubecraft/LICENSE", mode = "644", doc = true },
+]

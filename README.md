@@ -15,6 +15,13 @@ compatible with JavaScript extensions written for other applications.
 - `crates/kubecraft-ext` — extension manifest contract and the WIT interface for the
   future WebAssembly extension host.
 
+## Releases
+
+Tagging `vMAJOR.MINOR.PATCH` on `main` triggers the release workflow and publishes Linux
+(DEB, RPM, AppImage), Windows (NSIS) and macOS (DMG) packages with changelog notes. See
+[RELEASING.md](RELEASING.md) for the release checklist, version bump, tagging and packaging
+details.
+
 ## Build and run
 
 ```sh

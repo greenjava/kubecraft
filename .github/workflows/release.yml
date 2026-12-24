@@ -1,0 +1,318 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify release tag and checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag matches workspace version and main
+        run: |
+          node scripts/check-release-tag.mjs "$GITHUB_REF_NAME"
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libdbus-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint with Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+      - name: Preview release notes
+        run: node scripts/changelog.mjs notes "$GITHUB_REF_NAME"
+
+  linux:
+    name: Package Linux (${{ matrix.arch }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and packaging dependencies
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libdbus-1-dev patchelf file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build Kubecraft
+        run: cargo build --release --locked -p kubecraft --target "$TARGET"
+
+      - name: Stage AppImage launcher
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          # cargo-packager caches a downloaded AppRun without execute permission; preinstall a
+          # checksum-verified copy so appimagetool can run.
+          arch="${TARGET%%-*}"
+          case "$arch" in
+            x86_64) checksum=f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f ;;
+            aarch64) checksum=072f17c0895a85c490282fe5395c5007e5fc75da727e553b3b8fb680feb11578 ;;
+            *) echo "::error::Unsupported AppImage architecture $arch"; exit 1 ;;
+          esac
+          launcher="AppRun-$arch"
+          download="$RUNNER_TEMP/$launcher"
+          tools_dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/$launcher" -o "$download"
+          printf '%s  %s\n' "$checksum" "$download" | sha256sum --check
+          install -Dm755 "$download" "$tools_dir/$launcher"
+
+          # winit opens xkbcommon-x11 dynamically; include the native libraries in the AppImage.
+          multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          {
+            printf '\n[package.metadata.packager.appimage.files]\n'
+            for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
+              if [ -s "/usr/lib/$multiarch/$lib" ]; then
+                printf '"/usr/lib/%s/%s" = "usr/lib/%s"\n' "$multiarch" "$lib" "$lib"
+              fi
+            done
+          } >> crates/kubecraft/Cargo.toml
+
+      - name: Install packagers
+        timeout-minutes: 20
+        run: |
+          cargo install cargo-packager --locked --version 0.11.8
+          cargo install cargo-generate-rpm --locked --version 0.21.1
+
+      - name: Package DEB, AppImage and RPM
+        shell: bash
+        run: |
+          mkdir -p "dist/$TARGET"
+          cargo packager --release -p kubecraft --target "$TARGET" \
+            --formats deb,appimage --out-dir "dist/$TARGET"
+          cargo generate-rpm -p crates/kubecraft --target "$TARGET" -o "dist/$TARGET"
+          files=$(find "dist/$TARGET" -type f | wc -l)
+          if [ "$files" -lt 3 ]; then
+            echo "::error::Expected deb, AppImage and rpm artifacts in dist/$TARGET"
+            find "dist/$TARGET" -type f
+            exit 1
+          fi
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  windows:
+    name: Package Windows (x64)
+    needs: verify
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-windows-x64
+
+      - name: Build Kubecraft
+        run: cargo build --release --locked -p kubecraft --target "$env:TARGET"
+
+      - name: Install packager
+        shell: bash
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      - name: Package NSIS installer
+        shell: bash
+        run: |
+          cargo packager --release -p kubecraft --target "x86_64-pc-windows-msvc" \
+            --formats nsis --out-dir dist/windows
+          if ! compgen -G "dist/windows/*.exe" >/dev/null; then
+            echo "::error::Expected one NSIS .exe installer in dist/windows"
+            find dist/windows -type f
+            exit 1
+          fi
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  macos:
+    name: Package macOS (${{ matrix.arch }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build Kubecraft
+        run: cargo build --release --locked -p kubecraft --target "$TARGET"
+
+      - name: Install packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      - name: Package unsigned app and DMG
+        run: |
+          cargo packager --release -p kubecraft --target "$TARGET" \
+            --formats app,dmg --out-dir "dist/macos-$TARGET"
+          find "dist/macos-$TARGET" -type f
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, linux, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate release notes
+        run: node scripts/changelog.mjs notes "$GITHUB_REF_NAME" > release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          mapfile -d '' files < <(find dist -type f -print0)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No release artifacts downloaded"
+            exit 1
+          fi
+          gh release create "$tag" --draft --verify-tag \
+            --title "Kubecraft $tag" --notes-file release-notes.md
+          gh release upload "$tag" "${files[@]}" --clobber
+          if [[ "$tag" == *-* ]]; then
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$tag" --draft=false --prerelease=false --latest=true
+          fi
