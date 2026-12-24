@@ -13,6 +13,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb};
 
+use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText,
     Sense, Stroke, pos2, vec2,
@@ -25,6 +26,7 @@ use kubecraft_core::{
 };
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 
+use crate::ansi::ansi_log_job;
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette};
 
@@ -328,6 +330,8 @@ pub struct KubecraftApp {
     favorites: Vec<String>,
     logs_key: Option<PodKey>,
     logs_load: TextLoad,
+    logs_layout: Option<LayoutJob>,
+    logs_layout_theme: bool,
     delete_target: Option<DeleteTarget>,
     scale_target: Option<ScaleTarget>,
     scale_value: i32,
@@ -418,6 +422,8 @@ impl KubecraftApp {
             favorites: kubecraft_core::favorites::load_favorites(),
             logs_key: None,
             logs_load: TextLoad::Idle,
+            logs_layout: None,
+            logs_layout_theme: false,
             delete_target: None,
             scale_target: None,
             scale_value: 1,
@@ -735,11 +741,13 @@ impl KubecraftApp {
                 WorkerEvent::LogsLoaded { key, text } => {
                     if self.logs_key.as_ref() == Some(&key) {
                         self.logs_load = TextLoad::Ready(text);
+                        self.logs_layout = None;
                     }
                 }
                 WorkerEvent::LogsFailed { key, message } => {
                     if self.logs_key.as_ref() == Some(&key) {
                         self.logs_load = TextLoad::Failed(message);
+                        self.logs_layout = None;
                     }
                 }
                 WorkerEvent::ActionFinished { refresh, result } => match result {
@@ -1301,6 +1309,7 @@ impl KubecraftApp {
         let key = (namespace, name);
         self.logs_key = Some(key.clone());
         self.logs_load = TextLoad::Loading;
+        self.logs_layout = None;
         runtime.spawn(async move {
             let result = match &active.source {
                 ContextSource::Default => {
@@ -3420,75 +3429,87 @@ impl KubecraftApp {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(24)
+                egui::ScrollArea::vertical()
+                    .id_salt("add-cluster-scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(t("add-cluster-title"))
-                                .size(20.0)
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(t("add-cluster-note")).color(p.text_secondary));
-                        ui.add_space(12.0);
-                        if ui.button(t("add-cluster-choose-file")).clicked() {
-                            browse = true;
-                        }
-                        ui.add_space(10.0);
                         Frame::new()
-                            .fill(p.input_bg)
-                            .stroke(Stroke::new(1.0, p.input_border))
+                            .fill(p.content_bg)
                             .corner_radius(3.0)
-                            .inner_margin(8)
+                            .inner_margin(24)
                             .show(ui, |ui| {
-                                let response = ui.add(
-                                    egui::TextEdit::multiline(&mut self.add_yaml)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(18)
-                                        .hint_text(t("add-cluster-editor-hint")),
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(t("add-cluster-title"))
+                                        .size(20.0)
+                                        .strong()
+                                        .color(p.text_accent),
                                 );
-                                changed = response.changed();
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(t("add-cluster-note")).color(p.text_secondary),
+                                );
+                                ui.add_space(12.0);
+                                if ui.button(t("add-cluster-choose-file")).clicked() {
+                                    browse = true;
+                                }
+                                ui.add_space(10.0);
+                                Frame::new()
+                                    .fill(p.input_bg)
+                                    .stroke(Stroke::new(1.0, p.input_border))
+                                    .corner_radius(3.0)
+                                    .inner_margin(8)
+                                    .show(ui, |ui| {
+                                        let response = ui.add(
+                                            egui::TextEdit::multiline(&mut self.add_yaml)
+                                                .code_editor()
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(18)
+                                                .hint_text(t("add-cluster-editor-hint")),
+                                        );
+                                        changed = response.changed();
+                                    });
+                                if changed {
+                                    self.validate_add_cluster();
+                                }
+                                ui.add_space(8.0);
+                                if let Some(error) = &self.add_error {
+                                    ui.label(
+                                        RichText::new(t("add-cluster-errors"))
+                                            .strong()
+                                            .color(p.color_soft_error),
+                                    );
+                                    ui.label(
+                                        RichText::new(error.as_str()).color(p.color_soft_error),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                                if !self.add_contexts.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            t("add-cluster-contexts"),
+                                            self.add_contexts.join(", ")
+                                        ))
+                                        .color(p.text_primary),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                                let label = if self.add_contexts.len() == 1 {
+                                    t("add-cluster-single")
+                                } else {
+                                    t("add-cluster-plural")
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.add_contexts.is_empty(),
+                                        egui::Button::new(label),
+                                    )
+                                    .clicked()
+                                {
+                                    save = true;
+                                }
                             });
-                        if changed {
-                            self.validate_add_cluster();
-                        }
-                        ui.add_space(8.0);
-                        if let Some(error) = &self.add_error {
-                            ui.label(
-                                RichText::new(t("add-cluster-errors"))
-                                    .strong()
-                                    .color(p.color_soft_error),
-                            );
-                            ui.label(RichText::new(error.as_str()).color(p.color_soft_error));
-                            ui.add_space(8.0);
-                        }
-                        if !self.add_contexts.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {}",
-                                    t("add-cluster-contexts"),
-                                    self.add_contexts.join(", ")
-                                ))
-                                .color(p.text_primary),
-                            );
-                            ui.add_space(8.0);
-                        }
-                        let label = if self.add_contexts.len() == 1 {
-                            t("add-cluster-single")
-                        } else {
-                            t("add-cluster-plural")
-                        };
-                        if ui
-                            .add_enabled(!self.add_contexts.is_empty(), egui::Button::new(label))
-                            .clicked()
-                        {
-                            save = true;
-                        }
                     });
             });
         if browse
@@ -3748,7 +3769,7 @@ impl KubecraftApp {
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), 150.0));
-                ui.horizontal(|ui| match &self.terminal_state {
+                ui.horizontal_wrapped(|ui| match &self.terminal_state {
                     TerminalState::Starting => {
                         ui.spinner();
                         ui.label(
@@ -4060,6 +4081,19 @@ impl KubecraftApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_min_size(vec2(ui.available_width(), 150.0));
+                            if matches!(self.logs_load, TextLoad::Ready(_))
+                                && (self.logs_layout.is_none()
+                                    || self.logs_layout_theme != self.dark)
+                            {
+                                let layout = match &self.logs_load {
+                                    TextLoad::Ready(text) => {
+                                        Some(ansi_log_job(text, p.text_accent, p.dock_info_bg))
+                                    }
+                                    _ => None,
+                                };
+                                self.logs_layout = layout;
+                                self.logs_layout_theme = self.dark;
+                            }
                             match &self.logs_load {
                                 TextLoad::Loading => {
                                     ui.horizontal(|ui| {
@@ -4078,7 +4112,7 @@ impl KubecraftApp {
                                         reload_logs = true;
                                     }
                                 }
-                                TextLoad::Ready(text) => {
+                                TextLoad::Ready(_) => {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(t("dock-pod-logs"))
@@ -4101,11 +4135,14 @@ impl KubecraftApp {
                                     egui::ScrollArea::both().auto_shrink([false, false]).show(
                                         ui,
                                         |ui| {
-                                            ui.label(
-                                                RichText::new(text.as_str())
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(p.text_accent),
+                                            let job = match &self.logs_layout {
+                                                Some(job) => job.clone(),
+                                                None => LayoutJob::default(),
+                                            };
+                                            ui.add(
+                                                egui::Label::new(job)
+                                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                                    .selectable(true),
                                             );
                                         },
                                     );

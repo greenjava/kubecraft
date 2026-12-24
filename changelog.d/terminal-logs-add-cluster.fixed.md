@@ -1,0 +1,1 @@
+- Render ANSI colors in the pod logs dock, make the add-cluster page scrollable so its action button stays reachable, and explain the `get`/`create` RBAC verbs required when pod exec is forbidden.

@@ -13,6 +13,23 @@ const MAX_STDOUT: usize = 512 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Formats exec failures, explaining the RBAC verbs required by Kubernetes WebSocket exec.
+pub(crate) fn exec_error_message(error: &kube::Error, namespace: &str) -> String {
+    if let kube::Error::Api(status) = error
+        && status.is_forbidden()
+    {
+        let hint = format!(
+            "exec forbidden: Kubernetes RBAC must allow verbs \"get\" and \"create\" on resource \"pods/exec\" in namespace \"{namespace}\" (WebSocket exec uses HTTP GET; Kubernetes 1.35+ also checks create)."
+        );
+        let detail = status.message.trim();
+        if detail.is_empty() {
+            return hint;
+        }
+        return format!("{hint} Server: {detail}");
+    }
+    error.to_string()
+}
+
 /// Runs `command` in a pod container and returns stdout plus stderr as text.
 pub async fn exec_once(
     kubeconfig: Option<&Path>,
@@ -44,7 +61,7 @@ pub async fn exec_once(
         let mut process = api
             .exec(pod, command, &params)
             .await
-            .map_err(|error| CoreError::Api(error.to_string()))?;
+            .map_err(|error| CoreError::Api(exec_error_message(&error, namespace)))?;
         let mut stdout = process.stdout();
         let mut stderr = process.stderr();
         let status = process.take_status();
@@ -117,4 +134,34 @@ pub async fn exec_once(
     tokio::time::timeout(TIMEOUT, run)
         .await
         .map_err(|_| CoreError::Api("exec timed out".to_owned()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_exec_error_explains_required_rbac_verbs() {
+        let error = kube::Error::Api(
+            kube::core::Status::failure("", "Forbidden")
+                .with_code(403)
+                .boxed(),
+        );
+        let message = exec_error_message(&error, "payments");
+        assert!(message.contains("\"get\" and \"create\""));
+        assert!(message.contains("pods/exec"));
+        assert!(message.contains("payments"));
+    }
+
+    #[test]
+    fn other_exec_errors_keep_the_kube_message() {
+        let error = kube::Error::Api(
+            kube::core::Status::failure("container not found", "BadRequest")
+                .with_code(400)
+                .boxed(),
+        );
+        let message = exec_error_message(&error, "payments");
+        assert!(message.contains("container not found"));
+        assert!(!message.contains("pods/exec"));
+    }
 }

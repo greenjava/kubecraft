@@ -71,11 +71,15 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   Bindings), Helm Releases and Charts (through the `helm` CLI when installed).
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
-- **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with a
-  refresh action.
+- **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with ANSI
+  SGR color rendering and a refresh action.
 - **Terminal**: pod details open an interactive `/bin/sh` TTY in the bottom dock over the
   Kubernetes exec WebSocket, rendered with a VT emulator (colors, cursor, resize,
-  clipboard copy/paste, scrollback, control keys and arrows).
+  clipboard copy/paste, scrollback, control keys and arrows). Pod exec needs `get` and
+  `create` on the `pods/exec` subresource in the pod namespace; Kubecraft reports the
+  required RBAC verbs when the API returns Forbidden:
+  `kubectl auth can-i get pods --subresource=exec -n <namespace>` and
+  `kubectl auth can-i create pods --subresource=exec -n <namespace>`.
 - **Live watch**: while viewing pods, the overview, or a built-in resource page, Kubernetes
   watch streams keep the table updated in real time and reconnect automatically.
 - **Metrics**: the cluster overview queries metrics-server (`metrics.k8s.io/v1beta1`) every

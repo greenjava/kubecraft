@@ -61,7 +61,9 @@ pub async fn run_terminal(
     let mut process = match api.exec(&request.pod, ["/bin/sh"], &params).await {
         Ok(process) => process,
         Err(error) => {
-            output(TerminalEvent::Closed(Some(error.to_string())));
+            output(TerminalEvent::Closed(Some(
+                crate::exec::exec_error_message(&error, &request.namespace),
+            )));
             return;
         }
     };
