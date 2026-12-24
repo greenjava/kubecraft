@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kubecraft
+Comment=A native Kubernetes IDE
+Exec=kubecraft %U
+Icon=kubecraft
+Terminal=false
+Categories=Development;Utility;
+Keywords=Kubernetes;K8s;Cluster;IDE;
+StartupWMClass=Kubecraft
