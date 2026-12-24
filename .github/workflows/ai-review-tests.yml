@@ -1,0 +1,28 @@
+name: AI review tests
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: greenjava/ai-review-kit/.github/workflows/tests.yml@v0.5.1
+    with:
+      setup_command: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential pkg-config libgtk-3-dev libxkbcommon-dev \
+          libxkbcommon-x11-dev libwayland-dev libdbus-1-dev
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+        fi
+        export PATH="$HOME/.cargo/bin:$PATH"
+        rustup default stable
+      test_command: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        cargo test --locked --workspace
