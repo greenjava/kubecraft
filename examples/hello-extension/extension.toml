@@ -1,0 +1,8 @@
+id = "kubecraft.example.hello"
+name = "Hello Wasm"
+version = "0.1.0"
+api_version = 1
+description = "Example WebAssembly extension for Kubecraft"
+
+[capabilities]
+read = []

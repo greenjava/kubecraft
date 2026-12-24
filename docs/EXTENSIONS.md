@@ -1,0 +1,65 @@
+# Kubecraft extensions
+
+Kubecraft runs WebAssembly extensions in an embedded Wasmi host. An extension is a
+folder under `<config>/extensions/` (Linux: `~/.config/kubecraft/extensions/`,
+override with `KUBECRAFT_EXTENSIONS_DIR`) containing:
+
+- `extension.toml` — manifest (id, name, version, `api_version = 1`, capabilities);
+- `extension.wasm` — WebAssembly module (or `extension.wat` text during development).
+
+Load or reload extensions from the **Extensions** page of the sidebar. Invalid
+extensions are listed under "Extension errors" and skipped.
+
+## Host ABI (v1)
+
+Modules are core WebAssembly modules with **no imports**; they run with fuel metering
+(2,000,000 fuel per call) and may only compute on their own memory. Cluster access
+capabilities in the manifest are validated but not yet granted through host imports.
+
+Required exports:
+
+| Export | Signature | Meaning |
+| --- | --- | --- |
+| `memory` | memory | Linear memory used for JSON exchange |
+| `kubecraft_alloc` | `(len: i32) -> i32` | Reserve `len` bytes and return a pointer for the request |
+| `kubecraft_commands` | `() -> i64` | Packed pointer/length of a JSON command list |
+| `kubecraft_render` | `(ptr: i32, len: i32) -> i64` | Given a JSON request, return packed JSON view |
+
+A packed value is `ptr | (len << 32)` as an `i64` (unsigned 32-bit halves).
+Outputs are capped at 1 MiB and requests at 64 KiB.
+
+`kubecraft_commands` returns either an array or `{"commands": [...]}`:
+
+```json
+[{"id": "hello", "title": "Hello from Wasm", "description": "Optional text"}]
+```
+
+`kubecraft_render` receives:
+
+```json
+{"command": "hello", "action": "refresh"}
+```
+
+`action` is `null` for the initial render and holds the clicked button id afterwards.
+The response is an array or `{"nodes": [...]}` of declarative nodes, rendered by the host
+with the active theme:
+
+```json
+{"nodes": [
+  {"kind": "heading", "text": "Title"},
+  {"kind": "text", "text": "Paragraph"},
+  {"kind": "badge", "text": "wasm"},
+  {"kind": "table",
+   "columns": [{"title": "Pod"}, {"title": "State"}],
+   "rows": [["api-1", "Running"]]},
+  {"kind": "button", "id": "refresh", "text": "Reload"}
+]}
+```
+
+## Example
+
+Copy `examples/hello-extension/` into `<config>/extensions/hello-extension/`, open the
+Extensions page and click **Reload extensions**, then **Run** next to "Hello from Wasm".
+The example is written in WAT (`extension.wat`) to keep the repository free of binary
+artifacts; Rust extensions can target `wasm32-unknown-unknown` with `cdylib` and the
+same exports.

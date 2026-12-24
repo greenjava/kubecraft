@@ -53,7 +53,7 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| String::from("--page needs a view name"))?;
                 if !matches!(
                     page.as_str(),
-                    "overview" | "pods" | "welcome" | "add-cluster"
+                    "overview" | "pods" | "welcome" | "add-cluster" | "extensions"
                 ) {
                     return Err(format!("Unknown page {page}. Try --help."));
                 }

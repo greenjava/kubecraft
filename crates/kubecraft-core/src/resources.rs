@@ -497,6 +497,72 @@ pub fn resource_def(title_key: &'static str) -> Option<ResourceDef> {
             columns: &["col-role"],
             cells: rolebinding_cells,
         },
+        "nav-mutatingwebhooks" => ResourceDef {
+            title_key,
+            group: "admissionregistration.k8s.io",
+            version: "v1",
+            api_version: "admissionregistration.k8s.io/v1",
+            kind: "MutatingWebhookConfiguration",
+            plural: "mutatingwebhookconfigurations",
+            namespaced: false,
+            columns: &["col-webhooks", "col-failure-policy"],
+            cells: webhook_config_cells,
+        },
+        "nav-validatingwebhooks" => ResourceDef {
+            title_key,
+            group: "admissionregistration.k8s.io",
+            version: "v1",
+            api_version: "admissionregistration.k8s.io/v1",
+            kind: "ValidatingWebhookConfiguration",
+            plural: "validatingwebhookconfigurations",
+            namespaced: false,
+            columns: &["col-webhooks", "col-failure-policy"],
+            cells: webhook_config_cells,
+        },
+        "nav-mutatingadmissionpolicies" => ResourceDef {
+            title_key,
+            group: "admissionregistration.k8s.io",
+            version: "v1beta1",
+            api_version: "admissionregistration.k8s.io/v1beta1",
+            kind: "MutatingAdmissionPolicy",
+            plural: "mutatingadmissionpolicies",
+            namespaced: false,
+            columns: &["col-reinvocation-policy", "col-failure-policy"],
+            cells: mutating_admission_policy_cells,
+        },
+        "nav-mutatingadmissionpolicybindings" => ResourceDef {
+            title_key,
+            group: "admissionregistration.k8s.io",
+            version: "v1beta1",
+            api_version: "admissionregistration.k8s.io/v1beta1",
+            kind: "MutatingAdmissionPolicyBinding",
+            plural: "mutatingadmissionpolicybindings",
+            namespaced: false,
+            columns: &["col-policy-name"],
+            cells: policy_binding_cells,
+        },
+        "nav-validatingadmissionpolicies" => ResourceDef {
+            title_key,
+            group: "admissionregistration.k8s.io",
+            version: "v1",
+            api_version: "admissionregistration.k8s.io/v1",
+            kind: "ValidatingAdmissionPolicy",
+            plural: "validatingadmissionpolicies",
+            namespaced: false,
+            columns: &["col-validations", "col-failure-policy"],
+            cells: validating_admission_policy_cells,
+        },
+        "nav-validatingadmissionpolicybindings" => ResourceDef {
+            title_key,
+            group: "admissionregistration.k8s.io",
+            version: "v1",
+            api_version: "admissionregistration.k8s.io/v1",
+            kind: "ValidatingAdmissionPolicyBinding",
+            plural: "validatingadmissionpolicybindings",
+            namespaced: false,
+            columns: &["col-policy-name", "col-validation-actions"],
+            cells: validating_binding_cells,
+        },
         "nav-crd-definitions" => ResourceDef {
             title_key,
             group: "apiextensions.k8s.io",
@@ -1107,6 +1173,78 @@ fn event_cells(raw: &Value) -> Vec<ResourceCell> {
     ]
 }
 
+fn webhook_config_cells(raw: &Value) -> Vec<ResourceCell> {
+    let webhooks = get(raw, &["webhooks"]).and_then(Value::as_array);
+    let count = webhooks.map_or(0, Vec::len);
+    let mut policies: Vec<String> = webhooks
+        .into_iter()
+        .flatten()
+        .map(|webhook| {
+            webhook
+                .get("failurePolicy")
+                .and_then(Value::as_str)
+                .unwrap_or("Fail")
+                .to_owned()
+        })
+        .collect();
+    policies.sort();
+    policies.dedup();
+    let tone = if policies.iter().any(|policy| policy == "Fail") {
+        Tone::Warning
+    } else {
+        Tone::Normal
+    };
+    vec![
+        plain(count.to_string()),
+        toned(join_or_dash(&policies), tone),
+    ]
+}
+
+fn validating_admission_policy_cells(raw: &Value) -> Vec<ResourceCell> {
+    let validations = list_len(raw, &["spec", "validations"]);
+    let failure = text_at(raw, &["spec", "failurePolicy"]).unwrap_or_else(|| "Fail".to_owned());
+    vec![
+        plain(validations.to_string()),
+        toned(
+            failure.clone(),
+            if failure == "Fail" {
+                Tone::Warning
+            } else {
+                Tone::Normal
+            },
+        ),
+    ]
+}
+
+fn mutating_admission_policy_cells(raw: &Value) -> Vec<ResourceCell> {
+    let reinvocation =
+        text_at(raw, &["spec", "reinvocationPolicy"]).unwrap_or_else(|| "Never".to_owned());
+    let failure = text_at(raw, &["spec", "failurePolicy"]).unwrap_or_else(|| "Fail".to_owned());
+    vec![
+        plain(reinvocation),
+        toned(
+            failure.clone(),
+            if failure == "Fail" {
+                Tone::Warning
+            } else {
+                Tone::Normal
+            },
+        ),
+    ]
+}
+
+fn policy_binding_cells(raw: &Value) -> Vec<ResourceCell> {
+    vec![plain(
+        text_at(raw, &["spec", "policyName"]).unwrap_or_else(|| "—".to_owned()),
+    )]
+}
+
+fn validating_binding_cells(raw: &Value) -> Vec<ResourceCell> {
+    let policy = text_at(raw, &["spec", "policyName"]).unwrap_or_else(|| "—".to_owned());
+    let actions = join_or_dash(&string_list(raw, &["spec", "validationActions"]));
+    vec![plain(policy), plain(actions)]
+}
+
 fn serviceaccount_cells(raw: &Value) -> Vec<ResourceCell> {
     vec![plain(list_len(raw, &["secrets"]).to_string())]
 }
@@ -1229,5 +1367,31 @@ mod tests {
         assert_eq!(cells[0].tone, Tone::Warning);
         assert_eq!(cells[2].text, "Pod/api-1");
         assert_eq!(cells[3].text, "1");
+    }
+
+    #[test]
+    fn webhook_config_counts_and_policies() {
+        let raw = serde_json::json!({
+            "webhooks": [
+                { "failurePolicy": "Fail" },
+                { "failurePolicy": "Ignore" }
+            ]
+        });
+        let cells = webhook_config_cells(&raw);
+        assert_eq!(cells[0].text, "2");
+        assert_eq!(cells[1].text, "Fail, Ignore");
+        assert_eq!(cells[1].tone, Tone::Warning);
+    }
+
+    #[test]
+    fn admission_policy_cells_report_validations_and_defaults() {
+        let raw = serde_json::json!({ "spec": { "validations": [{}, {}] } });
+        let cells = validating_admission_policy_cells(&raw);
+        assert_eq!(cells[0].text, "2");
+        assert_eq!(cells[1].text, "Fail");
+        let mutating = serde_json::json!({ "spec": { "failurePolicy": "Ignore" } });
+        let cells = mutating_admission_policy_cells(&mutating);
+        assert_eq!(cells[0].text, "Never");
+        assert_eq!(cells[1].text, "Ignore");
     }
 }

@@ -16,6 +16,7 @@ use kubecraft_core::{
     ContextInfo, KubeconfigStore, MetricSample, PodRow, ResourceList, ResourceRow, Tone,
     resource_def,
 };
+use kubecraft_ext::{ExtensionHost, UiNode};
 
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette};
@@ -278,6 +279,9 @@ pub struct KubecraftApp {
     metrics: MetricsState,
     metrics_history: VecDeque<(f64, f64)>,
     last_metrics_refresh: Instant,
+    extension_host: ExtensionHost,
+    extension_selection: Option<(String, String)>,
+    extension_view: Option<Result<Vec<UiNode>, String>>,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -357,6 +361,9 @@ impl KubecraftApp {
             metrics: MetricsState::Idle,
             metrics_history: VecDeque::new(),
             last_metrics_refresh: Instant::now() - Duration::from_secs(10),
+            extension_host: ExtensionHost::load(ExtensionHost::default_dir()),
+            extension_selection: None,
+            extension_view: None,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -365,6 +372,7 @@ impl KubecraftApp {
         app.page = match options.page.as_deref() {
             Some("welcome") => Page::Welcome,
             Some("add-cluster") => Page::AddCluster,
+            Some("extensions") => Page::Resource("nav-extensions"),
             Some("pods") if has_context => Page::Resource("nav-pods"),
             Some("overview") if has_context => Page::Overview,
             _ if has_context => Page::Overview,
@@ -1687,6 +1695,7 @@ impl KubecraftApp {
             Page::Resource("nav-pods") => self.pods_page_ui(ui, p),
             Page::Resource("nav-workloads-overview") => self.workloads_overview_ui(ui, p),
             Page::Resource("nav-favorites") => self.favorites_ui(ui, p),
+            Page::Resource("nav-extensions") => self.extensions_ui(ui, p),
             Page::Resource(title_key) if page_loadable(title_key) => {
                 self.resource_page_ui(ui, p, title_key)
             }
@@ -2444,6 +2453,232 @@ impl KubecraftApp {
             });
         if let Some(page) = clicked {
             self.open_page(page);
+        }
+    }
+
+    fn extensions_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let commands = self.extension_host.commands().to_vec();
+        let errors: Vec<String> = self.extension_host.errors().to_vec();
+        let folder = self.extension_host.dir().display().to_string();
+        let mut reload = false;
+        let mut run_command: Option<(String, String)> = None;
+        let mut action: Option<String> = None;
+        Frame::new()
+            .fill(p.main_bg)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(3.0)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t("extensions-title"))
+                                    .size(20.0)
+                                    .strong()
+                                    .color(p.text_accent),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    p,
+                                    ph::ARROW_CLOCKWISE,
+                                    &t("extensions-refresh"),
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    reload = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{}: {folder}", t("extensions-folder")))
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                        if !errors.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(t("extensions-errors"))
+                                    .strong()
+                                    .color(p.color_soft_error),
+                            );
+                            for error in &errors {
+                                ui.label(
+                                    RichText::new(error.as_str())
+                                        .size(12.0)
+                                        .color(p.color_soft_error),
+                                );
+                            }
+                        }
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(t("extensions-commands"))
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.add_space(6.0);
+                        if commands.is_empty() {
+                            ui.label(RichText::new(t("extensions-empty")).color(p.text_primary));
+                        } else {
+                            for command in &commands {
+                                Frame::new()
+                                    .fill(p.layout_bg)
+                                    .corner_radius(3.0)
+                                    .inner_margin(8)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(command.title.as_str())
+                                                        .strong()
+                                                        .color(p.text_accent),
+                                                );
+                                                if let Some(description) = &command.description {
+                                                    ui.label(
+                                                        RichText::new(description.as_str())
+                                                            .size(12.0)
+                                                            .color(p.text_primary),
+                                                    );
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} · {}",
+                                                        command.extension_id, command.id
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(p.text_primary),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.button(t("extensions-run")).clicked() {
+                                                        run_command = Some((
+                                                            command.extension_id.clone(),
+                                                            command.id.clone(),
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        match (&self.extension_selection, &self.extension_view) {
+                            (Some((ext, cmd)), Some(Ok(nodes))) => {
+                                ui.label(
+                                    RichText::new(format!("{ext} · {cmd}"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                for node in nodes {
+                                    match node {
+                                        UiNode::Heading(text) => {
+                                            ui.label(
+                                                RichText::new(text.as_str())
+                                                    .size(18.0)
+                                                    .strong()
+                                                    .color(p.text_accent),
+                                            );
+                                        }
+                                        UiNode::Text(text) => {
+                                            ui.label(
+                                                RichText::new(text.as_str()).color(p.text_primary),
+                                            );
+                                        }
+                                        UiNode::Badge(text) => {
+                                            Frame::new()
+                                                .fill(p.primary)
+                                                .corner_radius(8.0)
+                                                .inner_margin(Margin::symmetric(8, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(text.as_str())
+                                                            .size(11.0)
+                                                            .color(p.text_on_primary),
+                                                    );
+                                                });
+                                        }
+                                        UiNode::Button { id, label } => {
+                                            if ui.button(label.as_str()).clicked() {
+                                                action = Some(id.clone());
+                                            }
+                                        }
+                                        UiNode::Table { columns, rows } => {
+                                            egui::Grid::new(format!("ext-table-{cmd}"))
+                                                .num_columns(columns.len().max(1))
+                                                .striped(true)
+                                                .spacing([18.0, 6.0])
+                                                .show(ui, |ui| {
+                                                    for column in columns {
+                                                        ui.label(
+                                                            RichText::new(column.as_str())
+                                                                .strong()
+                                                                .color(p.text_accent),
+                                                        );
+                                                    }
+                                                    ui.end_row();
+                                                    for row in rows {
+                                                        for index in 0..columns.len() {
+                                                            let text = row
+                                                                .get(index)
+                                                                .map(String::as_str)
+                                                                .unwrap_or("—");
+                                                            ui.label(
+                                                                RichText::new(text)
+                                                                    .size(13.0)
+                                                                    .color(p.text_primary),
+                                                            );
+                                                        }
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            }
+                            (Some(_), Some(Err(error))) => {
+                                ui.label(
+                                    RichText::new(t("extensions-render-error"))
+                                        .strong()
+                                        .color(p.color_soft_error),
+                                );
+                                ui.label(RichText::new(error.as_str()).color(p.color_soft_error));
+                            }
+                            _ => {
+                                ui.label(
+                                    RichText::new(t("extensions-no-view")).color(p.text_primary),
+                                );
+                            }
+                        }
+                    });
+            });
+        if reload {
+            self.extension_host = ExtensionHost::load(ExtensionHost::default_dir());
+            self.extension_selection = None;
+            self.extension_view = None;
+        } else if let Some((ext, cmd)) = run_command {
+            let view = self.extension_host.render(&ext, &cmd, None);
+            self.extension_selection = Some((ext, cmd));
+            self.extension_view = Some(view);
+        } else if let Some(action) = action
+            && let Some((ext, cmd)) = self.extension_selection.clone()
+        {
+            let view = self.extension_host.render(&ext, &cmd, Some(&action));
+            self.extension_view = Some(view);
         }
     }
 

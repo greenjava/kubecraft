@@ -73,6 +73,14 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   watch streams keep the table updated in real time and reconnect automatically.
 - **Metrics**: the cluster overview queries metrics-server (`metrics.k8s.io/v1beta1`) every
   five seconds and draws CPU and memory sparklines plus the top pods by CPU and memory.
+- **Admission pages**: Mutating/Validating Webhook Configs and Mutating/Validating
+  Admission Policies and their Bindings are listed with webhook counts, failure policy,
+  reinvocation policy, validations count and validation actions, with details and YAML.
+- **Active WebAssembly extensions**: `kubecraft-ext` loads extensions from
+  `<config>/extensions/` (or `$KUBECRAFT_EXTENSIONS_DIR`), runs them in the pure-Rust Wasmi
+  interpreter with fuel limits and no imports, calls the JSON ABI and renders declarative
+  views. The Extensions page lists commands and errors; see `docs/EXTENSIONS.md` and
+  `examples/hello-extension/`.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
   Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
   from the details drawer.
@@ -81,9 +89,9 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
 
 ## Status
 
-Milestone 4: Freelens-style workspace with kubeconfig management, generic resource
-browser, favorites, Helm CLI pages, pod logs and line-based interactive terminal, live
-watch streams, metrics-server graphs, delete/scale/YAML actions and navigation history.
-Still to come: remaining webhook/admission pages and the active WebAssembly extension
-host; terminal is line-oriented rather than a full VT emulator. See
+Milestone 5: Freelens-style workspace with kubeconfig management, generic resource
+browser including admission and RBAC pages, favorites, Helm CLI pages, pod logs, live
+watch streams, metrics-server graphs, delete/scale/YAML actions, navigation history,
+line-based pod terminal and an active Wasmi WebAssembly extension host. Still to come:
+host-import capabilities for extensions and a full VT terminal emulator. See
 `docs/ARCHITECTURE.md`.

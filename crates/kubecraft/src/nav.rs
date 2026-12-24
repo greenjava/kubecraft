@@ -102,6 +102,10 @@ pub fn sections() -> Vec<NavSection> {
                 child("nav-leases"),
                 child("nav-mutatingwebhooks"),
                 child("nav-validatingwebhooks"),
+                child("nav-mutatingadmissionpolicies"),
+                child("nav-mutatingadmissionpolicybindings"),
+                child("nav-validatingadmissionpolicies"),
+                child("nav-validatingadmissionpolicybindings"),
             ],
         },
         NavSection {
@@ -172,6 +176,13 @@ pub fn sections() -> Vec<NavSection> {
             page: None,
             children: vec![child("nav-crd-definitions")],
         },
+        NavSection {
+            id: "extensions",
+            title_key: "nav-extensions",
+            icon: ph::PLUG,
+            page: Some(Page::Resource("nav-extensions")),
+            children: Vec::new(),
+        },
     ]
 }
 
@@ -200,7 +211,11 @@ pub fn section_for_page(page: Page) -> Option<&'static str> {
             | "nav-runtimeclasses"
             | "nav-leases"
             | "nav-mutatingwebhooks"
-            | "nav-validatingwebhooks" => Some("config"),
+            | "nav-validatingwebhooks"
+            | "nav-mutatingadmissionpolicies"
+            | "nav-mutatingadmissionpolicybindings"
+            | "nav-validatingadmissionpolicies"
+            | "nav-validatingadmissionpolicybindings" => Some("config"),
             "nav-services"
             | "nav-endpoints"
             | "nav-endpointslices"

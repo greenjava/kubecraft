@@ -65,16 +65,17 @@ a command input line. `kubecraft-core::metrics` lists `PodMetrics` from
 `metrics.k8s.io/v1beta1`, parses CPU/memory quantities, and the overview keeps a 48-sample
 history for CPU and memory sparklines and top-pod bars.
 
-## Extensions (planned)
+## Extensions (active)
 
-Extensions are WebAssembly components loaded in a sandboxed host runtime. They receive
-capability-scoped access to cluster data and contribute commands and declarative views;
-the host renders those views with the application theme so keyboard, accessibility and
-automation work uniformly. Extensions never receive a native rendering context and do not
-depend on Freelens or Lens APIs.
-
-The first contract lives in `crates/kubecraft-ext/wit/kubecraft-extension.wit`; manifests
-are parsed and validated by `kubecraft-ext`.
+`kubecraft-ext` is the active host: it scans `<config>/extensions/*/extension.toml` and
+`extension.wasm` (or `extension.wat`), validates manifests, instantiates modules in the
+Wasmi interpreter with fuel metering and an empty linker (no imports), calls
+`kubecraft_commands` and `kubecraft_render` over a packed pointer/length JSON ABI, and
+renders declarative `heading`, `text`, `badge`, `table` and `button` nodes with the app
+theme. The Extensions page reloads the host, lists commands and errors, and dispatches
+button actions. The ABI, limits and JSON schemas are documented in `docs/EXTENSIONS.md`;
+the WIT file remains the long-term component-model contract and manifest capabilities
+are validated ahead of future capability-scoped host imports.
 
 ## Non-goals
 

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 kubecraft-core = { path = "../kubecraft-core" }
 kubecraft-l10n = { path = "../kubecraft-l10n" }
+kubecraft-ext = { path = "../kubecraft-ext" }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.37"
 egui-pop-phosphor = "0.15"

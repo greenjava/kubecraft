@@ -1,0 +1,3 @@
+- Add an active Wasmi WebAssembly extension host that loads extensions from the config folder, executes the JSON ABI with fuel limits and renders declarative views on a new Extensions page.
+- Add Mutating/Validating Webhook Configuration and Mutating/Validating Admission Policy and Binding pages with dedicated columns.
+- Ship a hello-extension example and document the extension manifest, ABI and node schema.
