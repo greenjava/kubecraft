@@ -1,1 +1,0 @@
-- Redesign the window after the Freelens workspace: top navigation bar, cluster sidebar with context switcher and resource categories, cluster overview, pod list with details drawer, bottom dock and status bar, in Freelens dark and light palettes.

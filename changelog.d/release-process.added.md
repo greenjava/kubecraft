@@ -1,3 +1,0 @@
-- Add a tag-driven release workflow that verifies the tag against the workspace version, runs checks, packages Linux (DEB, RPM, AppImage), Windows (NSIS) and macOS (DMG) builds, and publishes a GitHub Release with changelog notes and assets.
-- Add changelog assembly/archive scripts, release notes workflow, packaging metadata, icons, desktop entry, GPL license file and release documentation.
-- Add AppImage preparation script with checksum-verified AppRun and xkbcommon mappings, X11 keyboard dependencies for DEB/RPM, and archive-safe macOS uploads.

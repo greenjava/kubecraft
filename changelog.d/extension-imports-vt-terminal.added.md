@@ -1,2 +1,0 @@
-- Add capability-checked `kubecraft.read` and `kubecraft.log` host imports for WebAssembly extensions, with prefetched read-only resource snapshots from the current cluster and extension logs shown in the Extensions page.
-- Replace the line-based pod terminal with a full VT emulator backed by alacritty_terminal: raw TTY input, arrows/control keys, colors, cursor, paste, scrollback and resize events over the exec WebSocket.
