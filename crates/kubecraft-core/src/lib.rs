@@ -6,6 +6,7 @@
 pub mod actions;
 pub mod config;
 pub mod error;
+pub mod exec;
 pub mod favorites;
 pub mod helm;
 pub mod logs;
@@ -21,6 +22,7 @@ pub use config::{
     ContextInfo, Inventory, inventory_from_yaml, load_inventory, load_inventory_from,
 };
 pub use error::CoreError;
+pub use exec::exec_once;
 pub use metrics::{MetricSample, fetch_pod_metrics, fetch_pod_metrics_from};
 pub use pods::{PodRow, list_pods};
 pub use resources::{

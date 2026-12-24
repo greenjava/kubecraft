@@ -78,8 +78,8 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   reinvocation policy, validations count and validation actions, with details and YAML.
 - **Active WebAssembly extensions**: `kubecraft-ext` loads extensions from
   `<config>/extensions/` (or `$KUBECRAFT_EXTENSIONS_DIR`), runs them in the pure-Rust Wasmi
-  interpreter with fuel limits and capability-checked host imports (`read`, `log`), calls
-  the JSON ABI and renders declarative views. The Extensions page lists commands, errors
+  interpreter with fuel limits and capability-checked host imports (`read`, `log`, async
+  `logs`, async `exec`), calls the JSON ABI and renders declarative views. The Extensions page lists commands, errors
   and extension logs; see `docs/EXTENSIONS.md` and `examples/hello-extension/`.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
   Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML

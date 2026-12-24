@@ -19,12 +19,33 @@ They may optionally import these host functions from module `kubecraft`:
 | --- | --- | --- |
 | `read` | `(kind_ptr, kind_len, out_ptr, out_cap) -> i32` | Read the prefetched JSON array of raw objects for a resource plural such as `pods`. Returns bytes written, or `-1` capability denied, `-2` no snapshot, `-3` invalid pointer/UTF-8, `-4` output buffer too small. |
 | `log` | `(level, ptr, len)` | Append a log line (levels 0..3 = debug/info/warn/error); captured lines are shown under the rendered view. |
+| `logs` | `(request_ptr, request_len, out_ptr, out_cap) -> i32` | Fetch pod logs. `request` is JSON `{"namespace":"…","pod":"…","container":null,"tail":200}` (tail clamped to 1–1000). Requires `capabilities.logs = true`. |
+| `exec` | `(request_ptr, request_len, out_ptr, out_cap) -> i32` | Run one non-interactive command in a pod. `request` is JSON `{"namespace":"…","pod":"…","container":null,"command":["sh","-c","echo hi"]}`. Requires `capabilities.exec = true`. |
 
 Before rendering a command, the host reads the extension's `capabilities.read` list,
 fetches the allowed resource kinds from the current cluster (wildcard `*` fetches every
 supported built-in kind) and passes the snapshots to the render call. `read` checks the
-manifest capability on every call; kinds not requested are denied. Pod log and exec
-capabilities are validated in the manifest but not yet exposed as imports.
+manifest capability on every call; kinds not requested are denied.
+
+### Async logs and exec requests
+
+Pod logs and exec are asynchronous Kubernetes calls. On the first call to `logs` or
+`exec`, the host records the request and returns `-5` (pending); up to 4 pending requests
+are queued per render. The host fetches them from the selected cluster and calls
+`kubecraft_render` again with the same command and action, up to 3 async rounds. An
+extension should therefore call the import again on every render and handle `-5`, for
+example by returning a short "Loading…" view:
+
+- `-1`: capability missing in the manifest (`logs`/`exec`);
+- `-3`: invalid pointer, UTF-8 or request fields (empty namespace/pod, bad command);
+- `-4`: output buffer too small (retry with a larger buffer);
+- `-5`: pending, call again after the next render;
+- `-6`: the cached Kubernetes request failed (logs or exec error);
+- `-7`: too many pending requests in one render.
+
+`exec` is one-shot with a 20 second timeout, stdout capped at 512 KiB and stderr at 64 KiB;
+stdout and stderr are returned as one text value. Interactive TTY sessions stay in the
+dock terminal, not in extensions.
 
 Required exports:
 

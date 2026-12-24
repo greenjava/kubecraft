@@ -23,7 +23,7 @@ use kubecraft_core::{
     ContextInfo, KubeconfigStore, MetricSample, PodRow, ResourceList, ResourceRow, Tone,
     resource_def,
 };
-use kubecraft_ext::{ExtensionHost, HostAccess, RenderOutput, UiNode};
+use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette};
@@ -145,6 +145,12 @@ enum WorkerEvent {
         command_id: String,
         action: Option<String>,
         result: Result<BTreeMap<String, String>, String>,
+    },
+    ExtensionHostResults {
+        extension_id: String,
+        command_id: String,
+        action: Option<String>,
+        results: Vec<(HostRequest, Result<String, String>)>,
     },
 }
 
@@ -335,6 +341,8 @@ pub struct KubecraftApp {
     extension_selection: Option<(String, String)>,
     extension_view: Option<Result<RenderOutput, String>>,
     extension_loading: bool,
+    extension_access: HostAccess,
+    extension_rounds: usize,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -422,6 +430,8 @@ impl KubecraftApp {
             extension_selection: None,
             extension_view: None,
             extension_loading: false,
+            extension_access: HostAccess::default(),
+            extension_rounds: 0,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -642,7 +652,7 @@ impl KubecraftApp {
         });
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 WorkerEvent::Loaded { context, pods } => {
@@ -782,22 +792,162 @@ impl KubecraftApp {
                     command_id,
                     action,
                     result,
-                } => {
-                    self.extension_loading = false;
-                    let output = result.and_then(|resources| {
-                        let access = HostAccess::from_resources(resources);
-                        self.extension_host.render_with_access(
+                } => match result {
+                    Ok(resources) => {
+                        self.extension_access = HostAccess::from_resources(resources);
+                        self.render_extension_round(
+                            ctx,
                             &extension_id,
                             &command_id,
                             action.as_deref(),
-                            &access,
-                        )
-                    });
-                    self.extension_selection = Some((extension_id, command_id));
-                    self.extension_view = Some(output);
+                        );
+                    }
+                    Err(message) => {
+                        self.extension_loading = false;
+                        self.extension_selection = Some((extension_id, command_id));
+                        self.extension_view = Some(Err(message));
+                    }
+                },
+                WorkerEvent::ExtensionHostResults {
+                    extension_id,
+                    command_id,
+                    action,
+                    results,
+                } => {
+                    for (request, result) in results {
+                        match &request {
+                            HostRequest::Logs(_) => {
+                                self.extension_access.insert_log_result(&request, result)
+                            }
+                            HostRequest::Exec(_) => {
+                                self.extension_access.insert_exec_result(&request, result)
+                            }
+                        }
+                    }
+                    self.render_extension_round(ctx, &extension_id, &command_id, action.as_deref());
                 }
             }
         }
+    }
+
+    fn render_extension_round(
+        &mut self,
+        ctx: &egui::Context,
+        extension_id: &str,
+        command_id: &str,
+        action: Option<&str>,
+    ) {
+        let output = match self.extension_host.render_with_access(
+            extension_id,
+            command_id,
+            action,
+            &self.extension_access,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                self.extension_loading = false;
+                self.extension_rounds = 0;
+                self.extension_selection = Some((extension_id.to_owned(), command_id.to_owned()));
+                self.extension_view = Some(Err(error));
+                return;
+            }
+        };
+        if output.pending.is_empty() {
+            self.extension_loading = false;
+            self.extension_rounds = 0;
+            self.extension_selection = Some((extension_id.to_owned(), command_id.to_owned()));
+            self.extension_view = Some(Ok(output));
+            return;
+        }
+        if self.extension_rounds >= 3 {
+            self.extension_loading = false;
+            self.extension_rounds = 0;
+            self.extension_selection = Some((extension_id.to_owned(), command_id.to_owned()));
+            self.extension_view = Some(Err(
+                "extension requested too many async host calls".to_owned()
+            ));
+            return;
+        }
+        let requests = output.pending;
+        self.extension_rounds += 1;
+        self.extension_loading = true;
+        self.extension_view = None;
+        let Some(active) = self.selected.clone() else {
+            self.extension_loading = false;
+            self.extension_rounds = 0;
+            self.extension_selection = Some((extension_id.to_owned(), command_id.to_owned()));
+            self.extension_view = Some(Err(
+                "logs and exec host imports need an active cluster context".to_owned(),
+            ));
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.extension_loading = false;
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        let extension_id = extension_id.to_owned();
+        let command_id = command_id.to_owned();
+        let action = action.map(str::to_owned);
+        runtime.spawn(async move {
+            let mut results = Vec::new();
+            for request in requests {
+                let result = match &request {
+                    HostRequest::Logs(request) => {
+                        let tail = request.tail.unwrap_or(200).clamp(1, 1000);
+                        let result = match &active.source {
+                            ContextSource::Default => {
+                                kubecraft_core::logs::fetch_pod_logs_tail(
+                                    &active.name,
+                                    &request.namespace,
+                                    &request.pod,
+                                    request.container.as_deref(),
+                                    Some(tail),
+                                )
+                                .await
+                            }
+                            ContextSource::File(path) => {
+                                kubecraft_core::logs::fetch_pod_logs_from_tail(
+                                    path,
+                                    &active.name,
+                                    &request.namespace,
+                                    &request.pod,
+                                    request.container.as_deref(),
+                                    Some(tail),
+                                )
+                                .await
+                            }
+                        };
+                        result.map_err(|error| error.to_string())
+                    }
+                    HostRequest::Exec(request) => {
+                        let path = match &active.source {
+                            ContextSource::Default => None,
+                            ContextSource::File(path) => Some(path.as_path()),
+                        };
+                        kubecraft_core::exec::exec_once(
+                            path,
+                            &active.name,
+                            &request.namespace,
+                            &request.pod,
+                            request.container.as_deref(),
+                            request.command.clone(),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                    }
+                };
+                results.push((request, result));
+            }
+            let _ = tx.send(WorkerEvent::ExtensionHostResults {
+                extension_id,
+                command_id,
+                action,
+                results,
+            });
+            repaint.request_repaint();
+        });
     }
 
     fn start_extension_command(
@@ -827,15 +977,10 @@ impl KubecraftApp {
         let needs_data = kinds
             .iter()
             .any(|kind| kubecraft_core::resource_def_by_plural(kind).is_some());
+        self.extension_rounds = 0;
+        self.extension_access = HostAccess::default();
         let Some(active) = self.selected.clone().filter(|_| needs_data) else {
-            let output = self.extension_host.render_with_access(
-                &extension_id,
-                &command_id,
-                action.as_deref(),
-                &HostAccess::default(),
-            );
-            self.extension_selection = Some((extension_id, command_id));
-            self.extension_view = Some(output);
+            self.render_extension_round(ctx, &extension_id, &command_id, action.as_deref());
             return;
         };
         let Some(runtime) = self.runtime.as_ref() else {
@@ -843,6 +988,8 @@ impl KubecraftApp {
         };
         self.extension_loading = true;
         self.extension_view = None;
+        self.extension_rounds = 0;
+        self.extension_access = HostAccess::default();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         runtime.spawn(async move {
@@ -3969,7 +4116,7 @@ impl KubecraftApp {
 impl eframe::App for KubecraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_kubeconfig_changes(ui.ctx());
-        self.drain_events();
+        self.drain_events(ui.ctx());
         if let Some(refresh) = self.action_refresh.take() {
             match refresh {
                 ActionRefresh::Pods => self.start_load(ui.ctx()),

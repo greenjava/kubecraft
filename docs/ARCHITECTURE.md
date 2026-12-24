@@ -76,7 +76,10 @@ renders declarative `heading`, `text`, `badge`, `table` and `button` nodes with 
 theme. The Extensions page reloads the host, lists commands/errors/logs, and dispatches
 button actions. Before rendering a command the app prefetches only the resource kinds
 listed in the manifest's read capabilities; the Wasmi linker exposes `kubecraft.read`
-(capability-checked snapshots) and `kubecraft.log` imports. The ABI, limits and JSON
+(capability-checked snapshots), `kubecraft.log`, and async `kubecraft.logs`/
+`kubecraft.exec` imports. Async imports return pending requests; the app fetches pod logs
+or one-shot exec output through the selected context source, caches results in
+`HostAccess` and re-renders the command (up to three rounds). The ABI, limits and JSON
 schemas are documented in `docs/EXTENSIONS.md`; the WIT file remains the long-term
 component-model contract.
 
