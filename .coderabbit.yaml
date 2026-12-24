@@ -1,10 +1,6 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: en-US
-tone_instructions: |
-  Review like a careful Rust maintainer. Focus on correctness, panics in non-test code,
-  resource bounds, thread/channel lifetime, security and secrets, and behaviour that
-  contradicts the PR description or repository documentation. Keep comments concrete,
-  cite the affected line, and avoid style nits that rustfmt or clippy already enforce.
+tone_instructions: "Review like a careful Rust maintainer: focus on correctness, panics, resource limits, concurrency, secrets, capability checks, and mismatches with docs or the PR description; skip nits rustfmt or Clippy already catch."
 
 reviews:
   profile: assertive
