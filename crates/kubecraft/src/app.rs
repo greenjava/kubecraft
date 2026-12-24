@@ -13,6 +13,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb};
 
+use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText,
     Sense, Stroke, pos2, vec2,
@@ -329,6 +330,8 @@ pub struct KubecraftApp {
     favorites: Vec<String>,
     logs_key: Option<PodKey>,
     logs_load: TextLoad,
+    logs_layout: Option<LayoutJob>,
+    logs_layout_theme: bool,
     delete_target: Option<DeleteTarget>,
     scale_target: Option<ScaleTarget>,
     scale_value: i32,
@@ -419,6 +422,8 @@ impl KubecraftApp {
             favorites: kubecraft_core::favorites::load_favorites(),
             logs_key: None,
             logs_load: TextLoad::Idle,
+            logs_layout: None,
+            logs_layout_theme: false,
             delete_target: None,
             scale_target: None,
             scale_value: 1,
@@ -736,11 +741,13 @@ impl KubecraftApp {
                 WorkerEvent::LogsLoaded { key, text } => {
                     if self.logs_key.as_ref() == Some(&key) {
                         self.logs_load = TextLoad::Ready(text);
+                        self.logs_layout = None;
                     }
                 }
                 WorkerEvent::LogsFailed { key, message } => {
                     if self.logs_key.as_ref() == Some(&key) {
                         self.logs_load = TextLoad::Failed(message);
+                        self.logs_layout = None;
                     }
                 }
                 WorkerEvent::ActionFinished { refresh, result } => match result {
@@ -1302,6 +1309,7 @@ impl KubecraftApp {
         let key = (namespace, name);
         self.logs_key = Some(key.clone());
         self.logs_load = TextLoad::Loading;
+        self.logs_layout = None;
         runtime.spawn(async move {
             let result = match &active.source {
                 ContextSource::Default => {
@@ -4073,6 +4081,19 @@ impl KubecraftApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_min_size(vec2(ui.available_width(), 150.0));
+                            if matches!(self.logs_load, TextLoad::Ready(_))
+                                && (self.logs_layout.is_none()
+                                    || self.logs_layout_theme != self.dark)
+                            {
+                                let layout = match &self.logs_load {
+                                    TextLoad::Ready(text) => {
+                                        Some(ansi_log_job(text, p.text_accent, p.dock_info_bg))
+                                    }
+                                    _ => None,
+                                };
+                                self.logs_layout = layout;
+                                self.logs_layout_theme = self.dark;
+                            }
                             match &self.logs_load {
                                 TextLoad::Loading => {
                                     ui.horizontal(|ui| {
@@ -4091,7 +4112,7 @@ impl KubecraftApp {
                                         reload_logs = true;
                                     }
                                 }
-                                TextLoad::Ready(text) => {
+                                TextLoad::Ready(_) => {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(t("dock-pod-logs"))
@@ -4114,8 +4135,10 @@ impl KubecraftApp {
                                     egui::ScrollArea::both().auto_shrink([false, false]).show(
                                         ui,
                                         |ui| {
-                                            let job =
-                                                ansi_log_job(text, p.text_accent, p.dock_info_bg);
+                                            let job = match &self.logs_layout {
+                                                Some(job) => job.clone(),
+                                                None => LayoutJob::default(),
+                                            };
                                             ui.add(
                                                 egui::Label::new(job)
                                                     .wrap_mode(egui::TextWrapMode::Extend)

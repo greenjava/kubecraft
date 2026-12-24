@@ -69,11 +69,11 @@ fn apply_sgr(parameters: &str, style: &mut AnsiStyle) {
     let normalized = parameters.replace(':', ";");
     let values: Vec<u16> = normalized
         .split(';')
-        .map(|part| {
+        .filter_map(|part| {
             if part.is_empty() {
-                0
+                Some(0)
             } else {
-                part.parse().unwrap_or(0)
+                part.parse().ok()
             }
         })
         .collect();
@@ -232,7 +232,14 @@ pub fn ansi_log_job(text: &str, default_fg: Color32, default_bg: Color32) -> Lay
                 }
                 index = end;
             }
-            _ => index += 2,
+            _ => {
+                let next_len = text[index + 1..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(0);
+                index += 1 + next_len;
+            }
         }
         plain_start = index;
     }
@@ -294,6 +301,18 @@ mod tests {
         assert_ne!(job.sections[2].format.underline, Stroke::NONE);
         assert_eq!(job.sections[3].format.background, indexed_color(4));
         assert_eq!(job.sections[3].format.color, Color32::WHITE);
+    }
+
+    #[test]
+    fn handles_escapes_before_multibyte_chars_and_invalid_sgr_values() {
+        let job = ansi_log_job(
+            "\x1bé\x1b中visible\x1b[1;99999;31mERR",
+            Color32::WHITE,
+            Color32::TRANSPARENT,
+        );
+        assert_eq!(job.text, "visibleERR");
+        assert_eq!(job.sections[0].format.color, Color32::WHITE);
+        assert_eq!(job.sections[1].format.color, indexed_color(9));
     }
 
     #[test]
