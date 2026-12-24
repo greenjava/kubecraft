@@ -59,9 +59,10 @@ in the user configuration directory.
 Kubernetes watch events, pushes snapshots to the UI and reconnects after stream closure.
 The app runs at most one watch for the active context/page behind a `tokio::sync::watch`
 stop channel. `kubecraft-core::terminal` opens an interactive TTY exec through the
-Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout with
-an async input channel and output events; the dock renders sanitized monospace output and
-a command input line. `kubecraft-core::metrics` lists `PodMetrics` from
+Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout and
+resize requests with async channels and output events; the dock feeds VT output into an
+`alacritty_terminal` grid, draws cells/cursor with egui and sends key/text/paste events
+plus resize messages back to the pod shell. `kubecraft-core::metrics` lists `PodMetrics` from
 `metrics.k8s.io/v1beta1`, parses CPU/memory quantities, and the overview keeps a 48-sample
 history for CPU and memory sparklines and top-pod bars.
 
@@ -72,10 +73,12 @@ history for CPU and memory sparklines and top-pod bars.
 Wasmi interpreter with fuel metering and an empty linker (no imports), calls
 `kubecraft_commands` and `kubecraft_render` over a packed pointer/length JSON ABI, and
 renders declarative `heading`, `text`, `badge`, `table` and `button` nodes with the app
-theme. The Extensions page reloads the host, lists commands and errors, and dispatches
-button actions. The ABI, limits and JSON schemas are documented in `docs/EXTENSIONS.md`;
-the WIT file remains the long-term component-model contract and manifest capabilities
-are validated ahead of future capability-scoped host imports.
+theme. The Extensions page reloads the host, lists commands/errors/logs, and dispatches
+button actions. Before rendering a command the app prefetches only the resource kinds
+listed in the manifest's read capabilities; the Wasmi linker exposes `kubecraft.read`
+(capability-checked snapshots) and `kubecraft.log` imports. The ABI, limits and JSON
+schemas are documented in `docs/EXTENSIONS.md`; the WIT file remains the long-term
+component-model contract.
 
 ## Non-goals
 

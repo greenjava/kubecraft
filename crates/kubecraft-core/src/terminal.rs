@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
+use futures_util::SinkExt;
+
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, AttachParams};
+use kube::api::{Api, AttachParams, TerminalSize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -20,6 +22,7 @@ pub struct TerminalRequest {
 #[derive(Debug)]
 pub enum TerminalInput {
     Data(Vec<u8>),
+    Resize(u16, u16),
     Close,
 }
 
@@ -62,6 +65,7 @@ pub async fn run_terminal(
             return;
         }
     };
+    let mut terminal_size = process.terminal_size();
     let mut stdin = process.stdin();
     let mut stdout = process.stdout();
     let mut buffer = [0_u8; 4096];
@@ -79,6 +83,16 @@ pub async fn run_terminal(
                             return;
                         }
                         let _ = writer.flush().await;
+                    }
+                    Some(TerminalInput::Resize(cols, rows)) => {
+                        if let Some(sender) = terminal_size.as_mut() {
+                            let _ = sender
+                                .send(TerminalSize {
+                                    width: cols,
+                                    height: rows,
+                                })
+                                .await;
+                        }
                     }
                     Some(TerminalInput::Close) | None => {
                         output(TerminalEvent::Closed(None));

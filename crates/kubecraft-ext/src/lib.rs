@@ -5,6 +5,7 @@
 //! fuel metering and no imports, using the small JSON ABI described in `docs/EXTENSIONS.md`.
 //! The manifest's capability list is validated now and enforced when host imports are added.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::Deserialize;
 use serde_json::Value;
-use wasmi::{Config, Engine, Instance, Linker, Memory, Module, Store};
+use wasmi::{Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, Store};
 
 /// The manifest API version this Kubecraft release understands.
 pub const MANIFEST_API_VERSION: u32 = 1;
@@ -230,6 +231,42 @@ struct LoadedExtension {
     wasm: Vec<u8>,
 }
 
+/// Cluster data snapshots supplied to a render call, keyed by resource plural
+/// (`pods`, `services`, ...). Keys must also be allowed by the manifest's read capability.
+#[derive(Clone, Debug, Default)]
+pub struct HostAccess {
+    resources: BTreeMap<String, String>,
+}
+
+impl HostAccess {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_resources(resources: BTreeMap<String, String>) -> Self {
+        Self { resources }
+    }
+
+    pub fn with_resource(mut self, kind: impl Into<String>, json: impl Into<String>) -> Self {
+        self.resources.insert(kind.into(), json.into());
+        self
+    }
+}
+
+/// The result of rendering an extension command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderOutput {
+    pub nodes: Vec<UiNode>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct HostState {
+    capabilities: Capabilities,
+    resources: BTreeMap<String, String>,
+    logs: Vec<String>,
+}
+
 /// Loaded extensions and per-extension errors.
 pub struct ExtensionHost {
     dir: PathBuf,
@@ -332,7 +369,14 @@ impl ExtensionHost {
             Err(error) => return Err(format!("could not read {WASM_FILE}: {error}")),
         };
         // Validate the module and its ABI before accepting the extension.
-        self.instantiate(&wasm)?;
+        self.instantiate(
+            &wasm,
+            HostState {
+                capabilities: manifest.capabilities.clone(),
+                resources: BTreeMap::new(),
+                logs: Vec::new(),
+            },
+        )?;
         let dir_name = dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -344,13 +388,40 @@ impl ExtensionHost {
         })
     }
 
-    fn instantiate(&self, wasm: &[u8]) -> Result<(Store<()>, Instance, Memory), String> {
+    fn instantiate(
+        &self,
+        wasm: &[u8],
+        state: HostState,
+    ) -> Result<(Store<HostState>, Instance, Memory), String> {
         let module = Module::new(&self.engine, wasm).map_err(|error| error.to_string())?;
-        let mut store = Store::new(&self.engine, ());
+        let mut store = Store::new(&self.engine, state);
         store
             .set_fuel(FUEL_PER_CALL)
             .map_err(|error| error.to_string())?;
-        let linker = Linker::new(&self.engine);
+        let mut linker = Linker::new(&self.engine);
+        linker
+            .func_wrap(
+                "kubecraft",
+                "read",
+                |mut caller: Caller<'_, HostState>,
+                 kind_ptr: i32,
+                 kind_len: i32,
+                 out_ptr: i32,
+                 out_cap: i32|
+                 -> i32 {
+                    host_read(&mut caller, kind_ptr, kind_len, out_ptr, out_cap)
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        linker
+            .func_wrap(
+                "kubecraft",
+                "log",
+                |mut caller: Caller<'_, HostState>, level: i32, ptr: i32, len: i32| {
+                    host_log(&mut caller, level, ptr, len);
+                },
+            )
+            .map_err(|error| error.to_string())?;
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .map_err(|error| error.to_string())?;
@@ -368,7 +439,14 @@ impl ExtensionHost {
 
     fn read_commands(&mut self, extension: &LoadedExtension) -> Vec<ExtensionCommand> {
         let result = (|| -> Result<Vec<RawCommand>, String> {
-            let (mut store, instance, memory) = self.instantiate(&extension.wasm)?;
+            let (mut store, instance, memory) = self.instantiate(
+                &extension.wasm,
+                HostState {
+                    capabilities: extension.manifest.capabilities.clone(),
+                    resources: BTreeMap::new(),
+                    logs: Vec::new(),
+                },
+            )?;
             let func = instance
                 .get_typed_func::<(), i64>(&store, "kubecraft_commands")
                 .map_err(|_| "module does not export `kubecraft_commands() -> i64`".to_owned())?;
@@ -396,6 +474,14 @@ impl ExtensionHost {
         }
     }
 
+    /// Capability names requested by an extension's manifest.
+    pub fn read_capabilities(&self, extension_id: &str) -> Option<Vec<String>> {
+        self.extensions
+            .iter()
+            .find(|extension| extension.manifest.id == extension_id)
+            .map(|extension| extension.manifest.capabilities.read.clone())
+    }
+
     /// Runs a command's exported view, optionally with a button action id.
     pub fn render(
         &self,
@@ -403,6 +489,18 @@ impl ExtensionHost {
         command_id: &str,
         action: Option<&str>,
     ) -> Result<Vec<UiNode>, String> {
+        self.render_with_access(extension_id, command_id, action, &HostAccess::default())
+            .map(|output| output.nodes)
+    }
+
+    /// Runs a command's exported view with capability-checked cluster data.
+    pub fn render_with_access(
+        &self,
+        extension_id: &str,
+        command_id: &str,
+        action: Option<&str>,
+        access: &HostAccess,
+    ) -> Result<RenderOutput, String> {
         let extension = self
             .extensions
             .iter()
@@ -413,7 +511,14 @@ impl ExtensionHost {
         if request.len() > MAX_INPUT_BYTES {
             return Err("render request is too large".to_owned());
         }
-        let (mut store, instance, memory) = self.instantiate(&extension.wasm)?;
+        let (mut store, instance, memory) = self.instantiate(
+            &extension.wasm,
+            HostState {
+                capabilities: extension.manifest.capabilities.clone(),
+                resources: access.resources.clone(),
+                logs: Vec::new(),
+            },
+        )?;
         let alloc = instance
             .get_typed_func::<i32, i32>(&store, "kubecraft_alloc")
             .map_err(|error| error.to_string())?;
@@ -437,8 +542,91 @@ impl ExtensionHost {
             .map_err(|error| error.to_string())?;
         let (ptr, len) = unpack(packed);
         let text = read_guest(&memory, &store, ptr, len)?;
-        parse_view_text(&text)
+        let logs = store.data().logs.clone();
+        let nodes = parse_view_text(&text)?;
+        Ok(RenderOutput { nodes, logs })
     }
+}
+
+fn host_read(
+    caller: &mut Caller<'_, HostState>,
+    kind_ptr: i32,
+    kind_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    let Some(memory) = caller_memory(caller) else {
+        return -3;
+    };
+    let Some(kind) = read_guest_bytes(&memory, caller, kind_ptr, kind_len) else {
+        return -3;
+    };
+    let Ok(kind) = String::from_utf8(kind) else {
+        return -3;
+    };
+    let response = {
+        let state = caller.data();
+        if !state.capabilities.allows_read(&kind) {
+            return -1;
+        }
+        match state.resources.get(&kind) {
+            Some(response) => response.clone(),
+            None => return -2,
+        }
+    };
+    if out_ptr < 0 || out_cap < 0 {
+        return -3;
+    }
+    if (out_cap as usize) < response.len() {
+        return -4;
+    }
+    if memory
+        .write(caller, out_ptr as usize, response.as_bytes())
+        .is_err()
+    {
+        return -3;
+    }
+    response.len() as i32
+}
+
+fn host_log(caller: &mut Caller<'_, HostState>, level: i32, ptr: i32, len: i32) {
+    let Some(memory) = caller_memory(caller) else {
+        return;
+    };
+    let Some(bytes) = read_guest_bytes(&memory, caller, ptr, len) else {
+        return;
+    };
+    let label = match level {
+        0 => "debug",
+        1 => "info",
+        2 => "warn",
+        3 => "error",
+        _ => "log",
+    };
+    let message = String::from_utf8_lossy(&bytes).into_owned();
+    caller.data_mut().logs.push(format!("[{label}] {message}"));
+}
+
+fn caller_memory(caller: &Caller<'_, HostState>) -> Option<Memory> {
+    match caller.get_export("memory")? {
+        Extern::Memory(memory) => Some(memory),
+        _ => None,
+    }
+}
+
+fn read_guest_bytes(
+    memory: &Memory,
+    caller: &Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+) -> Option<Vec<u8>> {
+    let ptr = usize::try_from(ptr).ok()?;
+    let len = usize::try_from(len).ok()?;
+    if len > MAX_OUTPUT_BYTES {
+        return None;
+    }
+    let end = ptr.checked_add(len)?;
+    memory.data(caller).get(ptr..end).map(<[u8]>::to_vec)
 }
 
 fn unpack(packed: i64) -> (u32, u32) {
@@ -446,7 +634,7 @@ fn unpack(packed: i64) -> (u32, u32) {
     (bits as u32, (bits >> 32) as u32)
 }
 
-fn read_guest(memory: &Memory, store: &Store<()>, ptr: u32, len: u32) -> Result<String, String> {
+fn read_guest<T>(memory: &Memory, store: &Store<T>, ptr: u32, len: u32) -> Result<String, String> {
     let len = len as usize;
     if len > MAX_OUTPUT_BYTES {
         return Err(format!("extension output exceeds {MAX_OUTPUT_BYTES} bytes"));
@@ -646,5 +834,117 @@ logs = true
         let host = ExtensionHost::load(root.path().to_path_buf());
         assert_eq!(host.errors().len(), 1);
         assert!(host.commands().is_empty());
+    }
+
+    fn host_wat(manifest_read: &str) -> String {
+        let commands = r#"[{"id":"probe","title":"Probe"}]"#;
+        let allowed = r#"{"nodes":[{"kind":"text","text":"allowed"}]}"#;
+        let denied = r#"{"nodes":[{"kind":"text","text":"denied"}]}"#;
+        let cpack = ((commands.len() as u64) << 32) | 1024;
+        let apack = ((allowed.len() as u64) << 32) | 4000;
+        let dpack = ((denied.len() as u64) << 32) | 5000;
+        let _ = manifest_read;
+        format!(
+            r#"(module
+                (import "kubecraft" "read" (func $read (param i32 i32 i32 i32) (result i32)))
+                (import "kubecraft" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{commands}")
+                (data (i32.const 3000) "hello")
+                (data (i32.const 3500) "pods")
+                (data (i32.const 4000) "{allowed}")
+                (data (i32.const 5000) "{denied}")
+                (func (export "kubecraft_alloc") (param i32) (result i32) i32.const 8192)
+                (func (export "kubecraft_commands") (result i64) i64.const {cpack})
+                (func (export "kubecraft_render") (param i32 i32) (result i64)
+                    i32.const 1 i32.const 3000 i32.const 5 call $log
+                    i32.const 3500 i32.const 4 i32.const 8192 i32.const 4096 call $read
+                    i32.const 0 i32.gt_s
+                    if (result i64) i64.const {apack} else i64.const {dpack} end))"#,
+            commands = wat_escape(commands),
+            allowed = wat_escape(allowed),
+            denied = wat_escape(denied),
+        )
+    }
+
+    fn install_host_extension(root: &Path, name: &str, manifest: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(dir.join("extension.toml"), manifest).expect("manifest");
+        fs::write(dir.join("extension.wat"), host_wat("")).expect("wat");
+    }
+
+    #[test]
+    fn host_imports_check_capabilities_and_capture_logs() {
+        let allowed_manifest = VALID.replace(
+            "kubecraft.example.pod-inspector",
+            "kubecraft.example.host-allowed",
+        );
+        let allowed_root = tempfile::tempdir().expect("temp dir");
+        install_host_extension(allowed_root.path(), "allowed", &allowed_manifest);
+        let host = ExtensionHost::load(allowed_root.path().to_path_buf());
+        assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+        let access = HostAccess::default().with_resource("pods", "[]");
+        let output = host
+            .render_with_access(
+                "kubecraft.example.host-allowed",
+                "probe",
+                Some("refresh"),
+                &access,
+            )
+            .expect("renders");
+        assert_eq!(output.nodes, vec![UiNode::Text("allowed".to_owned())]);
+        assert_eq!(output.logs, vec!["[info] hello"]);
+        // Same module with no snapshot sees -2 and renders the denied branch.
+        let denied = host
+            .render_with_access(
+                "kubecraft.example.host-allowed",
+                "probe",
+                None,
+                &HostAccess::default(),
+            )
+            .expect("renders");
+        assert_eq!(denied.nodes, vec![UiNode::Text("denied".to_owned())]);
+    }
+
+    #[test]
+    fn host_imports_deny_unlisted_capabilities() {
+        let manifest = VALID
+            .replace(
+                "kubecraft.example.pod-inspector",
+                "kubecraft.example.host-denied",
+            )
+            .replace(r#"read = ["pods", "namespaces"]"#, "read = []");
+        let root = tempfile::tempdir().expect("temp dir");
+        install_host_extension(root.path(), "denied", &manifest);
+        let host = ExtensionHost::load(root.path().to_path_buf());
+        assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+        let access = HostAccess::default().with_resource("pods", "[]");
+        let output = host
+            .render_with_access("kubecraft.example.host-denied", "probe", None, &access)
+            .expect("renders");
+        assert_eq!(output.nodes, vec![UiNode::Text("denied".to_owned())]);
+    }
+
+    #[test]
+    fn shipped_hello_extension_loads_and_logs() {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let host = ExtensionHost::load(examples);
+        assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+        assert_eq!(host.commands().len(), 1);
+        assert_eq!(host.commands()[0].id, "hello");
+        let output = host
+            .render("kubecraft.example.hello", "hello", None)
+            .expect("renders");
+        assert!(output.iter().any(|node| matches!(node, UiNode::Heading(_))));
+        let with_access = host
+            .render_with_access(
+                "kubecraft.example.hello",
+                "hello",
+                None,
+                &HostAccess::default(),
+            )
+            .expect("renders");
+        assert_eq!(with_access.logs, vec!["[info] hello from extension"]);
     }
 }

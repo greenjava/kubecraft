@@ -17,6 +17,7 @@ kubecraft-ext = { path = "../kubecraft-ext" }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.37"
 egui-pop-phosphor = "0.15"
+alacritty_terminal = "0.26"
 # Without this the system clipboard is off (pasting a kubeconfig).
 egui-winit = { version = "0.37", default-features = false, features = ["clipboard"] }
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }

@@ -4,6 +4,7 @@
 //! plural, whether it is namespaced, the localized column keys, and a cell extractor over
 //! the raw JSON object.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -577,6 +578,94 @@ pub fn resource_def(title_key: &'static str) -> Option<ResourceDef> {
         _ => return None,
     };
     Some(def)
+}
+
+const RESOURCE_KEYS: &[&str] = &[
+    "nav-pods",
+    "nav-nodes",
+    "nav-namespaces",
+    "nav-deployments",
+    "nav-daemonsets",
+    "nav-statefulsets",
+    "nav-replicasets",
+    "nav-replicationcontrollers",
+    "nav-jobs",
+    "nav-cronjobs",
+    "nav-configmaps",
+    "nav-secrets",
+    "nav-resourcequotas",
+    "nav-limitranges",
+    "nav-hpa",
+    "nav-pdb",
+    "nav-priorityclasses",
+    "nav-runtimeclasses",
+    "nav-leases",
+    "nav-services",
+    "nav-endpoints",
+    "nav-endpointslices",
+    "nav-ingresses",
+    "nav-ingressclasses",
+    "nav-networkpolicies",
+    "nav-persistentvolumes",
+    "nav-persistentvolumeclaims",
+    "nav-storageclasses",
+    "nav-volumeattachments",
+    "nav-events",
+    "nav-serviceaccounts",
+    "nav-roles",
+    "nav-rolebindings",
+    "nav-clusterroles",
+    "nav-clusterrolebindings",
+    "nav-mutatingwebhooks",
+    "nav-validatingwebhooks",
+    "nav-mutatingadmissionpolicies",
+    "nav-mutatingadmissionpolicybindings",
+    "nav-validatingadmissionpolicies",
+    "nav-validatingadmissionpolicybindings",
+    "nav-crd-definitions",
+];
+
+/// Every built-in resource definition Kubecraft can list.
+pub fn all_resource_definitions() -> Vec<ResourceDef> {
+    RESOURCE_KEYS
+        .iter()
+        .filter_map(|key| resource_def(key))
+        .collect()
+}
+
+/// Looks up a resource definition by its Kubernetes plural (`pods`, `services`, ...).
+pub fn resource_def_by_plural(plural: &str) -> Option<ResourceDef> {
+    all_resource_definitions()
+        .into_iter()
+        .find(|definition| definition.plural.eq_ignore_ascii_case(plural))
+}
+
+/// Fetches raw JSON snapshots of the requested resource kinds for extensions.
+///
+/// Missing/failed kinds are omitted; the caller enforces manifest capabilities before
+/// exposing a snapshot through the extension host imports.
+pub async fn fetch_host_resources(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    kinds: &[String],
+) -> Result<BTreeMap<String, String>, CoreError> {
+    let client = match kubeconfig {
+        Some(path) => crate::session::connect_from(path, context).await?,
+        None => crate::session::connect(context).await?,
+    };
+    let mut resources = BTreeMap::new();
+    for kind in kinds {
+        let Some(definition) = resource_def_by_plural(kind) else {
+            continue;
+        };
+        if let Ok(list) = list_resources(client.clone(), definition).await {
+            let items: Vec<&Value> = list.rows.iter().map(|row| &row.raw).collect();
+            if let Ok(json) = serde_json::to_string(&items) {
+                resources.insert(kind.clone(), json);
+            }
+        }
+    }
+    Ok(resources)
 }
 
 /// Connects to the default kubeconfig and lists the given resource kind.

@@ -66,9 +66,9 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with a
   refresh action.
-- **Terminal**: pod details open an interactive `/bin/sh` session in the bottom dock over
-  the Kubernetes exec WebSocket; commands are sent from an input line and output appears
-  live in the terminal pane.
+- **Terminal**: pod details open an interactive `/bin/sh` TTY in the bottom dock over the
+  Kubernetes exec WebSocket, rendered with a VT emulator (colors, cursor, resize,
+  clipboard copy/paste, scrollback, control keys and arrows).
 - **Live watch**: while viewing pods, the overview, or a built-in resource page, Kubernetes
   watch streams keep the table updated in real time and reconnect automatically.
 - **Metrics**: the cluster overview queries metrics-server (`metrics.k8s.io/v1beta1`) every
@@ -78,9 +78,9 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   reinvocation policy, validations count and validation actions, with details and YAML.
 - **Active WebAssembly extensions**: `kubecraft-ext` loads extensions from
   `<config>/extensions/` (or `$KUBECRAFT_EXTENSIONS_DIR`), runs them in the pure-Rust Wasmi
-  interpreter with fuel limits and no imports, calls the JSON ABI and renders declarative
-  views. The Extensions page lists commands and errors; see `docs/EXTENSIONS.md` and
-  `examples/hello-extension/`.
+  interpreter with fuel limits and capability-checked host imports (`read`, `log`), calls
+  the JSON ABI and renders declarative views. The Extensions page lists commands, errors
+  and extension logs; see `docs/EXTENSIONS.md` and `examples/hello-extension/`.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
   Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
   from the details drawer.
@@ -89,9 +89,8 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
 
 ## Status
 
-Milestone 5: Freelens-style workspace with kubeconfig management, generic resource
+Milestone 6: Freelens-style workspace with kubeconfig management, generic resource
 browser including admission and RBAC pages, favorites, Helm CLI pages, pod logs, live
 watch streams, metrics-server graphs, delete/scale/YAML actions, navigation history,
-line-based pod terminal and an active Wasmi WebAssembly extension host. Still to come:
-host-import capabilities for extensions and a full VT terminal emulator. See
-`docs/ARCHITECTURE.md`.
+full VT pod terminal and an active Wasmi WebAssembly extension host with capability-checked
+host imports. See `docs/ARCHITECTURE.md`.

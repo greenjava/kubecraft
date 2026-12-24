@@ -24,9 +24,9 @@ pub use error::CoreError;
 pub use metrics::{MetricSample, fetch_pod_metrics, fetch_pod_metrics_from};
 pub use pods::{PodRow, list_pods};
 pub use resources::{
-    ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone, fetch_resources,
-    fetch_resources_from, list_resources, resource_def, resource_supported, row_from_object,
-    yaml_for_raw,
+    ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone, all_resource_definitions,
+    fetch_host_resources, fetch_resources, fetch_resources_from, list_resources, resource_def,
+    resource_def_by_plural, resource_supported, row_from_object, yaml_for_raw,
 };
 pub use session::{fetch_pods, fetch_pods_from};
 pub use store::KubeconfigStore;

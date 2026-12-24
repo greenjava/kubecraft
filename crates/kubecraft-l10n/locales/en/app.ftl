@@ -72,3 +72,5 @@ extensions-commands = Commands
 extensions-run = Run
 extensions-no-view = Select a command to run its view.
 extensions-render-error = Could not render extension view
+extensions-loading = Running extension…
+extensions-logs = Extension logs

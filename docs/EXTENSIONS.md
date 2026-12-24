@@ -12,9 +12,19 @@ extensions are listed under "Extension errors" and skipped.
 
 ## Host ABI (v1)
 
-Modules are core WebAssembly modules with **no imports**; they run with fuel metering
-(2,000,000 fuel per call) and may only compute on their own memory. Cluster access
-capabilities in the manifest are validated but not yet granted through host imports.
+Modules are core WebAssembly modules run with fuel metering (2,000,000 fuel per call).
+They may optionally import these host functions from module `kubecraft`:
+
+| Import | Signature | Meaning |
+| --- | --- | --- |
+| `read` | `(kind_ptr, kind_len, out_ptr, out_cap) -> i32` | Read the prefetched JSON array of raw objects for a resource plural such as `pods`. Returns bytes written, or `-1` capability denied, `-2` no snapshot, `-3` invalid pointer/UTF-8, `-4` output buffer too small. |
+| `log` | `(level, ptr, len)` | Append a log line (levels 0..3 = debug/info/warn/error); captured lines are shown under the rendered view. |
+
+Before rendering a command, the host reads the extension's `capabilities.read` list,
+fetches the allowed resource kinds from the current cluster (wildcard `*` fetches every
+supported built-in kind) and passes the snapshots to the render call. `read` checks the
+manifest capability on every call; kinds not requested are denied. Pod log and exec
+capabilities are validated in the manifest but not yet exposed as imports.
 
 Required exports:
 

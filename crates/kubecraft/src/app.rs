@@ -1,10 +1,17 @@
 //! Kubecraft's main window, reproducing the Freelens workspace layout: top navigation
 //! bar, cluster sidebar, resource pages, details drawer, bottom dock and status bar.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+
+use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb};
 
 use egui::{
     Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText,
@@ -16,13 +23,48 @@ use kubecraft_core::{
     ContextInfo, KubeconfigStore, MetricSample, PodRow, ResourceList, ResourceRow, Tone,
     resource_def,
 };
-use kubecraft_ext::{ExtensionHost, UiNode};
+use kubecraft_ext::{ExtensionHost, HostAccess, RenderOutput, UiNode};
 
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette};
 
 fn t(key: &str) -> String {
     kubecraft_l10n::text(key)
+}
+
+#[derive(Clone, Default)]
+struct TerminalListener {
+    replies: Arc<Mutex<Vec<String>>>,
+}
+
+impl EventListener for TerminalListener {
+    fn send_event(&self, event: AlacrittyEvent) {
+        if let AlacrittyEvent::PtyWrite(text) = event {
+            self.replies
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(text);
+        }
+    }
+}
+
+struct TermDimensions {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for TermDimensions {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
 }
 
 /// Options passed from the command line.
@@ -97,6 +139,12 @@ enum WorkerEvent {
     MetricsFailed {
         context: ActiveContext,
         message: String,
+    },
+    ExtensionAccessReady {
+        extension_id: String,
+        command_id: String,
+        action: Option<String>,
+        result: Result<BTreeMap<String, String>, String>,
     },
 }
 
@@ -270,9 +318,13 @@ pub struct KubecraftApp {
     yaml_buffer: String,
     yaml_key: Option<ResourceKey>,
     terminal_state: TerminalState,
-    terminal_output: String,
+    terminal_term: Option<Term<TerminalListener>>,
+    terminal_parser: Processor,
+    terminal_listener: TerminalListener,
+    terminal_cols: usize,
+    terminal_rows: usize,
+    terminal_focus: bool,
     terminal_input: Option<tokio::sync::mpsc::UnboundedSender<TerminalInput>>,
-    terminal_line: String,
     terminal_pod: Option<(String, String)>,
     watch_stop: Option<tokio::sync::watch::Sender<bool>>,
     watch_target: Option<(ActiveContext, WatchTarget)>,
@@ -281,7 +333,8 @@ pub struct KubecraftApp {
     last_metrics_refresh: Instant,
     extension_host: ExtensionHost,
     extension_selection: Option<(String, String)>,
-    extension_view: Option<Result<Vec<UiNode>, String>>,
+    extension_view: Option<Result<RenderOutput, String>>,
+    extension_loading: bool,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -352,9 +405,13 @@ impl KubecraftApp {
             yaml_buffer: String::new(),
             yaml_key: None,
             terminal_state: TerminalState::Idle,
-            terminal_output: String::new(),
+            terminal_term: None,
+            terminal_parser: Processor::new(),
+            terminal_listener: TerminalListener::default(),
+            terminal_cols: 80,
+            terminal_rows: 24,
+            terminal_focus: false,
             terminal_input: None,
-            terminal_line: String::new(),
             terminal_pod: None,
             watch_stop: None,
             watch_target: None,
@@ -364,6 +421,7 @@ impl KubecraftApp {
             extension_host: ExtensionHost::load(ExtensionHost::default_dir()),
             extension_selection: None,
             extension_view: None,
+            extension_loading: false,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -653,16 +711,21 @@ impl KubecraftApp {
                     ) {
                         self.terminal_state = TerminalState::Running;
                     }
-                    self.terminal_output
-                        .push_str(&String::from_utf8_lossy(&data));
-                    if self.terminal_output.len() > 200_000 {
-                        let mut split = self.terminal_output.len() - 180_000;
-                        while split < self.terminal_output.len()
-                            && !self.terminal_output.is_char_boundary(split)
-                        {
-                            split += 1;
+                    if let Some(term) = self.terminal_term.as_mut() {
+                        self.terminal_parser.advance(term, &data);
+                        let replies = {
+                            let mut guard = self
+                                .terminal_listener
+                                .replies
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            std::mem::take(&mut *guard)
+                        };
+                        if let Some(input) = &self.terminal_input {
+                            for reply in replies {
+                                let _ = input.send(TerminalInput::Data(reply.into_bytes()));
+                            }
                         }
-                        self.terminal_output.drain(..split);
                     }
                 }
                 WorkerEvent::TerminalClosed { error } => {
@@ -714,8 +777,91 @@ impl KubecraftApp {
                         self.metrics = MetricsState::Failed(message);
                     }
                 }
+                WorkerEvent::ExtensionAccessReady {
+                    extension_id,
+                    command_id,
+                    action,
+                    result,
+                } => {
+                    self.extension_loading = false;
+                    let output = result.and_then(|resources| {
+                        let access = HostAccess::from_resources(resources);
+                        self.extension_host.render_with_access(
+                            &extension_id,
+                            &command_id,
+                            action.as_deref(),
+                            &access,
+                        )
+                    });
+                    self.extension_selection = Some((extension_id, command_id));
+                    self.extension_view = Some(output);
+                }
             }
         }
+    }
+
+    fn start_extension_command(
+        &mut self,
+        ctx: &egui::Context,
+        extension_id: String,
+        command_id: String,
+        action: Option<String>,
+    ) {
+        let Some(capabilities) = self.extension_host.read_capabilities(&extension_id) else {
+            self.extension_selection = Some((extension_id.clone(), command_id));
+            self.extension_view = Some(Err(format!("extension `{extension_id}` is not loaded")));
+            return;
+        };
+        let mut kinds: Vec<String> = Vec::new();
+        for capability in capabilities {
+            if capability == "*" {
+                for def in kubecraft_core::all_resource_definitions() {
+                    kinds.push(def.plural.to_owned());
+                }
+            } else {
+                kinds.push(capability);
+            }
+        }
+        kinds.sort();
+        kinds.dedup();
+        let needs_data = kinds
+            .iter()
+            .any(|kind| kubecraft_core::resource_def_by_plural(kind).is_some());
+        let Some(active) = self.selected.clone().filter(|_| needs_data) else {
+            let output = self.extension_host.render_with_access(
+                &extension_id,
+                &command_id,
+                action.as_deref(),
+                &HostAccess::default(),
+            );
+            self.extension_selection = Some((extension_id, command_id));
+            self.extension_view = Some(output);
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        self.extension_loading = true;
+        self.extension_view = None;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(async move {
+            let kubeconfig = match &active.source {
+                ContextSource::Default => None,
+                ContextSource::File(path) => Some(path.clone()),
+            };
+            let result =
+                kubecraft_core::fetch_host_resources(kubeconfig.as_deref(), &active.name, &kinds)
+                    .await
+                    .map_err(|error| error.to_string());
+            let _ = tx.send(WorkerEvent::ExtensionAccessReady {
+                extension_id,
+                command_id,
+                action,
+                result,
+            });
+            repaint.request_repaint();
+        });
     }
 
     fn apply_pods(&mut self, pods: Vec<PodRow>) {
@@ -746,8 +892,12 @@ impl KubecraftApp {
             let _ = input.send(TerminalInput::Close);
         }
         self.terminal_state = TerminalState::Idle;
-        self.terminal_output.clear();
-        self.terminal_line.clear();
+        self.terminal_term = None;
+        self.terminal_parser = Processor::new();
+        self.terminal_listener = TerminalListener::default();
+        self.terminal_cols = 80;
+        self.terminal_rows = 24;
+        self.terminal_focus = false;
         self.terminal_pod = None;
     }
 
@@ -778,7 +928,19 @@ impl KubecraftApp {
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
         self.terminal_input = Some(input_tx);
         self.terminal_state = TerminalState::Starting;
-        self.terminal_output.clear();
+        self.terminal_listener = TerminalListener::default();
+        self.terminal_term = Some(Term::new(
+            TermConfig {
+                scrolling_history: 2_000,
+                ..TermConfig::default()
+            },
+            &TermDimensions { cols: 80, rows: 24 },
+            self.terminal_listener.clone(),
+        ));
+        self.terminal_parser = Processor::new();
+        self.terminal_cols = 80;
+        self.terminal_rows = 24;
+        self.terminal_focus = true;
         self.terminal_pod = Some((namespace.clone(), name.clone()));
         let request = TerminalRequest {
             kubeconfig: match &active.source {
@@ -2575,93 +2737,123 @@ impl KubecraftApp {
                         ui.add_space(12.0);
                         ui.separator();
                         ui.add_space(10.0);
-                        match (&self.extension_selection, &self.extension_view) {
-                            (Some((ext, cmd)), Some(Ok(nodes))) => {
+                        if self.extension_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
                                 ui.label(
-                                    RichText::new(format!("{ext} · {cmd}"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
+                                    RichText::new(t("extensions-loading")).color(p.text_primary),
                                 );
-                                ui.add_space(6.0);
-                                for node in nodes {
-                                    match node {
-                                        UiNode::Heading(text) => {
-                                            ui.label(
-                                                RichText::new(text.as_str())
-                                                    .size(18.0)
-                                                    .strong()
-                                                    .color(p.text_accent),
-                                            );
-                                        }
-                                        UiNode::Text(text) => {
-                                            ui.label(
-                                                RichText::new(text.as_str()).color(p.text_primary),
-                                            );
-                                        }
-                                        UiNode::Badge(text) => {
-                                            Frame::new()
-                                                .fill(p.primary)
-                                                .corner_radius(8.0)
-                                                .inner_margin(Margin::symmetric(8, 2))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(text.as_str())
-                                                            .size(11.0)
-                                                            .color(p.text_on_primary),
-                                                    );
-                                                });
-                                        }
-                                        UiNode::Button { id, label } => {
-                                            if ui.button(label.as_str()).clicked() {
-                                                action = Some(id.clone());
+                            });
+                        } else {
+                            match (&self.extension_selection, &self.extension_view) {
+                                (Some((ext, cmd)), Some(Ok(output))) => {
+                                    ui.label(
+                                        RichText::new(format!("{ext} · {cmd}"))
+                                            .size(11.0)
+                                            .color(p.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    for node in &output.nodes {
+                                        match node {
+                                            UiNode::Heading(text) => {
+                                                ui.label(
+                                                    RichText::new(text.as_str())
+                                                        .size(18.0)
+                                                        .strong()
+                                                        .color(p.text_accent),
+                                                );
                                             }
-                                        }
-                                        UiNode::Table { columns, rows } => {
-                                            egui::Grid::new(format!("ext-table-{cmd}"))
-                                                .num_columns(columns.len().max(1))
-                                                .striped(true)
-                                                .spacing([18.0, 6.0])
-                                                .show(ui, |ui| {
-                                                    for column in columns {
+                                            UiNode::Text(text) => {
+                                                ui.label(
+                                                    RichText::new(text.as_str())
+                                                        .color(p.text_primary),
+                                                );
+                                            }
+                                            UiNode::Badge(text) => {
+                                                Frame::new()
+                                                    .fill(p.primary)
+                                                    .corner_radius(8.0)
+                                                    .inner_margin(Margin::symmetric(8, 2))
+                                                    .show(ui, |ui| {
                                                         ui.label(
-                                                            RichText::new(column.as_str())
-                                                                .strong()
-                                                                .color(p.text_accent),
+                                                            RichText::new(text.as_str())
+                                                                .size(11.0)
+                                                                .color(p.text_on_primary),
                                                         );
-                                                    }
-                                                    ui.end_row();
-                                                    for row in rows {
-                                                        for index in 0..columns.len() {
-                                                            let text = row
-                                                                .get(index)
-                                                                .map(String::as_str)
-                                                                .unwrap_or("—");
+                                                    });
+                                            }
+                                            UiNode::Button { id, label } => {
+                                                if ui.button(label.as_str()).clicked() {
+                                                    action = Some(id.clone());
+                                                }
+                                            }
+                                            UiNode::Table { columns, rows } => {
+                                                egui::Grid::new(format!("ext-table-{cmd}"))
+                                                    .num_columns(columns.len().max(1))
+                                                    .striped(true)
+                                                    .spacing([18.0, 6.0])
+                                                    .show(ui, |ui| {
+                                                        for column in columns {
                                                             ui.label(
-                                                                RichText::new(text)
-                                                                    .size(13.0)
-                                                                    .color(p.text_primary),
+                                                                RichText::new(column.as_str())
+                                                                    .strong()
+                                                                    .color(p.text_accent),
                                                             );
                                                         }
                                                         ui.end_row();
-                                                    }
-                                                });
+                                                        for row in rows {
+                                                            for index in 0..columns.len() {
+                                                                let text = row
+                                                                    .get(index)
+                                                                    .map(String::as_str)
+                                                                    .unwrap_or("—");
+                                                                ui.label(
+                                                                    RichText::new(text)
+                                                                        .size(13.0)
+                                                                        .color(p.text_primary),
+                                                                );
+                                                            }
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                    if !output.logs.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(t("extensions-logs"))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        );
+                                        for line in &output.logs {
+                                            ui.label(
+                                                RichText::new(line.as_str())
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.text_primary),
+                                            );
                                         }
                                     }
-                                    ui.add_space(6.0);
                                 }
-                            }
-                            (Some(_), Some(Err(error))) => {
-                                ui.label(
-                                    RichText::new(t("extensions-render-error"))
-                                        .strong()
-                                        .color(p.color_soft_error),
-                                );
-                                ui.label(RichText::new(error.as_str()).color(p.color_soft_error));
-                            }
-                            _ => {
-                                ui.label(
-                                    RichText::new(t("extensions-no-view")).color(p.text_primary),
-                                );
+                                (Some(_), Some(Err(error))) => {
+                                    ui.label(
+                                        RichText::new(t("extensions-render-error"))
+                                            .strong()
+                                            .color(p.color_soft_error),
+                                    );
+                                    ui.label(
+                                        RichText::new(error.as_str()).color(p.color_soft_error),
+                                    );
+                                }
+                                _ => {
+                                    ui.label(
+                                        RichText::new(t("extensions-no-view"))
+                                            .color(p.text_primary),
+                                    );
+                                }
                             }
                         }
                     });
@@ -2670,15 +2862,13 @@ impl KubecraftApp {
             self.extension_host = ExtensionHost::load(ExtensionHost::default_dir());
             self.extension_selection = None;
             self.extension_view = None;
+            self.extension_loading = false;
         } else if let Some((ext, cmd)) = run_command {
-            let view = self.extension_host.render(&ext, &cmd, None);
-            self.extension_selection = Some((ext, cmd));
-            self.extension_view = Some(view);
+            self.start_extension_command(ui.ctx(), ext, cmd, None);
         } else if let Some(action) = action
             && let Some((ext, cmd)) = self.extension_selection.clone()
         {
-            let view = self.extension_host.render(&ext, &cmd, Some(&action));
-            self.extension_view = Some(view);
+            self.start_extension_command(ui.ctx(), ext, cmd, Some(action));
         }
     }
 
@@ -3358,6 +3548,213 @@ impl KubecraftApp {
 
     // ------------------------------------------------------------------- dock
 
+    fn terminal_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        Frame::new()
+            .fill(p.dock_info_bg)
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_size(vec2(ui.available_width(), 150.0));
+                ui.horizontal(|ui| match &self.terminal_state {
+                    TerminalState::Starting => {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(t("terminal-starting"))
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                    }
+                    TerminalState::Running => {
+                        ui.label(
+                            RichText::new(t("terminal-connected"))
+                                .size(12.0)
+                                .color(p.color_success),
+                        );
+                    }
+                    TerminalState::Closed(None) => {
+                        ui.label(
+                            RichText::new(t("terminal-closed"))
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                    }
+                    TerminalState::Closed(Some(error)) => {
+                        ui.label(
+                            RichText::new(format!("{}: {error}", t("terminal-closed")))
+                                .size(12.0)
+                                .color(p.color_soft_error),
+                        );
+                    }
+                    TerminalState::Idle => {}
+                });
+                ui.add_space(2.0);
+                let available = ui.available_size();
+                let (rect, _) = ui
+                    .allocate_exact_size(vec2(available.x, available.y.max(100.0)), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, TERMINAL_BG);
+                let id = ui.make_persistent_id("kubecraft-terminal-screen");
+                let resp = ui.interact(rect, id, Sense::click_and_drag());
+                if resp.clicked() || resp.drag_started() {
+                    resp.request_focus();
+                }
+                if self.terminal_focus {
+                    resp.request_focus();
+                    self.terminal_focus = false;
+                }
+                let focused = ui.memory(|m| m.has_focus(id));
+                if focused {
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            id,
+                            egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            },
+                        )
+                    });
+                }
+                let font = FontId::monospace(13.0);
+                let cell_w = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
+                let cell_h = 17.0;
+                let cols = ((rect.width() / cell_w).floor() as usize).max(10);
+                let rows = ((rect.height() / cell_h).floor() as usize).max(3);
+                if let Some(term) = self.terminal_term.as_mut() {
+                    if self.terminal_cols != cols || self.terminal_rows != rows {
+                        self.terminal_cols = cols;
+                        self.terminal_rows = rows;
+                        term.resize(TermDimensions { cols, rows });
+                        if let Some(input) = &self.terminal_input {
+                            let _ = input.send(TerminalInput::Resize(cols as u16, rows as u16));
+                        }
+                    }
+                    let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
+                    if focused {
+                        let events = ui.input(|i| i.events.clone());
+                        let mut out = String::new();
+                        for event in events {
+                            match event {
+                                egui::Event::Text(text) => out.push_str(&text),
+                                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                                    out.push_str(&text)
+                                }
+                                egui::Event::Paste(text) => {
+                                    if term.mode().contains(TermMode::BRACKETED_PASTE) {
+                                        out.push_str(&format!("\x1b[200~{text}\x1b[201~"));
+                                    } else {
+                                        out.push_str(
+                                            &text.replace("\r\n", "\r").replace('\n', "\r"),
+                                        );
+                                    }
+                                }
+                                egui::Event::Copy => {
+                                    if let Some(text) = term.selection_to_string() {
+                                        ui.ctx().copy_text(text);
+                                    }
+                                }
+                                egui::Event::Key {
+                                    key,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } => {
+                                    if modifiers.ctrl && modifiers.shift && key == egui::Key::C {
+                                        if let Some(text) = term.selection_to_string() {
+                                            ui.ctx().copy_text(text);
+                                        }
+                                        continue;
+                                    }
+                                    if let Some(bytes) =
+                                        terminal_key_bytes(key, modifiers, app_cursor)
+                                    {
+                                        out.push_str(&String::from_utf8_lossy(&bytes));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !out.is_empty()
+                            && let Some(input) = &self.terminal_input
+                        {
+                            let _ = input.send(TerminalInput::Data(out.into_bytes()));
+                        }
+                    }
+                    if resp.hovered() {
+                        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                        if dy.abs() > 0.5 {
+                            let lines = (dy / cell_h).round() as i32;
+                            if lines != 0 {
+                                term.scroll_display(Scroll::Delta(lines));
+                            }
+                        }
+                    }
+                    let content = term.renderable_content();
+                    let offset = content.display_offset as i32;
+                    let colors = content.colors;
+                    let painter = ui.painter().with_clip_rect(rect);
+                    for cell in content.display_iter {
+                        let line = cell.point.line.0 + offset;
+                        if line < 0 || line as usize >= rows {
+                            continue;
+                        }
+                        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                            continue;
+                        }
+                        let col = cell.point.column.0;
+                        if col >= cols {
+                            continue;
+                        }
+                        let x0 = rect.left() + col as f32 * cell_w;
+                        let y0 = rect.top() + line as f32 * cell_h;
+                        let mut fg = terminal_color(cell.fg, colors, true, p);
+                        let mut bg = terminal_color(cell.bg, colors, false, p);
+                        if cell.flags.contains(Flags::INVERSE) {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        if cell.flags.contains(Flags::DIM) {
+                            fg = fg.gamma_multiply(0.7);
+                        }
+                        if bg != TERMINAL_BG {
+                            painter.rect_filled(
+                                Rect::from_min_size(pos2(x0, y0), vec2(cell_w, cell_h)),
+                                0.0,
+                                bg,
+                            );
+                        }
+                        let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                        if ch != ' ' {
+                            painter.text(
+                                pos2(x0, y0),
+                                Align2::LEFT_TOP,
+                                ch.to_string(),
+                                font.clone(),
+                                fg,
+                            );
+                        }
+                    }
+                    let cursor = content.cursor;
+                    let cursor_line = cursor.point.line.0 + offset;
+                    if cursor.shape != CursorShape::Hidden
+                        && cursor_line >= 0
+                        && (cursor_line as usize) < rows
+                    {
+                        let cx = rect.left() + cursor.point.column.0 as f32 * cell_w;
+                        let cy = rect.top() + cursor_line as f32 * cell_h;
+                        let cell_rect = Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h));
+                        if focused {
+                            painter.rect_filled(cell_rect, 0.0, p.primary.gamma_multiply(0.55));
+                        }
+                        painter.rect_stroke(
+                            cell_rect,
+                            0.0,
+                            Stroke::new(1.0, p.primary),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            });
+    }
+
     fn dock_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut add_kind = None;
         let mut select_tab = None;
@@ -3460,99 +3857,7 @@ impl KubecraftApp {
                                 });
                             });
                     } else {
-                        Frame::new()
-                            .fill(p.dock_info_bg)
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_min_size(vec2(ui.available_width(), 150.0));
-                                ui.horizontal(|ui| match &self.terminal_state {
-                                    TerminalState::Starting => {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(t("terminal-starting"))
-                                                .size(12.0)
-                                                .color(p.text_primary),
-                                        );
-                                    }
-                                    TerminalState::Running => {
-                                        ui.label(
-                                            RichText::new(t("terminal-connected"))
-                                                .size(12.0)
-                                                .color(p.color_success),
-                                        );
-                                    }
-                                    TerminalState::Closed(None) => {
-                                        ui.label(
-                                            RichText::new(t("terminal-closed"))
-                                                .size(12.0)
-                                                .color(p.text_primary),
-                                        );
-                                    }
-                                    TerminalState::Closed(Some(error)) => {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}: {error}",
-                                                t("terminal-closed")
-                                            ))
-                                            .size(12.0)
-                                            .color(p.color_soft_error),
-                                        );
-                                    }
-                                    TerminalState::Idle => {}
-                                });
-                                let available = (ui.available_height() - 40.0).max(80.0);
-                                let cleaned = sanitize_terminal_output(&self.terminal_output);
-                                Frame::new().fill(p.main_bg).inner_margin(8).show(ui, |ui| {
-                                    ui.set_min_size(vec2(ui.available_width(), available - 16.0));
-                                    egui::ScrollArea::vertical()
-                                        .stick_to_bottom(true)
-                                        .max_height(available - 16.0)
-                                        .show(ui, |ui| {
-                                            if cleaned.is_empty() {
-                                                ui.label(
-                                                    RichText::new(t("terminal-starting"))
-                                                        .color(p.text_primary),
-                                                );
-                                            } else {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(cleaned)
-                                                            .monospace()
-                                                            .size(12.0)
-                                                            .color(p.text_accent),
-                                                    )
-                                                    .selectable(true),
-                                                );
-                                            }
-                                        });
-                                });
-                                if self.terminal_input.is_some() {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        let response = ui.add(
-                                            egui::TextEdit::singleline(&mut self.terminal_line)
-                                                .hint_text(t("terminal-input-hint"))
-                                                .desired_width(
-                                                    (ui.available_width() - 44.0).max(120.0),
-                                                ),
-                                        );
-                                        let entered = response.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let send_clicked =
-                                            ui.button(RichText::new(ph::CARET_RIGHT)).clicked();
-                                        if entered || send_clicked {
-                                            if let Some(input) = &self.terminal_input {
-                                                let mut line =
-                                                    std::mem::take(&mut self.terminal_line);
-                                                line.push('\n');
-                                                let _ = input
-                                                    .send(TerminalInput::Data(line.into_bytes()));
-                                            }
-                                            response.request_focus();
-                                        }
-                                    });
-                                }
-                            });
+                        self.terminal_view(ui, p);
                     }
                 }
                 DockKind::Logs => {
@@ -4207,44 +4512,112 @@ fn page_is_namespaced(page: Page) -> bool {
     }
 }
 
-fn sanitize_terminal_output(raw: &str) -> String {
-    let mut output = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
+const TERMINAL_BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
+const TERMINAL_PALETTE: [u32; 16] = [
+    0x000000, 0xf24a4a, 0x0dbc79, 0xe5e510, 0x4a98ee, 0xe063e0, 0x11a8cd, 0xe5e5e5, 0x686868,
+    0xff5656, 0x23d18b, 0xf5f543, 0x51a4ff, 0xd670d6, 0x29b8db, 0xe5e5e5,
+];
+
+fn term_rgb(value: u32) -> Color32 {
+    Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+fn terminal_color(
+    color: AnsiColor,
+    colors: &alacritty_terminal::term::color::Colors,
+    fg: bool,
+    p: &Palette,
+) -> Color32 {
+    let from_rgb = |rgb: Rgb| Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+    match color {
+        AnsiColor::Spec(rgb) => from_rgb(rgb),
+        AnsiColor::Indexed(index) => {
+            if let Some(rgb) = colors[index as usize] {
+                return from_rgb(rgb);
             }
-        } else if ch == '\r' {
-            continue;
-        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
-            output.push(ch);
+            match index {
+                0..=15 => term_rgb(TERMINAL_PALETTE[index as usize]),
+                16..=231 => {
+                    let index = index - 16;
+                    let step = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
+                    Color32::from_rgb(step(index / 36), step((index / 6) % 6), step(index % 6))
+                }
+                _ => {
+                    let grey = 8 + (index - 232) * 10;
+                    Color32::from_gray(grey)
+                }
+            }
+        }
+        AnsiColor::Named(named) => {
+            let index = named as usize;
+            if let Some(rgb) = colors[index] {
+                return from_rgb(rgb);
+            }
+            match named {
+                NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
+                    p.text_accent
+                }
+                NamedColor::Background => TERMINAL_BG,
+                NamedColor::DimForeground => p.text_primary,
+                _ if index < 16 => term_rgb(TERMINAL_PALETTE[index]),
+                _ if (256 + 3..256 + 11).contains(&index) => {
+                    term_rgb(TERMINAL_PALETTE[index - 259])
+                }
+                _ => {
+                    if fg {
+                        p.text_accent
+                    } else {
+                        TERMINAL_BG
+                    }
+                }
+            }
         }
     }
-    output
+}
+
+fn terminal_key_bytes(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    use egui::Key as K;
+    let arrow = |c: char| {
+        if app_cursor {
+            Some(format!("\x1bO{c}").into_bytes())
+        } else {
+            Some(format!("\x1b[{c}").into_bytes())
+        }
+    };
+    if mods.ctrl && !mods.alt {
+        let name = key.name();
+        let mut chars = name.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && ch.is_ascii_alphabetic()
+        {
+            return Some(vec![(ch.to_ascii_uppercase() as u8) - b'A' + 1]);
+        }
+    }
+    match key {
+        K::Enter => Some(b"\r".to_vec()),
+        K::Backspace => Some(vec![0x7f]),
+        K::Tab => Some(if mods.shift {
+            b"\x1b[Z".to_vec()
+        } else {
+            b"\t".to_vec()
+        }),
+        K::Escape => Some(vec![0x1b]),
+        K::ArrowUp => arrow('A'),
+        K::ArrowDown => arrow('B'),
+        K::ArrowRight => arrow('C'),
+        K::ArrowLeft => arrow('D'),
+        K::Home => arrow('H'),
+        K::End => arrow('F'),
+        K::Insert => Some(b"\x1b[2~".to_vec()),
+        K::Delete => Some(b"\x1b[3~".to_vec()),
+        K::PageUp => Some(b"\x1b[5~".to_vec()),
+        K::PageDown => Some(b"\x1b[6~".to_vec()),
+        K::F1 => Some(b"\x1bOP".to_vec()),
+        K::F2 => Some(b"\x1bOQ".to_vec()),
+        K::F3 => Some(b"\x1bOR".to_vec()),
+        K::F4 => Some(b"\x1bOS".to_vec()),
+        _ => None,
+    }
 }
 
 fn format_cpu(millicores: f64) -> String {
@@ -4889,8 +5262,23 @@ mod tests {
     }
 
     #[test]
-    fn terminal_output_strips_ansi_and_control_sequences() {
-        let raw = "\u{1b}[32mhello\u{1b}[0m\r\nworld\u{7}";
-        assert_eq!(sanitize_terminal_output(raw), "hello\nworld");
+    fn terminal_keys_map_to_escape_sequences() {
+        use egui::{Key, Modifiers};
+        assert_eq!(
+            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::C, Modifiers::CTRL, false),
+            Some(vec![3])
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::Enter, Modifiers::NONE, false),
+            Some(b"\r".to_vec())
+        );
     }
 }
