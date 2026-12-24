@@ -30,11 +30,13 @@ manifest capability on every call; kinds not requested are denied.
 ### Async logs and exec requests
 
 Pod logs and exec are asynchronous Kubernetes calls. On the first call to `logs` or
-`exec`, the host records the request and returns `-5` (pending); up to 4 pending requests
-are queued per render. The host fetches them from the selected cluster and calls
-`kubecraft_render` again with the same command and action, up to 3 async rounds. An
-extension should therefore call the import again on every render and handle `-5`, for
-example by returning a short "Loading…" view:
+`exec`, the host records the request and returns `-5` (pending); identical pending
+requests are coalesced and return `-5` without consuming another queue slot, and up to 4
+distinct pending requests are queued per render. The host fetches them from the selected
+cluster and calls `kubecraft_render` again with the same command and action, up to 3 async
+rounds; results from an older context or command run are discarded. An extension should
+therefore call the import again on every render and handle `-5`, for example by returning
+a short "Loading…" view:
 
 - `-1`: capability missing in the manifest (`logs`/`exec`);
 - `-3`: invalid pointer, UTF-8 or request fields (empty namespace/pod, bad command);

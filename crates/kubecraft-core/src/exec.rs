@@ -47,6 +47,7 @@ pub async fn exec_once(
             .map_err(|error| CoreError::Api(error.to_string()))?;
         let mut stdout = process.stdout();
         let mut stderr = process.stderr();
+        let status = process.take_status();
         let out = async {
             let mut buffer = Vec::new();
             if let Some(reader) = stdout.as_mut() {
@@ -61,9 +62,6 @@ pub async fn exec_once(
                     }
                     let take = read.min(MAX_STDOUT.saturating_sub(buffer.len()));
                     buffer.extend_from_slice(&chunk[..take]);
-                    if buffer.len() >= MAX_STDOUT {
-                        break;
-                    }
                 }
             }
             Ok::<Vec<u8>, CoreError>(buffer)
@@ -82,17 +80,30 @@ pub async fn exec_once(
                     }
                     let take = read.min(MAX_STDERR.saturating_sub(buffer.len()));
                     buffer.extend_from_slice(&chunk[..take]);
-                    if buffer.len() >= MAX_STDERR {
-                        break;
-                    }
                 }
             }
             Ok::<Vec<u8>, CoreError>(buffer)
         };
-        let (stdout, stderr, joined) = tokio::join!(out, err, process.join());
+        let status = async {
+            match status {
+                Some(status) => status.await,
+                None => None,
+            }
+        };
+        let (stdout, stderr, joined, status) = tokio::join!(out, err, process.join(), status);
         let stdout = stdout?;
         let stderr = stderr?;
         joined.map_err(|error| CoreError::Api(error.to_string()))?;
+        if let Some(status) = status
+            && status.status.as_deref() != Some("Success")
+        {
+            let message = status
+                .message
+                .filter(|message| !message.trim().is_empty())
+                .or(status.reason)
+                .unwrap_or_else(|| "command failed".to_owned());
+            return Err(CoreError::Api(format!("exec failed: {message}")));
+        }
         let mut text = String::from_utf8_lossy(&stdout).into_owned();
         let stderr = String::from_utf8_lossy(&stderr);
         if !stderr.trim().is_empty() {

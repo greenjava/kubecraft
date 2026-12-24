@@ -141,12 +141,16 @@ enum WorkerEvent {
         message: String,
     },
     ExtensionAccessReady {
+        context: ActiveContext,
+        run_id: u64,
         extension_id: String,
         command_id: String,
         action: Option<String>,
         result: Result<BTreeMap<String, String>, String>,
     },
     ExtensionHostResults {
+        context: ActiveContext,
+        run_id: u64,
         extension_id: String,
         command_id: String,
         action: Option<String>,
@@ -238,6 +242,15 @@ enum ContextSource {
 struct ActiveContext {
     name: String,
     source: ContextSource,
+}
+
+fn extension_event_current(
+    current_run: u64,
+    selected: Option<&ActiveContext>,
+    event_run: u64,
+    event_context: &ActiveContext,
+) -> bool {
+    current_run == event_run && selected == Some(event_context)
 }
 
 /// One context of the merged inventory, with its origin.
@@ -343,6 +356,7 @@ pub struct KubecraftApp {
     extension_loading: bool,
     extension_access: HostAccess,
     extension_rounds: usize,
+    extension_run: u64,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -432,6 +446,7 @@ impl KubecraftApp {
             extension_loading: false,
             extension_access: HostAccess::default(),
             extension_rounds: 0,
+            extension_run: 0,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -450,6 +465,24 @@ impl KubecraftApp {
             app.start_load(&cc.egui_ctx);
         }
         app
+    }
+
+    fn begin_extension_run(&mut self) -> u64 {
+        self.extension_run = self.extension_run.wrapping_add(1);
+        self.extension_rounds = 0;
+        self.extension_loading = false;
+        self.extension_access = HostAccess::default();
+        self.extension_run
+    }
+
+    fn invalidate_extension_run(&mut self) {
+        self.begin_extension_run();
+        self.extension_selection = None;
+        self.extension_view = None;
+    }
+
+    fn extension_event_current(&self, run_id: u64, context: &ActiveContext) -> bool {
+        extension_event_current(self.extension_run, self.selected.as_ref(), run_id, context)
     }
 
     fn default_selection(&self) -> Option<ActiveContext> {
@@ -539,6 +572,7 @@ impl KubecraftApp {
         let previous = self.selected.clone();
         self.reload_inventory();
         if self.selected != previous {
+            self.invalidate_extension_run();
             self.stop_watch();
             self.close_terminal();
             self.metrics = MetricsState::Idle;
@@ -602,6 +636,7 @@ impl KubecraftApp {
             return;
         }
         self.selected = Some(active);
+        self.invalidate_extension_run();
         self.stop_watch();
         self.close_terminal();
         self.metrics = MetricsState::Idle;
@@ -788,32 +823,44 @@ impl KubecraftApp {
                     }
                 }
                 WorkerEvent::ExtensionAccessReady {
+                    context,
+                    run_id,
                     extension_id,
                     command_id,
                     action,
                     result,
-                } => match result {
-                    Ok(resources) => {
-                        self.extension_access = HostAccess::from_resources(resources);
-                        self.render_extension_round(
-                            ctx,
-                            &extension_id,
-                            &command_id,
-                            action.as_deref(),
-                        );
+                } => {
+                    if !self.extension_event_current(run_id, &context) {
+                        continue;
                     }
-                    Err(message) => {
-                        self.extension_loading = false;
-                        self.extension_selection = Some((extension_id, command_id));
-                        self.extension_view = Some(Err(message));
+                    match result {
+                        Ok(resources) => {
+                            self.extension_access = HostAccess::from_resources(resources);
+                            self.render_extension_round(
+                                ctx,
+                                &extension_id,
+                                &command_id,
+                                action.as_deref(),
+                            );
+                        }
+                        Err(message) => {
+                            self.extension_loading = false;
+                            self.extension_selection = Some((extension_id, command_id));
+                            self.extension_view = Some(Err(message));
+                        }
                     }
-                },
+                }
                 WorkerEvent::ExtensionHostResults {
+                    context,
+                    run_id,
                     extension_id,
                     command_id,
                     action,
                     results,
                 } => {
+                    if !self.extension_event_current(run_id, &context) {
+                        continue;
+                    }
                     for (request, result) in results {
                         match &request {
                             HostRequest::Logs(_) => {
@@ -872,6 +919,7 @@ impl KubecraftApp {
         self.extension_rounds += 1;
         self.extension_loading = true;
         self.extension_view = None;
+        let run_id = self.extension_run;
         let Some(active) = self.selected.clone() else {
             self.extension_loading = false;
             self.extension_rounds = 0;
@@ -941,6 +989,8 @@ impl KubecraftApp {
                 results.push((request, result));
             }
             let _ = tx.send(WorkerEvent::ExtensionHostResults {
+                context: active,
+                run_id,
                 extension_id,
                 command_id,
                 action,
@@ -957,6 +1007,7 @@ impl KubecraftApp {
         command_id: String,
         action: Option<String>,
     ) {
+        let run_id = self.begin_extension_run();
         let Some(capabilities) = self.extension_host.read_capabilities(&extension_id) else {
             self.extension_selection = Some((extension_id.clone(), command_id));
             self.extension_view = Some(Err(format!("extension `{extension_id}` is not loaded")));
@@ -977,8 +1028,6 @@ impl KubecraftApp {
         let needs_data = kinds
             .iter()
             .any(|kind| kubecraft_core::resource_def_by_plural(kind).is_some());
-        self.extension_rounds = 0;
-        self.extension_access = HostAccess::default();
         let Some(active) = self.selected.clone().filter(|_| needs_data) else {
             self.render_extension_round(ctx, &extension_id, &command_id, action.as_deref());
             return;
@@ -988,8 +1037,6 @@ impl KubecraftApp {
         };
         self.extension_loading = true;
         self.extension_view = None;
-        self.extension_rounds = 0;
-        self.extension_access = HostAccess::default();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         runtime.spawn(async move {
@@ -1002,6 +1049,8 @@ impl KubecraftApp {
                     .await
                     .map_err(|error| error.to_string());
             let _ = tx.send(WorkerEvent::ExtensionAccessReady {
+                context: active,
+                run_id,
                 extension_id,
                 command_id,
                 action,
@@ -3007,9 +3056,7 @@ impl KubecraftApp {
             });
         if reload {
             self.extension_host = ExtensionHost::load(ExtensionHost::default_dir());
-            self.extension_selection = None;
-            self.extension_view = None;
-            self.extension_loading = false;
+            self.invalidate_extension_run();
         } else if let Some((ext, cmd)) = run_command {
             self.start_extension_command(ui.ctx(), ext, cmd, None);
         } else if let Some(action) = action
@@ -5406,6 +5453,22 @@ mod tests {
         assert!(!page_is_namespaced(Page::Resource("nav-namespaces")));
         assert!(page_is_namespaced(Page::Resource("nav-deployments")));
         assert!(page_is_namespaced(Page::Resource("nav-pods")));
+    }
+
+    #[test]
+    fn stale_extension_events_are_rejected() {
+        let context_a = ActiveContext {
+            name: "a".to_owned(),
+            source: ContextSource::Default,
+        };
+        let context_b = ActiveContext {
+            name: "b".to_owned(),
+            source: ContextSource::Default,
+        };
+        assert!(extension_event_current(2, Some(&context_a), 2, &context_a));
+        assert!(!extension_event_current(2, Some(&context_a), 1, &context_a));
+        assert!(!extension_event_current(2, Some(&context_b), 2, &context_a));
+        assert!(!extension_event_current(2, None, 2, &context_a));
     }
 
     #[test]

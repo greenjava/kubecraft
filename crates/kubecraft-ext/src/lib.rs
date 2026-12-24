@@ -742,7 +742,7 @@ fn host_logs(
     let Some(memory) = caller_memory(caller) else {
         return -3;
     };
-    let Some(bytes) = read_guest_bytes(&memory, caller, req_ptr, req_len) else {
+    let Some(bytes) = read_guest_request(&memory, caller, req_ptr, req_len) else {
         return -3;
     };
     let Ok(mut request) = serde_json::from_slice::<LogsRequest>(&bytes) else {
@@ -766,11 +766,15 @@ fn host_logs(
             Err(_) => -6,
         };
     }
+    let request = HostRequest::Logs(request);
     let pending = &mut caller.data_mut().pending;
+    if pending.contains(&request) {
+        return -5;
+    }
     if pending.len() >= MAX_PENDING_REQUESTS {
         return -7;
     }
-    pending.push(HostRequest::Logs(request));
+    pending.push(request);
     -5
 }
 
@@ -784,7 +788,7 @@ fn host_exec(
     let Some(memory) = caller_memory(caller) else {
         return -3;
     };
-    let Some(bytes) = read_guest_bytes(&memory, caller, req_ptr, req_len) else {
+    let Some(bytes) = read_guest_request(&memory, caller, req_ptr, req_len) else {
         return -3;
     };
     let Ok(mut request) = serde_json::from_slice::<ExecRequest>(&bytes) else {
@@ -808,11 +812,15 @@ fn host_exec(
             Err(_) => -6,
         };
     }
+    let request = HostRequest::Exec(request);
     let pending = &mut caller.data_mut().pending;
+    if pending.contains(&request) {
+        return -5;
+    }
     if pending.len() >= MAX_PENDING_REQUESTS {
         return -7;
     }
-    pending.push(HostRequest::Exec(request));
+    pending.push(request);
     -5
 }
 
@@ -858,6 +866,19 @@ fn caller_memory(caller: &Caller<'_, HostState>) -> Option<Memory> {
         Extern::Memory(memory) => Some(memory),
         _ => None,
     }
+}
+
+fn read_guest_request(
+    memory: &Memory,
+    caller: &Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+) -> Option<Vec<u8>> {
+    let len = usize::try_from(len).ok()?;
+    if len > MAX_INPUT_BYTES {
+        return None;
+    }
+    read_guest_bytes(memory, caller, ptr, i32::try_from(len).ok()?)
 }
 
 fn read_guest_bytes(
@@ -1288,37 +1309,242 @@ logs = true
         assert!(ready.pending.is_empty());
     }
 
-    #[test]
-    fn logs_and_exec_require_manifest_capabilities() {
-        let manifest = VALID
-            .replace(
-                "kubecraft.example.pod-inspector",
-                "kubecraft.example.data-denied",
-            )
-            .replace("logs = true", "logs = false\nexec = false");
-        let root = tempfile::tempdir().expect("temp dir");
-        install_data_extension(root.path(), "data-denied", &manifest);
-        let host = ExtensionHost::load(root.path().to_path_buf());
-        assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
-        let logs_request = HostRequest::Logs(LogsRequest {
+    fn single_import_wat(import: &str, request: &str) -> String {
+        let commands = r#"[{"id":"probe","title":"Probe"}]"#;
+        let allowed = r#"{"nodes":[{"kind":"text","text":"allowed"}]}"#;
+        let denied = r#"{"nodes":[{"kind":"text","text":"denied"}]}"#;
+        let cpack = ((commands.len() as u64) << 32) | 1024;
+        let apack = ((allowed.len() as u64) << 32) | 4000;
+        let dpack = ((denied.len() as u64) << 32) | 5000;
+        format!(
+            r#"(module
+                (import "kubecraft" "{import}" (func $call (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{commands}")
+                (data (i32.const 3500) "{request}")
+                (data (i32.const 4000) "{allowed}")
+                (data (i32.const 5000) "{denied}")
+                (func (export "kubecraft_alloc") (param i32) (result i32) i32.const 8192)
+                (func (export "kubecraft_commands") (result i64) i64.const {cpack})
+                (func (export "kubecraft_render") (param i32 i32) (result i64)
+                    i32.const 3500 i32.const {rlen} i32.const 8192 i32.const 4096 call $call
+                    i32.const 0 i32.gt_s
+                    if (result i64) i64.const {apack} else i64.const {dpack} end))"#,
+            import = import,
+            commands = wat_escape(commands),
+            request = wat_escape(request),
+            rlen = request.len(),
+            allowed = wat_escape(allowed),
+            denied = wat_escape(denied),
+        )
+    }
+
+    fn duplicate_data_wat() -> String {
+        let commands = r#"[{"id":"probe","title":"Probe"}]"#;
+        let denied = r#"{"nodes":[{"kind":"text","text":"denied"}]}"#;
+        let logs_req = r#"{"namespace":"payments","pod":"api","tail":5}"#;
+        let exec_req = r#"{"namespace":"payments","pod":"api","command":["echo","hi"]}"#;
+        let cpack = ((commands.len() as u64) << 32) | 1024;
+        let dpack = ((denied.len() as u64) << 32) | 5000;
+        format!(
+            r#"(module
+                (import "kubecraft" "logs" (func $logs (param i32 i32 i32 i32) (result i32)))
+                (import "kubecraft" "exec" (func $exec (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 1024) "{commands}")
+                (data (i32.const 3500) "{logs_req}")
+                (data (i32.const 3700) "{exec_req}")
+                (data (i32.const 5000) "{denied}")
+                (func (export "kubecraft_alloc") (param i32) (result i32) i32.const 8192)
+                (func (export "kubecraft_commands") (result i64) i64.const {cpack})
+                (func (export "kubecraft_render") (param i32 i32) (result i64)
+                    i32.const 3500 i32.const {ll} i32.const 8192 i32.const 4096 call $logs
+                    drop
+                    i32.const 3500 i32.const {ll} i32.const 8192 i32.const 4096 call $logs
+                    drop
+                    i32.const 3700 i32.const {el} i32.const 8192 i32.const 4096 call $exec
+                    drop
+                    i32.const 3700 i32.const {el} i32.const 8192 i32.const 4096 call $exec
+                    drop
+                    i64.const {dpack}))"#,
+            commands = wat_escape(commands),
+            logs_req = wat_escape(logs_req),
+            exec_req = wat_escape(exec_req),
+            denied = wat_escape(denied),
+            ll = logs_req.len(),
+            el = exec_req.len(),
+        )
+    }
+
+    fn oversized_request_wat(logs_req: &str, exec_req: &str) -> String {
+        fn padded(request: &str) -> String {
+            let mut padded = request.to_owned();
+            padded.push_str(&" ".repeat(MAX_INPUT_BYTES + 1 - request.len()));
+            padded
+        }
+        let logs_req = padded(logs_req);
+        let exec_req = padded(exec_req);
+        let commands = r#"[{"id":"probe","title":"Probe"}]"#;
+        let allowed = r#"{"nodes":[{"kind":"text","text":"allowed"}]}"#;
+        let denied = r#"{"nodes":[{"kind":"text","text":"denied"}]}"#;
+        let cpack = ((commands.len() as u64) << 32) | 1024;
+        let apack = ((allowed.len() as u64) << 32) | 140000;
+        let dpack = ((denied.len() as u64) << 32) | 142000;
+        format!(
+            r#"(module
+                (import "kubecraft" "logs" (func $logs (param i32 i32 i32 i32) (result i32)))
+                (import "kubecraft" "exec" (func $exec (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 3)
+                (data (i32.const 1024) "{commands}")
+                (data (i32.const 4096) "{logs_req}")
+                (data (i32.const 70000) "{exec_req}")
+                (data (i32.const 140000) "{allowed}")
+                (data (i32.const 142000) "{denied}")
+                (func (export "kubecraft_alloc") (param i32) (result i32) i32.const 150000)
+                (func (export "kubecraft_commands") (result i64) i64.const {cpack})
+                (func (export "kubecraft_render") (param i32 i32) (result i64)
+                    i32.const 4096 i32.const {ll} i32.const 150000 i32.const 4096 call $logs
+                    i32.const -3 i32.eq
+                    i32.const 70000 i32.const {el} i32.const 150000 i32.const 4096 call $exec
+                    i32.const -3 i32.eq
+                    i32.and
+                    if (result i64) i64.const {apack} else i64.const {dpack} end))"#,
+            commands = wat_escape(commands),
+            logs_req = wat_escape(&logs_req),
+            exec_req = wat_escape(&exec_req),
+            allowed = wat_escape(allowed),
+            denied = wat_escape(denied),
+            ll = logs_req.len(),
+            el = exec_req.len(),
+        )
+    }
+
+    fn install_wat_extension(root: &Path, name: &str, manifest: &str, wat: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(dir.join("extension.toml"), manifest).expect("manifest");
+        fs::write(dir.join("extension.wat"), wat).expect("wat");
+    }
+
+    fn logs_request() -> HostRequest {
+        HostRequest::Logs(LogsRequest {
             namespace: "payments".to_owned(),
             pod: "api".to_owned(),
             container: None,
             tail: Some(5),
-        });
-        let exec_request = HostRequest::Exec(ExecRequest {
+        })
+    }
+
+    fn exec_request() -> HostRequest {
+        HostRequest::Exec(ExecRequest {
             namespace: "payments".to_owned(),
             pod: "api".to_owned(),
             container: None,
             command: vec!["echo".to_owned(), "hi".to_owned()],
-        });
-        let mut access = HostAccess::default();
-        access.insert_log_result(&logs_request, Ok("line one".to_owned()));
-        access.insert_exec_result(&exec_request, Ok("hi".to_owned()));
-        let denied = host
-            .render_with_access("kubecraft.example.data-denied", "probe", None, &access)
+        })
+    }
+
+    #[test]
+    fn logs_and_exec_require_manifest_capabilities() {
+        let cases = [
+            (
+                "logs",
+                "kubecraft.example.logs-denied",
+                r#"{"namespace":"payments","pod":"api","tail":5}"#,
+                logs_request(),
+            ),
+            (
+                "exec",
+                "kubecraft.example.exec-denied",
+                r#"{"namespace":"payments","pod":"api","command":["echo","hi"]}"#,
+                exec_request(),
+            ),
+        ];
+        for (import, id, request_json, request) in cases {
+            let manifest = VALID
+                .replace("kubecraft.example.pod-inspector", id)
+                .replace("logs = true", "logs = false\nexec = false");
+            let root = tempfile::tempdir().expect("temp dir");
+            install_wat_extension(
+                root.path(),
+                id,
+                &manifest,
+                &single_import_wat(import, request_json),
+            );
+            let host = ExtensionHost::load(root.path().to_path_buf());
+            assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+            let mut access = HostAccess::default();
+            match &request {
+                HostRequest::Logs(_) => {
+                    access.insert_log_result(&request, Ok("line one".to_owned()))
+                }
+                HostRequest::Exec(_) => access.insert_exec_result(&request, Ok("hi".to_owned())),
+            }
+            let denied = host
+                .render_with_access(id, "probe", None, &access)
+                .expect("renders");
+            assert_eq!(denied.nodes, vec![UiNode::Text("denied".to_owned())]);
+            assert!(denied.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_pending_requests_are_coalesced() {
+        let manifest = VALID
+            .replace(
+                "kubecraft.example.pod-inspector",
+                "kubecraft.example.data-duplicate",
+            )
+            .replace("logs = true", "logs = true\nexec = true");
+        let root = tempfile::tempdir().expect("temp dir");
+        install_wat_extension(
+            root.path(),
+            "data-duplicate",
+            &manifest,
+            &duplicate_data_wat(),
+        );
+        let host = ExtensionHost::load(root.path().to_path_buf());
+        assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+        let output = host
+            .render_with_access(
+                "kubecraft.example.data-duplicate",
+                "probe",
+                None,
+                &HostAccess::default(),
+            )
             .expect("renders");
-        assert_eq!(denied.nodes, vec![UiNode::Text("denied".to_owned())]);
-        assert!(denied.pending.is_empty());
+        assert_eq!(output.pending, vec![logs_request(), exec_request()]);
+    }
+
+    #[test]
+    fn oversized_logs_and_exec_requests_are_rejected() {
+        let manifest = VALID
+            .replace(
+                "kubecraft.example.pod-inspector",
+                "kubecraft.example.data-oversized",
+            )
+            .replace("logs = true", "logs = true\nexec = true");
+        let root = tempfile::tempdir().expect("temp dir");
+        install_wat_extension(
+            root.path(),
+            "data-oversized",
+            &manifest,
+            &oversized_request_wat(
+                r#"{"namespace":"payments","pod":"api","tail":5}"#,
+                r#"{"namespace":"payments","pod":"api","command":["echo","hi"]}"#,
+            ),
+        );
+        let host = ExtensionHost::load(root.path().to_path_buf());
+        assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+        let output = host
+            .render_with_access(
+                "kubecraft.example.data-oversized",
+                "probe",
+                None,
+                &HostAccess::default(),
+            )
+            .expect("renders");
+        assert_eq!(output.nodes, vec![UiNode::Text("allowed".to_owned())]);
+        assert!(output.pending.is_empty());
     }
 }
