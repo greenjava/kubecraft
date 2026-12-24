@@ -1,4 +1,0 @@
-- Browse built-in Kubernetes resources from the sidebar (workloads, config, network, storage, events, CRDs) with per-kind columns, namespace and text filters, refresh and a details drawer.
-- Enable back and forward navigation history in the top bar.
-- Add Logs and Terminal shortcuts in pod details that open the matching dock tabs.
-- Hide the namespace selector on cluster-scoped resource pages and ignore stale namespace filters.

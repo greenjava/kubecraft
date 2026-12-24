@@ -1,2 +1,0 @@
-- Add capability-checked `kubecraft.logs` and `kubecraft.exec` host imports for WebAssembly extensions with a pending-then-cached render loop, bounded request queues, tail clamps and one-shot exec output limits.
-- Clarify logs/exec host ABI, request JSON schemas, error codes and async render rounds in the extensions documentation.

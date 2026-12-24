@@ -1,3 +1,0 @@
-- Add a GitHub Actions CI workflow that runs rustfmt, Clippy with warnings denied, and workspace tests on Linux, macOS and Windows for pushes and pull requests targeting `dev` and `main`.
-- Add a pull request template covering change summary, verification, visual evidence, architecture/security, risks, AI disclosure and a review checklist.
-- Add CodeRabbit configuration for `dev`/`main` with repository-specific review instructions for the core, extension host, UI, localisation, workflow and documentation paths.
