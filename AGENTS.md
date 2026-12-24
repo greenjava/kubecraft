@@ -4,13 +4,6 @@ Kubecraft is a native Rust/egui Kubernetes IDE (Freelens-style UI) split into th
 `kubecraft` app, headless `kubecraft-core`, sandboxed `kubecraft-ext` WebAssembly host and
 `kubecraft-l10n` Fluent catalogs. User-facing documentation is English.
 
-## Language
-
-- Communicate in English everywhere: conversation, code, comments, docs, changelog
-  fragments, commit messages and PR bodies.
-- Never expose real kubeconfigs, tokens, passwords, cluster secrets or personal data in
-  commits, tests, screenshots or PR descriptions; use placeholders or temporary fixtures.
-
 ## Branch, PR and merge workflow
 
 - `dev` is the integration branch. Open feature/fix PRs against `dev`, never `main`.
@@ -73,7 +66,9 @@ change is not obvious from the subject.
   translated sentence fragments; keep new keys present in English catalogs.
 - Protect secrets and permissions: only expose secret type/key count, keep stored custom
   kubeconfigs owner-only on Unix, bound memory/streams, and handle RBAC failures with
-  actionable errors.
+  actionable errors. Never expose real kubeconfigs, tokens, passwords, cluster secrets or
+  personal data in commits, tests, screenshots or PR descriptions; use placeholders or
+  temporary fixtures.
 - Keep docs in sync with behavior and limitations, especially `README.md`,
   `RELEASING.md`, `docs/ARCHITECTURE.md` and `docs/EXTENSIONS.md`. Add focused tests for
   parsers, error paths and new behavior; include visual verification for UI changes when
