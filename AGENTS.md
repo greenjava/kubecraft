@@ -6,8 +6,8 @@ Kubecraft is a native Rust/egui Kubernetes IDE (Freelens-style UI) split into th
 
 ## Language
 
-- Talk to the maintainer in French unless they switch languages.
-- Keep code, comments, docs, changelog fragments, commit messages and PR bodies in English.
+- Communicate in English everywhere: conversation, code, comments, docs, changelog
+  fragments, commit messages and PR bodies.
 - Never expose real kubeconfigs, tokens, passwords, cluster secrets or personal data in
   commits, tests, screenshots or PR descriptions; use placeholders or temporary fixtures.
 
@@ -80,9 +80,3 @@ change is not obvious from the subject.
   possible.
 - CodeRabbit's path instructions live in `.coderabbit.yaml`; check them when touching core,
   extensions, UI, localization, workflows or docs.
-
-## Session organization
-
-- Use one session per PR/feature so context, branch and review stay focused; keep a separate
-  project session for releases, branch protection, repository metadata and changelog
-  housekeeping. Give sessions descriptive titles.
