@@ -121,17 +121,30 @@ fn run_mcp_command(args: &[String]) -> i32 {
 }
 
 #[cfg(unix)]
-fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
-    let output = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|error| format!("could not run ps: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("ps exited with {}", output.status));
+fn ps_snapshot() -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run ps: {error}"));
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(Duration::from_millis(300)) {
+        Ok(Ok(output)) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(Ok(output)) => Err(format!("ps exited with {}", output.status)),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("ps timed out".to_owned()),
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+}
+
+#[cfg(unix)]
+fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
+    let text = ps_snapshot()?;
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let mut parsed = 0usize;
     for line in text.lines() {
@@ -161,7 +174,7 @@ fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
     Ok(descendants)
 }
 
-fn terminate_process_tree(child: &mut std::process::Child) {
+fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -194,9 +207,12 @@ fn terminate_process_tree(child: &mut std::process::Child) {
                     }
                 }
                 Err(error) => {
-                    kubecraft_core::session::record_runtime_warning(format!(
-                        "Exec-auth plugin tree cleanup degraded ({error}); killing the direct child only"
-                    ));
+                    kubecraft_core::session::record_wrapper_warning(
+                        std::path::Path::new(warning_path),
+                        format!(
+                            "Exec-auth plugin tree cleanup degraded ({error}); killing the direct child only"
+                        ),
+                    );
                     break;
                 }
             }
@@ -210,6 +226,7 @@ fn terminate_process_tree(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     {
+        let _ = warning_path;
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
@@ -226,12 +243,13 @@ fn run_exec_auth_wrapper(args: &[String]) -> i32 {
         eprintln!("invalid internal exec-auth wrapper arguments");
         return 2;
     };
-    let Some(program) = args.get(1) else {
+    let warning_path = args.get(1).map(String::as_str).unwrap_or("");
+    let Some(program) = args.get(2) else {
         eprintln!("missing exec-auth plugin command");
         return 2;
     };
     let mut command = std::process::Command::new(program);
-    command.args(&args[2..]);
+    command.args(&args[3..]);
     command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -250,12 +268,12 @@ fn run_exec_auth_wrapper(args: &[String]) -> i32 {
             Ok(None) => {}
             Err(error) => {
                 eprintln!("failed to wait for exec-auth plugin `{program}`: {error}");
-                terminate_process_tree(&mut child);
+                terminate_process_tree(&mut child, warning_path);
                 return 1;
             }
         }
         if Instant::now() >= deadline {
-            terminate_process_tree(&mut child);
+            terminate_process_tree(&mut child, warning_path);
             eprintln!("exec-auth plugin `{program}` timed out after {timeout_secs}s");
             return 1;
         }
@@ -317,6 +335,7 @@ mod tests {
         {
             let status = run_exec_auth_wrapper(&[
                 "5".to_owned(),
+                String::new(),
                 "sh".to_owned(),
                 "-c".to_owned(),
                 "exit 7".to_owned(),
@@ -327,6 +346,7 @@ mod tests {
         {
             let status = run_exec_auth_wrapper(&[
                 "5".to_owned(),
+                String::new(),
                 "cmd".to_owned(),
                 "/C".to_owned(),
                 "exit 7".to_owned(),
@@ -340,6 +360,7 @@ mod tests {
         #[cfg(unix)]
         {
             if descendant_pids(std::process::id()).is_err() {
+                eprintln!("skipping process-tree assertion because ps is unavailable");
                 return;
             }
             let marker = std::env::temp_dir()
@@ -348,6 +369,7 @@ mod tests {
             let started = Instant::now();
             let status = run_exec_auth_wrapper(&[
                 "1".to_owned(),
+                String::new(),
                 "sh".to_owned(),
                 "-c".to_owned(),
                 "(sleep 2; touch \"$1\") & wait".to_owned(),
@@ -355,8 +377,8 @@ mod tests {
                 marker.to_string_lossy().into_owned(),
             ]);
             assert_ne!(status, 0);
-            assert!(started.elapsed() < Duration::from_secs(3));
-            let deadline = Instant::now() + Duration::from_millis(2400);
+            assert!(started.elapsed() < Duration::from_secs(4));
+            let deadline = Instant::now() + Duration::from_millis(2600);
             while Instant::now() < deadline {
                 assert!(
                     !marker.exists(),

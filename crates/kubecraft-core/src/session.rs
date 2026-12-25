@@ -1,6 +1,6 @@
 //! Client sessions built from kubeconfig contexts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -117,7 +117,13 @@ fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
         warn_wrapper_unavailable(format_args!("executable path is not valid UTF-8"));
         return;
     };
-    wrap_exec_auth_with(kubeconfig, context, wrapper, EXEC_AUTH_TIMEOUT_SECS);
+    wrap_exec_auth_with(
+        kubeconfig,
+        context,
+        wrapper,
+        EXEC_AUTH_TIMEOUT_SECS,
+        runtime_warning_path().map(PathBuf::as_path),
+    );
 }
 
 fn warn_wrapper_unavailable(reason: std::fmt::Arguments<'_>) {
@@ -126,40 +132,71 @@ fn warn_wrapper_unavailable(reason: std::fmt::Arguments<'_>) {
     ));
 }
 
-const RUNTIME_WARNING_FILE: &str = "runtime-warning.txt";
-
 fn runtime_warning_state() -> &'static std::sync::Mutex<Option<String>> {
     static WARNING: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
     WARNING.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Records a warning for the UI status bar and persists it for helper subprocesses.
+fn runtime_warning_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        crate::store::config_dir()
+            .ok()
+            .map(|dir| dir.join(format!("runtime-warning-{}.txt", std::process::id())))
+    })
+    .as_ref()
+}
+
+/// Records an in-process runtime warning for the UI status bar.
 pub fn record_runtime_warning(message: String) {
-    if let Ok(mut warning) = runtime_warning_state().lock()
-        && warning.is_none()
-    {
-        *warning = Some(message.clone());
-    }
-    if let Ok(dir) = crate::store::config_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(RUNTIME_WARNING_FILE), &message);
+    if let Ok(mut warning) = runtime_warning_state().lock() {
+        *warning = Some(message);
     }
 }
 
-/// Takes the pending runtime warning, if any, for display in the UI.
-pub fn take_runtime_warning() -> Option<String> {
-    if let Ok(mut warning) = runtime_warning_state().lock()
-        && let Some(message) = warning.take()
-    {
-        if let Ok(dir) = crate::store::config_dir() {
-            let _ = std::fs::remove_file(dir.join(RUNTIME_WARNING_FILE));
-        }
-        return Some(message);
+/// Records a warning from the exec-auth wrapper subprocess using an atomic file publish.
+pub fn record_wrapper_warning(path: &Path, message: String) {
+    if path.as_os_str().is_empty() {
+        return;
     }
-    let path = crate::store::config_dir().ok()?.join(RUNTIME_WARNING_FILE);
-    let message = std::fs::read_to_string(&path).ok()?;
-    let _ = std::fs::remove_file(path);
-    Some(message)
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    if std::fs::write(&temp, message.as_bytes()).is_ok() {
+        let _ = std::fs::rename(temp, path);
+    }
+}
+
+/// Takes the latest pending runtime warning, if any, for display in the UI.
+pub fn take_runtime_warning() -> Option<String> {
+    let mut latest = runtime_warning_state()
+        .lock()
+        .ok()
+        .and_then(|mut warning| warning.take());
+    if let Some(path) = runtime_warning_path() {
+        let claimed = path.with_extension(format!("claim-{}", std::process::id()));
+        if std::fs::rename(path, &claimed).is_ok() {
+            if let Ok(message) = std::fs::read_to_string(&claimed)
+                && !message.is_empty()
+            {
+                latest = Some(message);
+            }
+            let _ = std::fs::remove_file(claimed);
+        }
+    }
+    latest
+}
+
+/// Clears pending runtime warnings, for example when switching cluster contexts.
+pub fn clear_runtime_warnings() {
+    if let Ok(mut warning) = runtime_warning_state().lock() {
+        *warning = None;
+    }
+    if let Some(path) = runtime_warning_path() {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension(format!("claim-{}", std::process::id())));
+    }
 }
 
 fn wrap_exec_auth_with(
@@ -167,6 +204,7 @@ fn wrap_exec_auth_with(
     context: &str,
     wrapper: &str,
     timeout_secs: u64,
+    warning_path: Option<&Path>,
 ) {
     let Some(context_entry) = kubeconfig
         .contexts
@@ -194,6 +232,9 @@ fn wrap_exec_auth_with(
     let mut args = vec![
         "--internal-exec-auth-wrapper".to_owned(),
         timeout_secs.to_string(),
+        warning_path
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         command,
     ];
     if let Some(original_args) = exec.args.take() {
@@ -281,7 +322,13 @@ mod tests {
             "current-context": "ctx"
         }))
         .expect("valid kubeconfig");
-        wrap_exec_auth_with(&mut kubeconfig, "ctx", "/usr/bin/kubecraft", 10);
+        wrap_exec_auth_with(
+            &mut kubeconfig,
+            "ctx",
+            "/usr/bin/kubecraft",
+            10,
+            Some(Path::new("/tmp/runtime-warning.txt")),
+        );
         let exec = kubeconfig.auth_infos[0]
             .auth_info
             .as_ref()
@@ -294,6 +341,7 @@ mod tests {
                 [
                     "--internal-exec-auth-wrapper",
                     "10",
+                    "/tmp/runtime-warning.txt",
                     "aws",
                     "eks",
                     "get-token"

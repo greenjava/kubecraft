@@ -1514,6 +1514,8 @@ impl KubecraftApp {
             self.stop_watch();
             self.close_all_terminals();
             self.reset_metrics();
+            self.runtime_warning = None;
+            kubecraft_core::session::clear_runtime_warnings();
             self.back_stack.clear();
             self.forward_stack.clear();
             self.connection = LoadState::Idle;
@@ -1553,12 +1555,14 @@ impl KubecraftApp {
     }
 
     fn poll_kubeconfig_changes(&mut self, ctx: &egui::Context) {
-        if self.last_config_check.elapsed() < Duration::from_secs(2) {
+        let elapsed = self.last_config_check.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            ctx.request_repaint_after(Duration::from_secs(2) - elapsed);
             return;
         }
         self.last_config_check = Instant::now();
-        if self.runtime_warning.is_none() {
-            self.runtime_warning = kubecraft_core::session::take_runtime_warning();
+        if let Some(warning) = kubecraft_core::session::take_runtime_warning() {
+            self.runtime_warning = Some(warning);
         }
         if self.watch_fingerprint() != self.config_fingerprint {
             self.reload_contexts(ctx);
@@ -1600,6 +1604,8 @@ impl KubecraftApp {
         self.stop_watch();
         self.close_all_terminals();
         self.reset_metrics();
+        self.runtime_warning = None;
+        kubecraft_core::session::clear_runtime_warnings();
         self.back_stack.clear();
         self.forward_stack.clear();
         self.connection = LoadState::Idle;
@@ -3137,19 +3143,27 @@ impl KubecraftApp {
             LoadState::Ready(_) => (ph::CHECK_CIRCLE, "status-ready"),
             LoadState::Failed(_) => (ph::WARNING, "status-failed"),
         };
+        let mut dismiss_warning = false;
         ui.horizontal_centered(|ui| {
             ui.label(
                 RichText::new(format!("{icon}  {}", t(status_key)))
                     .size(12.0)
                     .color(p.text_on_primary),
             );
-            if let Some(warning) = &self.runtime_warning {
-                ui.label(
-                    RichText::new(format!("{}  {}", ph::WARNING, t("runtime-warning")))
-                        .size(12.0)
-                        .color(p.text_on_primary),
-                )
-                .on_hover_text(warning);
+            if let Some(warning) = self.runtime_warning.as_deref() {
+                let response = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {}", ph::WARNING, t("runtime-warning")))
+                                .size(12.0)
+                                .color(p.text_on_primary),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text(warning);
+                if response.clicked() {
+                    dismiss_warning = true;
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let right = match &self.selected {
@@ -3161,6 +3175,9 @@ impl KubecraftApp {
                 ui.label(RichText::new(right).size(12.0).color(p.text_on_primary));
             });
         });
+        if dismiss_warning {
+            self.runtime_warning = None;
+        }
     }
 
     // ---------------------------------------------------------------- sidebar
