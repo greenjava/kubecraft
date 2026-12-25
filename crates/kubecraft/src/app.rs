@@ -1569,9 +1569,10 @@ impl KubecraftApp {
     }
 
     fn poll_kubeconfig_changes(&mut self, ctx: &egui::Context) {
+        let poll_interval = Duration::from_secs(2);
         let elapsed = self.last_config_check.elapsed();
-        if elapsed < Duration::from_secs(2) {
-            ctx.request_repaint_after(Duration::from_secs(2) - elapsed);
+        if elapsed < poll_interval {
+            ctx.request_repaint_after(poll_interval - elapsed);
             return;
         }
         self.last_config_check = Instant::now();
@@ -1582,6 +1583,8 @@ impl KubecraftApp {
         if self.watch_fingerprint() != self.config_fingerprint {
             self.reload_contexts(ctx);
         }
+        // Keep the poll chain alive even after a successful poll during idle periods.
+        ctx.request_repaint_after(poll_interval);
     }
 
     fn refresh_unedited_mcp_drafts(&mut self) {

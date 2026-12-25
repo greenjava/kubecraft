@@ -122,31 +122,61 @@ fn run_mcp_command(args: &[String]) -> i32 {
 
 #[cfg(unix)]
 fn ps_snapshot() -> Result<String, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("ps-snapshot".to_owned())
+    let mut child = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not run ps: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ps stdout was not captured".to_owned())?;
+    let reader = std::thread::Builder::new()
+        .name("ps-snapshot-reader".to_owned())
         .spawn(move || {
-            let result = std::process::Command::new("ps")
-                .args(["-A", "-o", "pid=,ppid="])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .map_err(|error| format!("could not run ps: {error}"));
-            let _ = tx.send(result);
+            let mut output = Vec::new();
+            std::io::Read::read_to_end(&mut stdout, &mut output)
+                .map(|_| output)
+                .map_err(|error| format!("could not read ps output: {error}"))
         })
-        .map_err(|error| format!("could not start ps enumeration thread: {error}"))?;
-    match rx.recv_timeout(Duration::from_millis(300)) {
-        Ok(Ok(output)) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        .map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("could not start ps output reader: {error}")
+        })?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("ps timed out".to_owned());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("could not wait for ps: {error}"));
+            }
         }
-        Ok(Ok(output)) => Err(format!("ps exited with {}", output.status)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err("ps timed out".to_owned()),
+    };
+    let output = reader
+        .join()
+        .map_err(|_| "ps output reader panicked".to_owned())??;
+    if !status.success() {
+        return Err(format!("ps exited with {status}"));
     }
+    Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 #[cfg(unix)]
 fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
+    const MAX_DESCENDANTS: usize = 4096;
     let text = ps_snapshot()?;
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let mut parsed = 0usize;
@@ -165,10 +195,19 @@ fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
         return Err("ps output did not contain pid/ppid pairs".to_owned());
     }
     let mut descendants = Vec::new();
+    let mut visited = std::collections::HashSet::from([root]);
     let mut stack = vec![root];
     while let Some(parent) = stack.pop() {
         if let Some(kids) = children.get(&parent) {
             for kid in kids {
+                if !visited.insert(*kid) {
+                    continue;
+                }
+                if descendants.len() >= MAX_DESCENDANTS {
+                    return Err(format!(
+                        "ps reported more than {MAX_DESCENDANTS} descendants"
+                    ));
+                }
                 descendants.push(*kid);
                 stack.push(*kid);
             }
