@@ -123,15 +123,18 @@ fn run_mcp_command(args: &[String]) -> i32 {
 #[cfg(unix)]
 fn ps_snapshot() -> Result<String, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = std::process::Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|error| format!("could not run ps: {error}"));
-        let _ = tx.send(result);
-    });
+    std::thread::Builder::new()
+        .name("ps-snapshot".to_owned())
+        .spawn(move || {
+            let result = std::process::Command::new("ps")
+                .args(["-A", "-o", "pid=,ppid="])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|error| format!("could not run ps: {error}"));
+            let _ = tx.send(result);
+        })
+        .map_err(|error| format!("could not start ps enumeration thread: {error}"))?;
     match rx.recv_timeout(Duration::from_millis(300)) {
         Ok(Ok(output)) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -189,6 +192,7 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
         return;
     }
     let pid = child.id();
+    let mut cleanup_warning = None;
     #[cfg(unix)]
     {
         // Keep the plugin in the foreground terminal process group so interactive
@@ -217,7 +221,7 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                     }
                 }
                 Err(error) => {
-                    record_tree_cleanup_warning(warning_path, error);
+                    cleanup_warning = Some(error);
                     break;
                 }
             }
@@ -246,18 +250,12 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                         Ok(None) if Instant::now() >= deadline => {
                             let _ = taskkill.kill();
                             let _ = taskkill.wait();
-                            record_tree_cleanup_warning(
-                                warning_path,
-                                "taskkill timed out".to_owned(),
-                            );
+                            cleanup_warning = Some("taskkill timed out".to_owned());
                             break None;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                         Err(error) => {
-                            record_tree_cleanup_warning(
-                                warning_path,
-                                format!("taskkill wait failed: {error}"),
-                            );
+                            cleanup_warning = Some(format!("taskkill wait failed: {error}"));
                             break None;
                         }
                     }
@@ -265,20 +263,19 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                 if let Some(status) = outcome
                     && !status.success()
                 {
-                    record_tree_cleanup_warning(
-                        warning_path,
-                        format!("taskkill exited with {status}"),
-                    );
+                    cleanup_warning = Some(format!("taskkill exited with {status}"));
                 }
             }
-            Err(error) => record_tree_cleanup_warning(
-                warning_path,
-                format!("could not start taskkill: {error}"),
-            ),
+            Err(error) => {
+                cleanup_warning = Some(format!("could not start taskkill: {error}"));
+            }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    if let Some(detail) = cleanup_warning {
+        record_tree_cleanup_warning(warning_path, detail);
+    }
 }
 
 fn run_exec_auth_wrapper(args: &[String]) -> i32 {

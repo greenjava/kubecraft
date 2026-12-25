@@ -308,8 +308,21 @@ pub fn clear_runtime_warnings() {
         && let Ok(entries) = std::fs::read_dir(dir)
     {
         let prefix = format!("runtime-warning-{}-", runtime_warning_nonce());
+        let max_age = Duration::from_secs(24 * 60 * 60);
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("runtime-warning-") {
+                continue;
+            }
+            let owned_by_this_process = name.starts_with(&prefix);
+            let stale = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > max_age);
+            if owned_by_this_process || stale {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
