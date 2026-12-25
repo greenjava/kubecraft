@@ -61,9 +61,20 @@ Kubernetes watch events, pushes snapshots to the UI and reconnects after stream 
 The app runs at most one watch for the active context/page behind a `tokio::sync::watch`
 stop channel. `kubecraft-core::terminal` opens an interactive TTY exec through the
 Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout and
-resize requests with async channels and output events; the dock feeds VT output into an
-`alacritty_terminal` grid, draws cells/cursor with egui and sends key/text/paste events
-plus resize messages back to the pod shell. `kubecraft-core::metrics` lists `PodMetrics` from
+resize requests with async channels and output events. Each terminal dock tab owns its own
+`alacritty_terminal` grid and exec session; opening a terminal for a pod always adds a new
+tab, the dock draws cells/cursor with egui and sends key/text/paste events plus resize
+messages back to the matching pod shell, and a tab closes automatically when its shell
+exits normally. At most eight terminal sessions stay open at once; opening another closes
+an error-closed session first, then the oldest live session, with its tab. Terminal
+output is coalesced per session and capped at 64 KiB before the UI drains it, and the UI
+drains at most 128 worker events and 256 KiB of terminal output per frame before
+requesting another repaint, so a flooding shell cannot grow the event queue or freeze
+rendering. Pending coalesced output is flushed into the session before a close event is
+handled. Closing the active terminal only transfers keyboard focus to the next live
+terminal when egui's live focus state still points at the closing terminal, preferring a
+live terminal tab over a Logs fallback, and terminal tab titles include the namespace
+and container. `kubecraft-core::metrics` lists `PodMetrics` from
 `metrics.k8s.io/v1beta1`, parses CPU/memory quantities, and the overview keeps a 48-sample
 history for CPU and memory sparklines and top-pod bars.
 

@@ -1,7 +1,7 @@
 //! Kubecraft's main window, reproducing the Freelens workspace layout: top navigation
 //! bar, cluster sidebar, resource pages, details drawer, bottom dock and status bar.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -130,9 +130,10 @@ enum WorkerEvent {
         result: Result<(), String>,
     },
     TerminalOutput {
-        data: Vec<u8>,
+        terminal_id: u64,
     },
     TerminalClosed {
+        terminal_id: u64,
         error: Option<String>,
     },
     PodsWatched {
@@ -190,10 +191,321 @@ enum MetricsState {
 }
 
 enum TerminalState {
-    Idle,
     Starting,
     Running,
-    Closed(Option<String>),
+    Closed(String),
+}
+
+struct TerminalSession {
+    state: TerminalState,
+    term: Term<TerminalListener>,
+    parser: Processor,
+    listener: TerminalListener,
+    cols: usize,
+    rows: usize,
+    focus: bool,
+    screen_id: Option<egui::Id>,
+    input: Option<tokio::sync::mpsc::UnboundedSender<TerminalInput>>,
+}
+
+impl TerminalSession {
+    fn is_live(&self) -> bool {
+        !matches!(self.state, TerminalState::Closed(_))
+    }
+
+    fn handle_output(&mut self, data: &[u8]) {
+        if matches!(self.state, TerminalState::Starting | TerminalState::Running) {
+            self.state = TerminalState::Running;
+        }
+        self.parser.advance(&mut self.term, data);
+        let replies = {
+            let mut guard = self
+                .listener
+                .replies
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if let Some(input) = &self.input {
+            for reply in replies {
+                let _ = input.send(TerminalInput::Data(reply.into_bytes()));
+            }
+        }
+    }
+}
+
+fn handle_terminal_output(
+    terminals: &mut HashMap<u64, TerminalSession>,
+    terminal_id: u64,
+    data: &[u8],
+) {
+    if let Some(session) = terminals.get_mut(&terminal_id) {
+        session.handle_output(data);
+    }
+}
+
+fn drain_terminal_output_all(
+    terminals: &mut HashMap<u64, TerminalSession>,
+    output: &Mutex<TerminalOutputQueue>,
+    terminal_id: u64,
+) {
+    let (chunks, _) = output
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take(terminal_id, usize::MAX);
+    for data in chunks {
+        handle_terminal_output(terminals, terminal_id, &data);
+    }
+}
+
+fn settle_terminal_after_active_close(
+    terminals: &mut HashMap<u64, TerminalSession>,
+    dock: &mut DockState,
+    had_focus: bool,
+) {
+    let active_tab = dock
+        .active
+        .and_then(|id| dock.tabs.iter().find(|tab| tab.id == id));
+    let active_is_live_terminal = active_tab.is_some_and(|tab| {
+        tab.kind == DockKind::Terminal
+            && terminals.get(&tab.id).is_some_and(TerminalSession::is_live)
+    });
+    let active_is_dead_terminal = active_tab.is_some_and(|tab| {
+        tab.kind == DockKind::Terminal
+            && terminals
+                .get(&tab.id)
+                .is_some_and(|session| !session.is_live())
+    });
+    if (active_is_dead_terminal || (had_focus && !active_is_live_terminal))
+        && let Some(live) = dock
+            .tabs
+            .iter()
+            .rev()
+            .find(|tab| {
+                tab.kind == DockKind::Terminal
+                    && terminals.get(&tab.id).is_some_and(TerminalSession::is_live)
+            })
+            .map(|tab| tab.id)
+    {
+        dock.active = Some(live);
+    }
+    if had_focus
+        && let Some(session) = dock.active.and_then(|id| terminals.get_mut(&id))
+        && session.is_live()
+    {
+        session.focus = true;
+    }
+}
+
+fn terminal_has_focus(ctx: &egui::Context, session: &TerminalSession) -> bool {
+    session
+        .screen_id
+        .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+}
+
+fn handle_terminal_closed(
+    terminals: &mut HashMap<u64, TerminalSession>,
+    dock: &mut DockState,
+    terminal_id: u64,
+    error: Option<String>,
+    had_focus: bool,
+) {
+    let Some(session) = terminals.get_mut(&terminal_id) else {
+        return;
+    };
+    session.input = None;
+    if let Some(error) = error {
+        session.state = TerminalState::Closed(error);
+        return;
+    }
+    terminals.remove(&terminal_id);
+    if let Some((kind, active_closed)) = dock.remove_tab(terminal_id) {
+        debug_assert!(kind == DockKind::Terminal);
+        if active_closed {
+            settle_terminal_after_active_close(terminals, dock, had_focus);
+        }
+    }
+}
+
+fn trim_terminal_sessions(
+    terminals: &mut HashMap<u64, TerminalSession>,
+    dock: &mut DockState,
+    output: &Mutex<TerminalOutputQueue>,
+    ctx: &egui::Context,
+    max_sessions: usize,
+) {
+    while terminals.len() > max_sessions {
+        let dead = dock
+            .tabs
+            .iter()
+            .find(|tab| {
+                tab.kind == DockKind::Terminal
+                    && terminals
+                        .get(&tab.id)
+                        .is_some_and(|session| !session.is_live())
+            })
+            .map(|tab| tab.id);
+        let Some(victim) = dead.or_else(|| {
+            dock.tabs
+                .iter()
+                .find(|tab| tab.kind == DockKind::Terminal && terminals.contains_key(&tab.id))
+                .map(|tab| tab.id)
+        }) else {
+            break;
+        };
+        let had_focus = terminals
+            .get(&victim)
+            .is_some_and(|session| terminal_has_focus(ctx, session));
+        if let Some(session) = terminals.remove(&victim)
+            && let Some(input) = session.input
+        {
+            let _ = input.send(TerminalInput::Close);
+        }
+        output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .discard(victim);
+        if let Some((_, active_closed)) = dock.remove_tab(victim)
+            && active_closed
+        {
+            settle_terminal_after_active_close(terminals, dock, had_focus);
+        }
+    }
+}
+
+fn terminal_tab_title(namespace: &str, name: &str, container: Option<&str>) -> String {
+    let target = match container {
+        Some(container) => format!("{namespace}/{name} ({container})"),
+        None => format!("{namespace}/{name}"),
+    };
+    format!("{} · {target}", t("dock-terminal"))
+}
+
+fn remove_empty_terminal_tabs(terminals: &HashMap<u64, TerminalSession>, dock: &mut DockState) {
+    let empty: Vec<u64> = dock
+        .tabs
+        .iter()
+        .filter(|tab| tab.kind == DockKind::Terminal && !terminals.contains_key(&tab.id))
+        .map(|tab| tab.id)
+        .collect();
+    for id in empty {
+        dock.remove_tab(id);
+    }
+}
+
+fn dock_tab_to_activate(
+    tabs: &[DockTab],
+    terminals: &HashMap<u64, TerminalSession>,
+    kind: DockKind,
+) -> Option<u64> {
+    match kind {
+        DockKind::Logs => tabs
+            .iter()
+            .find(|tab| tab.kind == DockKind::Logs)
+            .map(|tab| tab.id),
+        DockKind::Terminal => tabs
+            .iter()
+            .rev()
+            .find(|tab| {
+                tab.kind == DockKind::Terminal
+                    && terminals.get(&tab.id).is_some_and(TerminalSession::is_live)
+            })
+            .or_else(|| tabs.iter().find(|tab| tab.kind == DockKind::Terminal))
+            .map(|tab| tab.id),
+    }
+}
+
+#[derive(Default)]
+struct TerminalOutputBuffer {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    notified: bool,
+}
+
+#[derive(Default)]
+struct TerminalOutputQueue {
+    sessions: HashMap<u64, TerminalOutputBuffer>,
+}
+
+impl TerminalOutputQueue {
+    /// Queues output and returns whether the UI needs a wake-up event.
+    fn push(&mut self, terminal_id: u64, data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let buffer = self.sessions.entry(terminal_id).or_default();
+        buffer.bytes += data.len();
+        buffer.chunks.push_back(data);
+        while buffer.bytes > MAX_TERMINAL_OUTPUT_BYTES && buffer.chunks.len() > 1 {
+            if let Some(oldest) = buffer.chunks.pop_front() {
+                buffer.bytes = buffer.bytes.saturating_sub(oldest.len());
+            }
+        }
+        if buffer.bytes > MAX_TERMINAL_OUTPUT_BYTES
+            && let Some(chunk) = buffer.chunks.front_mut()
+        {
+            let excess = buffer.bytes - MAX_TERMINAL_OUTPUT_BYTES;
+            let trim = excess.min(chunk.len());
+            chunk.drain(..trim);
+            buffer.bytes -= trim;
+        }
+        if buffer.notified {
+            false
+        } else {
+            buffer.notified = true;
+            true
+        }
+    }
+
+    fn take(&mut self, terminal_id: u64, budget: usize) -> (Vec<Vec<u8>>, bool) {
+        let Some(buffer) = self.sessions.get_mut(&terminal_id) else {
+            return (Vec::new(), false);
+        };
+        let mut taken = Vec::new();
+        let mut taken_bytes = 0usize;
+        while taken_bytes < budget {
+            let Some(front) = buffer.chunks.front() else {
+                break;
+            };
+            let remaining = budget - taken_bytes;
+            if front.len() <= remaining {
+                let Some(chunk) = buffer.chunks.pop_front() else {
+                    break;
+                };
+                buffer.bytes = buffer.bytes.saturating_sub(chunk.len());
+                taken_bytes += chunk.len();
+                taken.push(chunk);
+            } else {
+                let Some(mut chunk) = buffer.chunks.pop_front() else {
+                    break;
+                };
+                let tail = chunk.split_off(remaining);
+                buffer.bytes = buffer.bytes.saturating_sub(remaining);
+                if !tail.is_empty() {
+                    buffer.chunks.push_front(tail);
+                }
+                if !chunk.is_empty() {
+                    taken.push(chunk);
+                }
+                break;
+            }
+        }
+        if buffer.chunks.is_empty() {
+            self.sessions.remove(&terminal_id);
+            (taken, false)
+        } else {
+            buffer.notified = true;
+            (taken, true)
+        }
+    }
+
+    fn discard(&mut self, terminal_id: u64) {
+        self.sessions.remove(&terminal_id);
+    }
+
+    fn clear(&mut self) {
+        self.sessions.clear();
+    }
 }
 
 enum LoadState {
@@ -314,7 +626,29 @@ impl Default for DockState {
     }
 }
 
+impl DockState {
+    /// Removes a tab and returns its kind and whether it was active.
+    fn remove_tab(&mut self, id: u64) -> Option<(DockKind, bool)> {
+        let index = self.tabs.iter().position(|tab| tab.id == id)?;
+        let kind = self.tabs[index].kind;
+        let active_closed = self.active == Some(id);
+        self.tabs.remove(index);
+        if active_closed {
+            self.active = self.tabs.last().map(|tab| tab.id);
+        }
+        if self.tabs.is_empty() {
+            self.expanded = false;
+        }
+        Some((kind, active_closed))
+    }
+}
+
 type PodKey = (String, String);
+
+const MAX_TERMINAL_SESSIONS: usize = 8;
+const MAX_TERMINAL_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_TERMINAL_BYTES_PER_FRAME: usize = 256 * 1024;
+const MAX_WORKER_EVENTS_PER_FRAME: usize = 128;
 
 pub struct KubecraftApp {
     runtime: Option<tokio::runtime::Runtime>,
@@ -358,15 +692,8 @@ pub struct KubecraftApp {
     show_yaml: bool,
     yaml_buffer: String,
     yaml_key: Option<ResourceKey>,
-    terminal_state: TerminalState,
-    terminal_term: Option<Term<TerminalListener>>,
-    terminal_parser: Processor,
-    terminal_listener: TerminalListener,
-    terminal_cols: usize,
-    terminal_rows: usize,
-    terminal_focus: bool,
-    terminal_input: Option<tokio::sync::mpsc::UnboundedSender<TerminalInput>>,
-    terminal_pod: Option<(String, String)>,
+    terminals: HashMap<u64, TerminalSession>,
+    terminal_output: Arc<Mutex<TerminalOutputQueue>>,
     watch_stop: Option<tokio::sync::watch::Sender<bool>>,
     watch_target: Option<(ActiveContext, WatchTarget)>,
     metrics: MetricsState,
@@ -633,15 +960,8 @@ impl KubecraftApp {
             show_yaml: false,
             yaml_buffer: String::new(),
             yaml_key: None,
-            terminal_state: TerminalState::Idle,
-            terminal_term: None,
-            terminal_parser: Processor::new(),
-            terminal_listener: TerminalListener::default(),
-            terminal_cols: 80,
-            terminal_rows: 24,
-            terminal_focus: false,
-            terminal_input: None,
-            terminal_pod: None,
+            terminals: HashMap::new(),
+            terminal_output: Arc::new(Mutex::new(TerminalOutputQueue::default())),
             watch_stop: None,
             watch_target: None,
             metrics: MetricsState::Idle,
@@ -823,7 +1143,7 @@ impl KubecraftApp {
         if self.selected != previous {
             self.invalidate_extension_run();
             self.stop_watch();
-            self.close_terminal();
+            self.close_all_terminals();
             self.metrics = MetricsState::Idle;
             self.metrics_history.clear();
             self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
@@ -908,7 +1228,7 @@ impl KubecraftApp {
         self.selected = Some(active);
         self.invalidate_extension_run();
         self.stop_watch();
-        self.close_terminal();
+        self.close_all_terminals();
         self.metrics = MetricsState::Idle;
         self.metrics_history.clear();
         self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
@@ -958,7 +1278,20 @@ impl KubecraftApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.rx.try_recv() {
+        let mut drained = 0;
+        let mut terminal_bytes = 0usize;
+        while drained < MAX_WORKER_EVENTS_PER_FRAME {
+            let Ok(event) = self.rx.try_recv() else {
+                return;
+            };
+            if matches!(event, WorkerEvent::TerminalOutput { .. })
+                && terminal_bytes >= MAX_TERMINAL_BYTES_PER_FRAME
+            {
+                let _ = self.tx.send(event);
+                ctx.request_repaint();
+                return;
+            }
+            drained += 1;
             match event {
                 WorkerEvent::Loaded { context, pods } => {
                     if self.selected.as_ref() == Some(&context) {
@@ -1021,33 +1354,40 @@ impl KubecraftApp {
                     }
                     Err(message) => self.action_error = Some(message),
                 },
-                WorkerEvent::TerminalOutput { data } => {
-                    if matches!(
-                        self.terminal_state,
-                        TerminalState::Starting | TerminalState::Running
-                    ) {
-                        self.terminal_state = TerminalState::Running;
+                WorkerEvent::TerminalOutput { terminal_id } => {
+                    let budget = MAX_TERMINAL_BYTES_PER_FRAME.saturating_sub(terminal_bytes);
+                    let (chunks, has_more) = self
+                        .terminal_output
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take(terminal_id, budget);
+                    for data in chunks {
+                        terminal_bytes += data.len();
+                        handle_terminal_output(&mut self.terminals, terminal_id, &data);
                     }
-                    if let Some(term) = self.terminal_term.as_mut() {
-                        self.terminal_parser.advance(term, &data);
-                        let replies = {
-                            let mut guard = self
-                                .terminal_listener
-                                .replies
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            std::mem::take(&mut *guard)
-                        };
-                        if let Some(input) = &self.terminal_input {
-                            for reply in replies {
-                                let _ = input.send(TerminalInput::Data(reply.into_bytes()));
-                            }
-                        }
+                    if has_more {
+                        let _ = self.tx.send(WorkerEvent::TerminalOutput { terminal_id });
+                        ctx.request_repaint();
+                        return;
                     }
                 }
-                WorkerEvent::TerminalClosed { error } => {
-                    self.terminal_input = None;
-                    self.terminal_state = TerminalState::Closed(error);
+                WorkerEvent::TerminalClosed { terminal_id, error } => {
+                    let had_focus = self
+                        .terminals
+                        .get(&terminal_id)
+                        .is_some_and(|session| terminal_has_focus(ctx, session));
+                    drain_terminal_output_all(
+                        &mut self.terminals,
+                        &self.terminal_output,
+                        terminal_id,
+                    );
+                    handle_terminal_closed(
+                        &mut self.terminals,
+                        &mut self.dock,
+                        terminal_id,
+                        error,
+                        had_focus,
+                    );
                 }
                 WorkerEvent::PodsWatched { context, pods } => {
                     if self.selected.as_ref() == Some(&context)
@@ -1245,6 +1585,7 @@ impl KubecraftApp {
                 }
             }
         }
+        ctx.request_repaint();
     }
 
     fn render_extension_round(
@@ -1453,18 +1794,40 @@ impl KubecraftApp {
         self.watch_target = None;
     }
 
-    fn close_terminal(&mut self) {
-        if let Some(input) = self.terminal_input.take() {
+    fn close_terminal_session(&mut self, id: u64) {
+        self.terminal_output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .discard(id);
+        if let Some(session) = self.terminals.remove(&id)
+            && let Some(input) = session.input
+        {
             let _ = input.send(TerminalInput::Close);
         }
-        self.terminal_state = TerminalState::Idle;
-        self.terminal_term = None;
-        self.terminal_parser = Processor::new();
-        self.terminal_listener = TerminalListener::default();
-        self.terminal_cols = 80;
-        self.terminal_rows = 24;
-        self.terminal_focus = false;
-        self.terminal_pod = None;
+    }
+
+    fn close_all_terminals(&mut self) {
+        self.terminal_output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        for (_, session) in self.terminals.drain() {
+            if let Some(input) = session.input {
+                let _ = input.send(TerminalInput::Close);
+            }
+        }
+        let active_was_terminal = self
+            .dock
+            .active
+            .and_then(|id| self.dock.tabs.iter().find(|tab| tab.id == id))
+            .is_some_and(|tab| tab.kind == DockKind::Terminal);
+        self.dock.tabs.retain(|tab| tab.kind != DockKind::Terminal);
+        if active_was_terminal {
+            self.dock.active = self.dock.tabs.last().map(|tab| tab.id);
+        }
+        if self.dock.tabs.is_empty() {
+            self.dock.expanded = false;
+        }
     }
 
     fn open_terminal_for_pod(
@@ -1477,37 +1840,47 @@ impl KubecraftApp {
         let Some(active) = self.selected.clone() else {
             return;
         };
-        self.close_terminal();
-        self.open_dock_tab(DockKind::Terminal);
-        let title = format!("{} · {}", t("dock-terminal"), name);
-        if let Some(tab) = self
-            .dock
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.kind == DockKind::Terminal)
-        {
+        remove_empty_terminal_tabs(&self.terminals, &mut self.dock);
+        let id = self.open_new_dock_tab(DockKind::Terminal);
+        let title = terminal_tab_title(&namespace, &name, container.as_deref());
+        if let Some(tab) = self.dock.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.title = title;
         }
         let Some(runtime) = self.runtime.as_ref() else {
+            self.close_dock_tab(ctx, id);
             return;
         };
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
-        self.terminal_input = Some(input_tx);
-        self.terminal_state = TerminalState::Starting;
-        self.terminal_listener = TerminalListener::default();
-        self.terminal_term = Some(Term::new(
+        let listener = TerminalListener::default();
+        let term = Term::new(
             TermConfig {
                 scrolling_history: 2_000,
                 ..TermConfig::default()
             },
             &TermDimensions { cols: 80, rows: 24 },
-            self.terminal_listener.clone(),
-        ));
-        self.terminal_parser = Processor::new();
-        self.terminal_cols = 80;
-        self.terminal_rows = 24;
-        self.terminal_focus = true;
-        self.terminal_pod = Some((namespace.clone(), name.clone()));
+            listener.clone(),
+        );
+        self.terminals.insert(
+            id,
+            TerminalSession {
+                state: TerminalState::Starting,
+                term,
+                parser: Processor::new(),
+                listener,
+                cols: 80,
+                rows: 24,
+                focus: true,
+                screen_id: None,
+                input: Some(input_tx),
+            },
+        );
+        trim_terminal_sessions(
+            &mut self.terminals,
+            &mut self.dock,
+            &self.terminal_output,
+            ctx,
+            MAX_TERMINAL_SESSIONS,
+        );
         let request = TerminalRequest {
             kubeconfig: match &active.source {
                 ContextSource::Default => None,
@@ -1520,14 +1893,26 @@ impl KubecraftApp {
         };
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let output = Arc::clone(&self.terminal_output);
         runtime.spawn(async move {
-            kubecraft_core::terminal::run_terminal(request, input_rx, move |event| {
-                let worker_event = match event {
-                    TerminalEvent::Output(data) => WorkerEvent::TerminalOutput { data },
-                    TerminalEvent::Closed(error) => WorkerEvent::TerminalClosed { error },
-                };
-                let _ = tx.send(worker_event);
-                repaint.request_repaint();
+            kubecraft_core::terminal::run_terminal(request, input_rx, move |event| match event {
+                TerminalEvent::Output(data) => {
+                    let notify = output
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(id, data);
+                    if notify {
+                        let _ = tx.send(WorkerEvent::TerminalOutput { terminal_id: id });
+                        repaint.request_repaint();
+                    }
+                }
+                TerminalEvent::Closed(error) => {
+                    let _ = tx.send(WorkerEvent::TerminalClosed {
+                        terminal_id: id,
+                        error,
+                    });
+                    repaint.request_repaint();
+                }
             })
             .await;
         });
@@ -4744,13 +5129,18 @@ impl KubecraftApp {
 
     // ------------------------------------------------------------------- dock
 
-    fn terminal_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn terminal_view(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        terminal_id: u64,
+        session: &mut TerminalSession,
+    ) {
         Frame::new()
             .fill(p.dock_info_bg)
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), 150.0));
-                ui.horizontal_wrapped(|ui| match &self.terminal_state {
+                ui.horizontal_wrapped(|ui| match &session.state {
                     TerminalState::Starting => {
                         ui.spinner();
                         ui.label(
@@ -4766,35 +5156,28 @@ impl KubecraftApp {
                                 .color(p.color_success),
                         );
                     }
-                    TerminalState::Closed(None) => {
-                        ui.label(
-                            RichText::new(t("terminal-closed"))
-                                .size(12.0)
-                                .color(p.text_primary),
-                        );
-                    }
-                    TerminalState::Closed(Some(error)) => {
+                    TerminalState::Closed(error) => {
                         ui.label(
                             RichText::new(format!("{}: {error}", t("terminal-closed")))
                                 .size(12.0)
                                 .color(p.color_soft_error),
                         );
                     }
-                    TerminalState::Idle => {}
                 });
                 ui.add_space(2.0);
                 let available = ui.available_size();
                 let (rect, _) = ui
                     .allocate_exact_size(vec2(available.x, available.y.max(100.0)), Sense::hover());
                 ui.painter().rect_filled(rect, 0.0, TERMINAL_BG);
-                let id = ui.make_persistent_id("kubecraft-terminal-screen");
+                let id = ui.make_persistent_id(("kubecraft-terminal-screen", terminal_id));
+                session.screen_id = Some(id);
                 let resp = ui.interact(rect, id, Sense::click_and_drag());
                 if resp.clicked() || resp.drag_started() {
                     resp.request_focus();
                 }
-                if self.terminal_focus {
+                if session.focus {
                     resp.request_focus();
-                    self.terminal_focus = false;
+                    session.focus = false;
                 }
                 let focused = ui.memory(|m| m.has_focus(id));
                 if focused {
@@ -4815,138 +5198,132 @@ impl KubecraftApp {
                 let cell_h = 17.0;
                 let cols = ((rect.width() / cell_w).floor() as usize).max(10);
                 let rows = ((rect.height() / cell_h).floor() as usize).max(3);
-                if let Some(term) = self.terminal_term.as_mut() {
-                    if self.terminal_cols != cols || self.terminal_rows != rows {
-                        self.terminal_cols = cols;
-                        self.terminal_rows = rows;
-                        term.resize(TermDimensions { cols, rows });
-                        if let Some(input) = &self.terminal_input {
-                            let _ = input.send(TerminalInput::Resize(cols as u16, rows as u16));
-                        }
+                if session.cols != cols || session.rows != rows {
+                    session.cols = cols;
+                    session.rows = rows;
+                    session.term.resize(TermDimensions { cols, rows });
+                    if let Some(input) = &session.input {
+                        let _ = input.send(TerminalInput::Resize(cols as u16, rows as u16));
                     }
-                    let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
-                    if focused {
-                        let events = ui.input(|i| i.events.clone());
-                        let mut out = String::new();
-                        for event in events {
-                            match event {
-                                egui::Event::Text(text) => out.push_str(&text),
-                                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                                    out.push_str(&text)
+                }
+                let term = &mut session.term;
+                let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
+                if focused {
+                    let events = ui.input(|i| i.events.clone());
+                    let mut out = String::new();
+                    for event in events {
+                        match event {
+                            egui::Event::Text(text) => out.push_str(&text),
+                            egui::Event::Ime(egui::ImeEvent::Commit(text)) => out.push_str(&text),
+                            egui::Event::Paste(text) => {
+                                if term.mode().contains(TermMode::BRACKETED_PASTE) {
+                                    out.push_str(&format!("\x1b[200~{text}\x1b[201~"));
+                                } else {
+                                    out.push_str(&text.replace("\r\n", "\r").replace('\n', "\r"));
                                 }
-                                egui::Event::Paste(text) => {
-                                    if term.mode().contains(TermMode::BRACKETED_PASTE) {
-                                        out.push_str(&format!("\x1b[200~{text}\x1b[201~"));
-                                    } else {
-                                        out.push_str(
-                                            &text.replace("\r\n", "\r").replace('\n', "\r"),
-                                        );
-                                    }
+                            }
+                            egui::Event::Copy => {
+                                if let Some(text) = term.selection_to_string() {
+                                    ui.ctx().copy_text(text);
                                 }
-                                egui::Event::Copy => {
+                            }
+                            egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } => {
+                                if modifiers.ctrl && modifiers.shift && key == egui::Key::C {
                                     if let Some(text) = term.selection_to_string() {
                                         ui.ctx().copy_text(text);
                                     }
+                                    continue;
                                 }
-                                egui::Event::Key {
-                                    key,
-                                    pressed: true,
-                                    modifiers,
-                                    ..
-                                } => {
-                                    if modifiers.ctrl && modifiers.shift && key == egui::Key::C {
-                                        if let Some(text) = term.selection_to_string() {
-                                            ui.ctx().copy_text(text);
-                                        }
-                                        continue;
-                                    }
-                                    if let Some(bytes) =
-                                        terminal_key_bytes(key, modifiers, app_cursor)
-                                    {
-                                        out.push_str(&String::from_utf8_lossy(&bytes));
-                                    }
+                                if let Some(bytes) = terminal_key_bytes(key, modifiers, app_cursor)
+                                {
+                                    out.push_str(&String::from_utf8_lossy(&bytes));
                                 }
-                                _ => {}
                             }
-                        }
-                        if !out.is_empty()
-                            && let Some(input) = &self.terminal_input
-                        {
-                            let _ = input.send(TerminalInput::Data(out.into_bytes()));
+                            _ => {}
                         }
                     }
-                    if resp.hovered() {
-                        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-                        if dy.abs() > 0.5 {
-                            let lines = (dy / cell_h).round() as i32;
-                            if lines != 0 {
-                                term.scroll_display(Scroll::Delta(lines));
-                            }
-                        }
-                    }
-                    let content = term.renderable_content();
-                    let offset = content.display_offset as i32;
-                    let colors = content.colors;
-                    let painter = ui.painter().with_clip_rect(rect);
-                    for cell in content.display_iter {
-                        let line = cell.point.line.0 + offset;
-                        if line < 0 || line as usize >= rows {
-                            continue;
-                        }
-                        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                            continue;
-                        }
-                        let col = cell.point.column.0;
-                        if col >= cols {
-                            continue;
-                        }
-                        let x0 = rect.left() + col as f32 * cell_w;
-                        let y0 = rect.top() + line as f32 * cell_h;
-                        let mut fg = terminal_color(cell.fg, colors, true, p);
-                        let mut bg = terminal_color(cell.bg, colors, false, p);
-                        if cell.flags.contains(Flags::INVERSE) {
-                            std::mem::swap(&mut fg, &mut bg);
-                        }
-                        if cell.flags.contains(Flags::DIM) {
-                            fg = fg.gamma_multiply(0.7);
-                        }
-                        if bg != TERMINAL_BG {
-                            painter.rect_filled(
-                                Rect::from_min_size(pos2(x0, y0), vec2(cell_w, cell_h)),
-                                0.0,
-                                bg,
-                            );
-                        }
-                        let ch = if cell.c == '\0' { ' ' } else { cell.c };
-                        if ch != ' ' {
-                            painter.text(
-                                pos2(x0, y0),
-                                Align2::LEFT_TOP,
-                                ch.to_string(),
-                                font.clone(),
-                                fg,
-                            );
-                        }
-                    }
-                    let cursor = content.cursor;
-                    let cursor_line = cursor.point.line.0 + offset;
-                    if cursor.shape != CursorShape::Hidden
-                        && cursor_line >= 0
-                        && (cursor_line as usize) < rows
+                    if !out.is_empty()
+                        && let Some(input) = &session.input
                     {
-                        let cx = rect.left() + cursor.point.column.0 as f32 * cell_w;
-                        let cy = rect.top() + cursor_line as f32 * cell_h;
-                        let cell_rect = Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h));
-                        if focused {
-                            painter.rect_filled(cell_rect, 0.0, p.primary.gamma_multiply(0.55));
+                        let _ = input.send(TerminalInput::Data(out.into_bytes()));
+                    }
+                }
+                if resp.hovered() {
+                    let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                    if dy.abs() > 0.5 {
+                        let lines = (dy / cell_h).round() as i32;
+                        if lines != 0 {
+                            term.scroll_display(Scroll::Delta(lines));
                         }
-                        painter.rect_stroke(
-                            cell_rect,
+                    }
+                }
+                let content = term.renderable_content();
+                let offset = content.display_offset as i32;
+                let colors = content.colors;
+                let painter = ui.painter().with_clip_rect(rect);
+                for cell in content.display_iter {
+                    let line = cell.point.line.0 + offset;
+                    if line < 0 || line as usize >= rows {
+                        continue;
+                    }
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let col = cell.point.column.0;
+                    if col >= cols {
+                        continue;
+                    }
+                    let x0 = rect.left() + col as f32 * cell_w;
+                    let y0 = rect.top() + line as f32 * cell_h;
+                    let mut fg = terminal_color(cell.fg, colors, true, p);
+                    let mut bg = terminal_color(cell.bg, colors, false, p);
+                    if cell.flags.contains(Flags::INVERSE) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if cell.flags.contains(Flags::DIM) {
+                        fg = fg.gamma_multiply(0.7);
+                    }
+                    if bg != TERMINAL_BG {
+                        painter.rect_filled(
+                            Rect::from_min_size(pos2(x0, y0), vec2(cell_w, cell_h)),
                             0.0,
-                            Stroke::new(1.0, p.primary),
-                            egui::StrokeKind::Inside,
+                            bg,
                         );
                     }
+                    let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                    if ch != ' ' {
+                        painter.text(
+                            pos2(x0, y0),
+                            Align2::LEFT_TOP,
+                            ch.to_string(),
+                            font.clone(),
+                            fg,
+                        );
+                    }
+                }
+                let cursor = content.cursor;
+                let cursor_line = cursor.point.line.0 + offset;
+                if cursor.shape != CursorShape::Hidden
+                    && cursor_line >= 0
+                    && (cursor_line as usize) < rows
+                {
+                    let cx = rect.left() + cursor.point.column.0 as f32 * cell_w;
+                    let cy = rect.top() + cursor_line as f32 * cell_h;
+                    let cell_rect = Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h));
+                    if focused {
+                        painter.rect_filled(cell_rect, 0.0, p.primary.gamma_multiply(0.55));
+                    }
+                    painter.rect_stroke(
+                        cell_rect,
+                        0.0,
+                        Stroke::new(1.0, p.primary),
+                        egui::StrokeKind::Inside,
+                    );
                 }
             });
     }
@@ -5020,9 +5397,12 @@ impl KubecraftApp {
         if let Some(id) = select_tab {
             self.dock.active = Some(id);
             self.dock.expanded = true;
+            if let Some(session) = self.terminals.get_mut(&id) {
+                session.focus = true;
+            }
         }
         if let Some(id) = close_tab {
-            self.close_dock_tab(id);
+            self.close_dock_tab(ui.ctx(), id);
         }
         if toggle_expanded {
             self.dock.expanded = !self.dock.expanded;
@@ -5030,17 +5410,19 @@ impl KubecraftApp {
 
         let mut reload_logs = false;
         if self.dock.expanded
-            && let Some(kind) = self
-                .dock
-                .active
-                .and_then(|id| self.dock.tabs.iter().find(|tab| tab.id == id))
-                .map(|tab| tab.kind)
+            && let Some((tab_id, kind)) = self.dock.active.and_then(|id| {
+                self.dock
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .map(|tab| (tab.id, tab.kind))
+            })
         {
             match kind {
                 DockKind::Terminal => {
-                    if self.terminal_pod.is_none()
-                        && matches!(self.terminal_state, TerminalState::Idle)
-                    {
+                    if let Some(session) = self.terminals.get_mut(&tab_id) {
+                        Self::terminal_view(ui, p, tab_id, session);
+                    } else {
                         let message = t("terminal-hint");
                         Frame::new()
                             .fill(p.dock_info_bg)
@@ -5052,8 +5434,6 @@ impl KubecraftApp {
                                     ui.label(RichText::new(message).color(p.text_primary));
                                 });
                             });
-                    } else {
-                        self.terminal_view(ui, p);
                     }
                 }
                 DockKind::Logs => {
@@ -5145,10 +5525,15 @@ impl KubecraftApp {
 
     fn open_dock_tab(&mut self, kind: DockKind) {
         self.dock.expanded = true;
-        if let Some(existing) = self.dock.tabs.iter().find(|tab| tab.kind == kind) {
-            self.dock.active = Some(existing.id);
+        if let Some(id) = dock_tab_to_activate(&self.dock.tabs, &self.terminals, kind) {
+            self.dock.active = Some(id);
             return;
         }
+        self.open_new_dock_tab(kind);
+    }
+
+    fn open_new_dock_tab(&mut self, kind: DockKind) -> u64 {
+        self.dock.expanded = true;
         let title = match kind {
             DockKind::Terminal => t("dock-terminal"),
             DockKind::Logs => t("dock-pod-logs"),
@@ -5157,23 +5542,22 @@ impl KubecraftApp {
         self.dock.next_id += 1;
         self.dock.tabs.push(DockTab { id, kind, title });
         self.dock.active = Some(id);
+        id
     }
 
-    fn close_dock_tab(&mut self, id: u64) {
-        let closing_terminal = self
-            .dock
-            .tabs
-            .iter()
-            .any(|tab| tab.id == id && tab.kind == DockKind::Terminal);
-        self.dock.tabs.retain(|tab| tab.id != id);
-        if closing_terminal {
-            self.close_terminal();
+    fn close_dock_tab(&mut self, ctx: &egui::Context, id: u64) {
+        let had_focus = self
+            .terminals
+            .get(&id)
+            .is_some_and(|session| terminal_has_focus(ctx, session));
+        let Some((kind, active_closed)) = self.dock.remove_tab(id) else {
+            return;
+        };
+        if kind == DockKind::Terminal {
+            self.close_terminal_session(id);
         }
-        if self.dock.active == Some(id) {
-            self.dock.active = self.dock.tabs.last().map(|tab| tab.id);
-        }
-        if self.dock.tabs.is_empty() {
-            self.dock.expanded = false;
+        if active_closed {
+            settle_terminal_after_active_close(&mut self.terminals, &mut self.dock, had_focus);
         }
     }
 }
@@ -6590,6 +6974,384 @@ mod tests {
         assert_eq!(
             terminal_key_bytes(Key::Enter, Modifiers::NONE, false),
             Some(b"\r".to_vec())
+        );
+    }
+
+    fn terminal_session() -> TerminalSession {
+        let listener = TerminalListener::default();
+        let term = Term::new(
+            TermConfig {
+                scrolling_history: 2_000,
+                ..TermConfig::default()
+            },
+            &TermDimensions { cols: 80, rows: 24 },
+            listener.clone(),
+        );
+        let (input, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        TerminalSession {
+            state: TerminalState::Starting,
+            term,
+            parser: Processor::new(),
+            listener,
+            cols: 80,
+            rows: 24,
+            focus: false,
+            screen_id: None,
+            input: Some(input),
+        }
+    }
+
+    fn terminal_dock(ids: &[u64], active: u64) -> DockState {
+        let mut dock = DockState::default();
+        for id in ids {
+            dock.tabs.push(DockTab {
+                id: *id,
+                kind: DockKind::Terminal,
+                title: format!("terminal-{id}"),
+            });
+        }
+        dock.active = Some(active);
+        dock.expanded = true;
+        dock.next_id = ids.iter().max().copied().unwrap_or(0) + 1;
+        dock
+    }
+
+    #[test]
+    fn terminal_events_for_unknown_or_removed_ids_are_ignored() {
+        let mut terminals = HashMap::from([(1, terminal_session())]);
+        let mut dock = terminal_dock(&[1], 1);
+
+        handle_terminal_output(&mut terminals, 99, b"noise");
+        handle_terminal_closed(&mut terminals, &mut dock, 99, None, false);
+        assert!(matches!(terminals[&1].state, TerminalState::Starting));
+        assert_eq!(dock.tabs.len(), 1);
+        assert_eq!(dock.active, Some(1));
+
+        handle_terminal_closed(&mut terminals, &mut dock, 1, None, false);
+        handle_terminal_output(&mut terminals, 1, b"late output");
+        handle_terminal_closed(
+            &mut terminals,
+            &mut dock,
+            1,
+            Some("late error".to_owned()),
+            false,
+        );
+        assert!(terminals.is_empty());
+        assert!(dock.tabs.is_empty());
+        assert_eq!(dock.active, None);
+        assert!(!dock.expanded);
+    }
+
+    #[test]
+    fn terminal_normal_exit_removes_tab_and_focuses_next_terminal() {
+        let mut terminals = HashMap::from([(1, terminal_session()), (2, terminal_session())]);
+        let mut dock = terminal_dock(&[1, 2], 1);
+
+        handle_terminal_closed(&mut terminals, &mut dock, 1, None, true);
+
+        assert!(!terminals.contains_key(&1));
+        assert!(terminals.contains_key(&2));
+        assert_eq!(dock.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(dock.active, Some(2));
+        assert!(dock.expanded);
+        assert!(terminals[&2].focus);
+    }
+
+    #[test]
+    fn terminal_normal_exit_does_not_steal_focus_from_other_widgets() {
+        let mut terminals = HashMap::from([(1, terminal_session()), (2, terminal_session())]);
+        let mut dock = terminal_dock(&[1, 2], 1);
+
+        handle_terminal_closed(&mut terminals, &mut dock, 1, None, false);
+
+        assert_eq!(dock.active, Some(2));
+        assert!(!terminals[&2].focus);
+    }
+
+    #[test]
+    fn terminal_focus_transfer_skips_dead_error_session() {
+        let mut dead = terminal_session();
+        dead.state = TerminalState::Closed("connection lost".to_owned());
+        let mut terminals = HashMap::from([(1, terminal_session()), (2, dead)]);
+        let mut dock = terminal_dock(&[1, 2], 1);
+
+        handle_terminal_closed(&mut terminals, &mut dock, 1, None, true);
+
+        assert_eq!(dock.active, Some(2));
+        assert!(!terminals[&2].focus);
+    }
+
+    #[test]
+    fn terminal_active_close_prefers_live_terminal_over_dead_fallback() {
+        let mut dead = terminal_session();
+        dead.state = TerminalState::Closed("connection lost".to_owned());
+        let mut terminals =
+            HashMap::from([(1, terminal_session()), (2, terminal_session()), (3, dead)]);
+        let mut dock = terminal_dock(&[1, 2, 3], 1);
+
+        handle_terminal_closed(&mut terminals, &mut dock, 1, None, true);
+
+        assert_eq!(dock.active, Some(2));
+        assert!(terminals[&2].focus);
+    }
+
+    #[test]
+    fn terminal_error_exit_keeps_tab_open_with_error() {
+        let mut terminals = HashMap::from([(1, terminal_session())]);
+        let mut dock = terminal_dock(&[1], 1);
+
+        handle_terminal_closed(
+            &mut terminals,
+            &mut dock,
+            1,
+            Some("connection lost".to_owned()),
+            false,
+        );
+
+        let session = &terminals[&1];
+        assert!(matches!(
+            &session.state,
+            TerminalState::Closed(error) if error == "connection lost"
+        ));
+        assert!(session.input.is_none());
+        assert_eq!(dock.tabs.len(), 1);
+        assert_eq!(dock.active, Some(1));
+        assert!(dock.expanded);
+    }
+
+    #[test]
+    fn terminal_limit_closes_oldest_sessions() {
+        let mut terminals = HashMap::from([
+            (1, terminal_session()),
+            (2, terminal_session()),
+            (3, terminal_session()),
+        ]);
+        let mut dock = terminal_dock(&[1, 2, 3], 3);
+        let output = Mutex::new(TerminalOutputQueue::default());
+        output.lock().unwrap().push(1, b"old output".to_vec());
+        let ctx = egui::Context::default();
+
+        trim_terminal_sessions(&mut terminals, &mut dock, &output, &ctx, 2);
+
+        assert!(!terminals.contains_key(&1));
+        assert!(terminals.contains_key(&2));
+        assert!(terminals.contains_key(&3));
+        assert!(output.lock().unwrap().sessions.is_empty());
+        assert_eq!(
+            dock.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(dock.active, Some(3));
+    }
+
+    #[test]
+    fn terminal_limit_evicts_dead_sessions_before_live_ones() {
+        let mut dead = terminal_session();
+        dead.state = TerminalState::Closed("connection lost".to_owned());
+        let mut terminals =
+            HashMap::from([(1, terminal_session()), (2, terminal_session()), (3, dead)]);
+        let mut dock = terminal_dock(&[1, 2, 3], 3);
+        let output = Mutex::new(TerminalOutputQueue::default());
+        let ctx = egui::Context::default();
+
+        trim_terminal_sessions(&mut terminals, &mut dock, &output, &ctx, 2);
+
+        assert!(terminals.contains_key(&1));
+        assert!(terminals.contains_key(&2));
+        assert!(!terminals.contains_key(&3));
+        assert_eq!(
+            dock.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(dock.active, Some(2));
+    }
+
+    #[test]
+    fn terminal_output_queue_coalesces_and_bounds_buffers() {
+        let mut queue = TerminalOutputQueue::default();
+        assert!(queue.push(1, vec![b'a'; MAX_TERMINAL_OUTPUT_BYTES / 2]));
+        assert!(!queue.push(1, vec![b'b'; MAX_TERMINAL_OUTPUT_BYTES / 2]));
+        assert!(!queue.push(1, vec![b'c'; 1024]));
+
+        let (chunks, has_more) = queue.take(1, MAX_TERMINAL_OUTPUT_BYTES);
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert!(!has_more);
+        assert!(total <= MAX_TERMINAL_OUTPUT_BYTES);
+        assert_eq!(chunks.first().and_then(|chunk| chunk.first()), Some(&b'b'));
+        assert_eq!(chunks.last().and_then(|chunk| chunk.first()), Some(&b'c'));
+        let (empty, has_more) = queue.take(1, MAX_TERMINAL_OUTPUT_BYTES);
+        assert!(empty.is_empty());
+        assert!(!has_more);
+        assert!(queue.push(1, b"new".to_vec()));
+    }
+
+    #[test]
+    fn terminal_output_queue_take_respects_byte_budget() {
+        let mut queue = TerminalOutputQueue::default();
+        assert!(queue.push(1, vec![b'a'; 1024]));
+        assert!(!queue.push(1, vec![b'b'; 1024]));
+
+        let (chunks, has_more) = queue.take(1, 1500);
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, 1500);
+        assert_eq!(chunks[0].len(), 1024);
+        assert_eq!(chunks[1].len(), 476);
+        assert!(has_more);
+
+        let (chunks, has_more) = queue.take(1, 1500);
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, 548);
+        assert!(!has_more);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.iter().all(|byte| *byte == b'b'))
+        );
+    }
+
+    #[test]
+    fn terminal_output_queue_caps_single_oversized_chunk() {
+        let mut queue = TerminalOutputQueue::default();
+        let mut data = vec![b'x'; MAX_TERMINAL_OUTPUT_BYTES + 128];
+        *data.last_mut().unwrap() = b'y';
+        assert!(queue.push(1, data));
+
+        let (chunks, has_more) = queue.take(1, MAX_TERMINAL_OUTPUT_BYTES * 2);
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, MAX_TERMINAL_OUTPUT_BYTES);
+        assert_eq!(chunks.last().and_then(|chunk| chunk.last()), Some(&b'y'));
+        assert!(!has_more);
+    }
+
+    #[test]
+    fn empty_terminal_placeholders_are_removed_before_opening_a_session() {
+        let terminals = HashMap::from([(2, terminal_session())]);
+        let mut dock = terminal_dock(&[2], 2);
+        dock.tabs.push(DockTab {
+            id: 1,
+            kind: DockKind::Terminal,
+            title: "placeholder".to_owned(),
+        });
+        dock.active = Some(1);
+
+        remove_empty_terminal_tabs(&terminals, &mut dock);
+
+        assert_eq!(dock.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(dock.active, Some(2));
+    }
+
+    #[test]
+    fn terminal_tab_activation_prefers_latest_live_session() {
+        let mut dead = terminal_session();
+        dead.state = TerminalState::Closed("connection lost".to_owned());
+        let terminals =
+            HashMap::from([(2, terminal_session()), (3, terminal_session()), (4, dead)]);
+        let mut dock = terminal_dock(&[2, 3, 4], 2);
+        dock.tabs.insert(
+            0,
+            DockTab {
+                id: 1,
+                kind: DockKind::Terminal,
+                title: "placeholder".to_owned(),
+            },
+        );
+
+        assert_eq!(
+            dock_tab_to_activate(&dock.tabs, &terminals, DockKind::Terminal),
+            Some(3)
+        );
+        let empty = HashMap::new();
+        assert_eq!(
+            dock_tab_to_activate(&dock.tabs, &empty, DockKind::Terminal),
+            Some(1)
+        );
+        assert_eq!(dock_tab_to_activate(&[], &empty, DockKind::Terminal), None);
+    }
+
+    #[test]
+    fn terminal_focus_check_uses_live_egui_state() {
+        let ctx = egui::Context::default();
+        let mut session = terminal_session();
+        assert!(!terminal_has_focus(&ctx, &session));
+        let id = egui::Id::unique("kubecraft-terminal-screen-test");
+        session.screen_id = Some(id);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        assert!(terminal_has_focus(&ctx, &session));
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
+        assert!(!terminal_has_focus(&ctx, &session));
+    }
+
+    #[test]
+    fn terminal_closed_drains_queued_output_before_error_exit() {
+        let mut terminals = HashMap::from([(1, terminal_session())]);
+        let mut dock = terminal_dock(&[1], 1);
+        let output = Mutex::new(TerminalOutputQueue::default());
+        output
+            .lock()
+            .unwrap()
+            .push(1, b"final shell output".to_vec());
+
+        drain_terminal_output_all(&mut terminals, &output, 1);
+        handle_terminal_closed(
+            &mut terminals,
+            &mut dock,
+            1,
+            Some("connection lost".to_owned()),
+            false,
+        );
+
+        assert!(output.lock().unwrap().sessions.is_empty());
+        let text: String = terminals[&1]
+            .term
+            .renderable_content()
+            .display_iter
+            .filter_map(|cell| (cell.c != '\0' && cell.c != ' ').then_some(cell.c))
+            .collect();
+        assert!(text.contains("final"), "rendered text was {text:?}");
+        assert!(matches!(
+            &terminals[&1].state,
+            TerminalState::Closed(error) if error == "connection lost"
+        ));
+    }
+
+    #[test]
+    fn terminal_active_close_with_focus_prefers_live_terminal_over_logs_fallback() {
+        let mut terminals = HashMap::from([(1, terminal_session()), (2, terminal_session())]);
+        let mut dock = terminal_dock(&[1, 2], 2);
+        dock.tabs.push(DockTab {
+            id: 3,
+            kind: DockKind::Logs,
+            title: "logs".to_owned(),
+        });
+
+        handle_terminal_closed(&mut terminals, &mut dock, 2, None, true);
+
+        assert_eq!(dock.active, Some(1));
+        assert!(terminals[&1].focus);
+        assert!(dock.tabs.iter().any(|tab| tab.id == 3));
+
+        let mut terminals = HashMap::from([(1, terminal_session()), (2, terminal_session())]);
+        let mut dock = terminal_dock(&[1, 2], 2);
+        dock.tabs.push(DockTab {
+            id: 3,
+            kind: DockKind::Logs,
+            title: "logs".to_owned(),
+        });
+        handle_terminal_closed(&mut terminals, &mut dock, 2, None, false);
+        assert_eq!(dock.active, Some(3));
+        assert!(!terminals[&1].focus);
+    }
+
+    #[test]
+    fn terminal_tab_title_includes_namespace_and_container() {
+        let prefix = t("dock-terminal");
+        assert_eq!(
+            terminal_tab_title("prod", "api", None),
+            format!("{prefix} · prod/api")
+        );
+        assert_eq!(
+            terminal_tab_title("prod", "api", Some("app")),
+            format!("{prefix} · prod/api (app)")
         );
     }
 }
