@@ -198,18 +198,17 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
         // Keep the plugin in the foreground terminal process group so interactive
         // exec-auth prompts and SIGINT still work, and terminate descendants explicitly.
         let direct_pid_valid = pid > 0 && pid <= i32::MAX as u32;
-        if direct_pid_valid {
-            // Stop the root first so it cannot fork new children while we enumerate/kill.
-            // SAFETY: plain libc::kill syscall for the direct child.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGSTOP);
-            }
-        }
-        for _ in 0..4 {
-            match descendant_pids(pid) {
-                Ok(descendants) => {
-                    if descendants.is_empty() {
-                        break;
+        match descendant_pids(pid) {
+            Ok(descendants) => {
+                if !descendants.is_empty() {
+                    if direct_pid_valid {
+                        // Snapshot before stopping the root: macOS `ps`/wait interaction while a
+                        // stopped child is present has been unreliable, and stopping here still
+                        // prevents the root from forking while its descendants are killed.
+                        // SAFETY: plain libc::kill syscall for the direct child.
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGSTOP);
+                        }
                     }
                     for descendant in descendants.into_iter().rev() {
                         if descendant > 0 && descendant <= i32::MAX as u32 {
@@ -220,16 +219,17 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                         }
                     }
                 }
-                Err(error) => {
-                    cleanup_warning = Some(error);
-                    break;
-                }
+            }
+            Err(error) => {
+                cleanup_warning = Some(error);
             }
         }
         if direct_pid_valid {
-            // SAFETY: plain libc::kill syscall for the direct child.
+            // SAFETY: plain libc::kill syscalls for the direct child; SIGCONT makes sure a
+            // stopped process wakes up to process SIGKILL on every Unix implementation.
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
+                libc::kill(pid as i32, libc::SIGCONT);
             }
         }
     }
@@ -272,7 +272,14 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let reap_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() >= reap_deadline => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
     if let Some(detail) = cleanup_warning {
         record_tree_cleanup_warning(warning_path, detail);
     }
@@ -412,7 +419,7 @@ mod tests {
                 String::new(),
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "(sleep 2; touch \"$1\") & wait".to_owned(),
+                "(sleep 2; touch \"$1\") >/dev/null 2>&1 & wait".to_owned(),
                 "sh".to_owned(),
                 marker.to_string_lossy().into_owned(),
             ]);
