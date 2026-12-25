@@ -1,7 +1,11 @@
 //! Client sessions built from kubeconfig contexts.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use kube::Client;
@@ -95,10 +99,15 @@ fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
     if !has_exec_plugin {
         return;
     }
+    let epoch = runtime_warning_epoch();
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(error) => {
-            warn_wrapper_unavailable(format_args!("cannot resolve current executable: {error}"));
+            warn_wrapper_unavailable(
+                context,
+                epoch,
+                format_args!("cannot resolve current executable: {error}"),
+            );
             return;
         }
     };
@@ -107,14 +116,22 @@ fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| stem.eq_ignore_ascii_case("kubecraft"))
     {
-        warn_wrapper_unavailable(format_args!(
-            "current binary `{}` is not named kubecraft",
-            executable.display()
-        ));
+        warn_wrapper_unavailable(
+            context,
+            epoch,
+            format_args!(
+                "current binary `{}` is not named kubecraft",
+                executable.display()
+            ),
+        );
         return;
     }
     let Some(wrapper) = executable.to_str() else {
-        warn_wrapper_unavailable(format_args!("executable path is not valid UTF-8"));
+        warn_wrapper_unavailable(
+            context,
+            epoch,
+            format_args!("executable path is not valid UTF-8"),
+        );
         return;
     };
     wrap_exec_auth_with(
@@ -122,65 +139,156 @@ fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
         context,
         wrapper,
         EXEC_AUTH_TIMEOUT_SECS,
-        runtime_warning_path().map(PathBuf::as_path),
+        runtime_warning_path(context, epoch).as_deref(),
     );
 }
 
-fn warn_wrapper_unavailable(reason: std::fmt::Arguments<'_>) {
-    record_runtime_warning(format!(
-        "Exec-auth timeout wrapper disabled ({reason}); plugins run without a timeout"
-    ));
+/// Structured runtime warning kinds surfaced by the app status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeWarningKind {
+    WrapperDisabled,
+    TreeCleanupDegraded,
 }
 
-fn runtime_warning_state() -> &'static std::sync::Mutex<Option<String>> {
-    static WARNING: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
-    WARNING.get_or_init(|| std::sync::Mutex::new(None))
-}
+impl RuntimeWarningKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WrapperDisabled => "wrapper-disabled",
+            Self::TreeCleanupDegraded => "tree-cleanup-degraded",
+        }
+    }
 
-fn runtime_warning_path() -> Option<&'static PathBuf> {
-    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        crate::store::config_dir()
-            .ok()
-            .map(|dir| dir.join(format!("runtime-warning-{}.txt", std::process::id())))
-    })
-    .as_ref()
-}
-
-/// Records an in-process runtime warning for the UI status bar.
-pub fn record_runtime_warning(message: String) {
-    if let Ok(mut warning) = runtime_warning_state().lock() {
-        *warning = Some(message);
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "wrapper-disabled" => Some(Self::WrapperDisabled),
+            "tree-cleanup-degraded" => Some(Self::TreeCleanupDegraded),
+            _ => None,
+        }
     }
 }
 
-/// Records a warning from the exec-auth wrapper subprocess using an atomic file publish.
-pub fn record_wrapper_warning(path: &Path, message: String) {
+/// A runtime warning with a raw technical detail string for localized UI formatting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeWarning {
+    pub kind: RuntimeWarningKind,
+    pub detail: String,
+}
+
+static WARNING_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn runtime_warning_epoch() -> u64 {
+    WARNING_EPOCH.load(Ordering::SeqCst)
+}
+
+fn advance_runtime_warning_epoch() {
+    WARNING_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+fn warn_wrapper_unavailable(context: &str, epoch: u64, reason: std::fmt::Arguments<'_>) {
+    record_runtime_warning(
+        context,
+        epoch,
+        RuntimeWarning {
+            kind: RuntimeWarningKind::WrapperDisabled,
+            detail: reason.to_string(),
+        },
+    );
+}
+
+type WarningKey = (u64, String);
+
+fn runtime_warnings() -> &'static Mutex<HashMap<WarningKey, RuntimeWarning>> {
+    static WARNINGS: OnceLock<Mutex<HashMap<WarningKey, RuntimeWarning>>> = OnceLock::new();
+    WARNINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn runtime_warning_nonce() -> &'static str {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        format!("{}-{nanos}", std::process::id())
+    })
+}
+
+fn context_hash(context: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    context.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn runtime_warning_path(context: &str, epoch: u64) -> Option<PathBuf> {
+    crate::store::config_dir().ok().map(|dir| {
+        dir.join(format!(
+            "runtime-warning-{}-{epoch}-{:016x}.txt",
+            runtime_warning_nonce(),
+            context_hash(context)
+        ))
+    })
+}
+
+/// Records an in-process runtime warning for one context and connection generation.
+fn record_runtime_warning(context: &str, epoch: u64, warning: RuntimeWarning) {
+    if let Ok(mut warnings) = runtime_warnings().lock() {
+        warnings.insert((epoch, context.to_owned()), warning);
+    }
+}
+
+/// Records a warning from the exec-auth wrapper subprocess with owner-only atomic write.
+pub fn record_wrapper_warning(path: &Path, warning: &RuntimeWarning) {
     if path.as_os_str().is_empty() {
         return;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    if std::fs::write(&temp, message.as_bytes()).is_ok() {
-        let _ = std::fs::rename(temp, path);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+    let payload = format!("{}\n{}", warning.kind.as_str(), warning.detail);
+    let written = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&temp)
+            .and_then(|mut file| file.write_all(payload.as_bytes()))
+    };
+    if written.is_ok() && std::fs::rename(&temp, path).is_ok() {
+        return;
     }
+    let _ = std::fs::remove_file(temp);
 }
 
-/// Takes the latest pending runtime warning, if any, for display in the UI.
-pub fn take_runtime_warning() -> Option<String> {
-    let mut latest = runtime_warning_state()
+fn parse_warning_file(contents: &str) -> Option<RuntimeWarning> {
+    let (kind, detail) = contents.split_once('\n')?;
+    Some(RuntimeWarning {
+        kind: RuntimeWarningKind::parse(kind)?,
+        detail: detail.to_owned(),
+    })
+}
+
+/// Takes the latest pending runtime warning for `context` in the current generation, if any.
+pub fn take_runtime_warning(context: Option<&str>) -> Option<RuntimeWarning> {
+    let context = context?;
+    let epoch = runtime_warning_epoch();
+    let mut latest = runtime_warnings()
         .lock()
         .ok()
-        .and_then(|mut warning| warning.take());
-    if let Some(path) = runtime_warning_path() {
+        .and_then(|mut warnings| warnings.remove(&(epoch, context.to_owned())));
+    if let Some(path) = runtime_warning_path(context, epoch) {
         let claimed = path.with_extension(format!("claim-{}", std::process::id()));
-        if std::fs::rename(path, &claimed).is_ok() {
-            if let Ok(message) = std::fs::read_to_string(&claimed)
-                && !message.is_empty()
+        if std::fs::rename(&path, &claimed).is_ok() {
+            if let Ok(contents) = std::fs::read_to_string(&claimed)
+                && let Some(warning) = parse_warning_file(&contents)
             {
-                latest = Some(message);
+                latest = Some(warning);
             }
             let _ = std::fs::remove_file(claimed);
         }
@@ -188,14 +296,23 @@ pub fn take_runtime_warning() -> Option<String> {
     latest
 }
 
-/// Clears pending runtime warnings, for example when switching cluster contexts.
+/// Clears pending runtime warnings and starts a new connection generation.
 pub fn clear_runtime_warnings() {
-    if let Ok(mut warning) = runtime_warning_state().lock() {
-        *warning = None;
+    if let Ok(mut warnings) = runtime_warnings().lock() {
+        warnings.clear();
     }
-    if let Some(path) = runtime_warning_path() {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(path.with_extension(format!("claim-{}", std::process::id())));
+    // Advance before scanning files so a stale in-flight wrapper can never publish into
+    // the new generation, and old-generation files are ignored by `take_runtime_warning`.
+    advance_runtime_warning_epoch();
+    if let Ok(dir) = crate::store::config_dir()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let prefix = format!("runtime-warning-{}-", runtime_warning_nonce());
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 

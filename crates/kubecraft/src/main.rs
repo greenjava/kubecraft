@@ -174,6 +174,16 @@ fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
     Ok(descendants)
 }
 
+fn record_tree_cleanup_warning(warning_path: &str, detail: String) {
+    kubecraft_core::session::record_wrapper_warning(
+        std::path::Path::new(warning_path),
+        &kubecraft_core::session::RuntimeWarning {
+            kind: kubecraft_core::session::RuntimeWarningKind::TreeCleanupDegraded,
+            detail,
+        },
+    );
+}
+
 fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -207,12 +217,7 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                     }
                 }
                 Err(error) => {
-                    kubecraft_core::session::record_wrapper_warning(
-                        std::path::Path::new(warning_path),
-                        format!(
-                            "Exec-auth plugin tree cleanup degraded ({error}); killing the direct child only"
-                        ),
-                    );
+                    record_tree_cleanup_warning(warning_path, error);
                     break;
                 }
             }
@@ -226,13 +231,51 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
     }
     #[cfg(windows)]
     {
-        let _ = warning_path;
-        let _ = std::process::Command::new("taskkill")
+        match std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        {
+            Ok(mut taskkill) => {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                let outcome = loop {
+                    match taskkill.try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) if Instant::now() >= deadline => {
+                            let _ = taskkill.kill();
+                            let _ = taskkill.wait();
+                            record_tree_cleanup_warning(
+                                warning_path,
+                                "taskkill timed out".to_owned(),
+                            );
+                            break None;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                        Err(error) => {
+                            record_tree_cleanup_warning(
+                                warning_path,
+                                format!("taskkill wait failed: {error}"),
+                            );
+                            break None;
+                        }
+                    }
+                };
+                if let Some(status) = outcome
+                    && !status.success()
+                {
+                    record_tree_cleanup_warning(
+                        warning_path,
+                        format!("taskkill exited with {status}"),
+                    );
+                }
+            }
+            Err(error) => record_tree_cleanup_warning(
+                warning_path,
+                format!("could not start taskkill: {error}"),
+            ),
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -359,10 +402,10 @@ mod tests {
     fn exec_auth_wrapper_stops_hung_plugin_process_tree() {
         #[cfg(unix)]
         {
-            if descendant_pids(std::process::id()).is_err() {
-                eprintln!("skipping process-tree assertion because ps is unavailable");
-                return;
-            }
+            assert!(
+                descendant_pids(std::process::id()).is_ok(),
+                "process-tree test requires a working `ps` implementation"
+            );
             let marker = std::env::temp_dir()
                 .join(format!("kubecraft-exec-auth-tree-{}", std::process::id()));
             let _ = std::fs::remove_file(&marker);

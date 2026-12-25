@@ -40,6 +40,20 @@ fn t(key: &str) -> String {
     kubecraft_l10n::text(key)
 }
 
+fn runtime_warning_detail(warning: &kubecraft_core::session::RuntimeWarning) -> String {
+    use kubecraft_core::session::RuntimeWarningKind;
+    match warning.kind {
+        RuntimeWarningKind::WrapperDisabled => kubecraft_l10n::text_with_args(
+            "runtime-warning-wrapper-disabled",
+            &[("reason", warning.detail.clone())],
+        ),
+        RuntimeWarningKind::TreeCleanupDegraded => kubecraft_l10n::text_with_args(
+            "runtime-warning-tree-cleanup-degraded",
+            &[("error", warning.detail.clone())],
+        ),
+    }
+}
+
 #[derive(Clone, Default)]
 struct TerminalListener {
     replies: Arc<Mutex<Vec<String>>>,
@@ -1070,7 +1084,7 @@ pub struct KubecraftApp {
     mcp_save_thread: Option<std::thread::JoinHandle<()>>,
     mcp_save_done_rx: Option<mpsc::Receiver<()>>,
     close_after_mcp_save: bool,
-    runtime_warning: Option<String>,
+    runtime_warning: Option<kubecraft_core::session::RuntimeWarning>,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -1561,7 +1575,8 @@ impl KubecraftApp {
             return;
         }
         self.last_config_check = Instant::now();
-        if let Some(warning) = kubecraft_core::session::take_runtime_warning() {
+        let context = self.selected.as_ref().map(|active| active.name.clone());
+        if let Some(warning) = kubecraft_core::session::take_runtime_warning(context.as_deref()) {
             self.runtime_warning = Some(warning);
         }
         if self.watch_fingerprint() != self.config_fingerprint {
@@ -3150,7 +3165,7 @@ impl KubecraftApp {
                     .size(12.0)
                     .color(p.text_on_primary),
             );
-            if let Some(warning) = self.runtime_warning.as_deref() {
+            if let Some(warning) = self.runtime_warning.as_ref() {
                 let response = ui
                     .add(
                         egui::Label::new(
@@ -3160,7 +3175,7 @@ impl KubecraftApp {
                         )
                         .sense(Sense::click()),
                     )
-                    .on_hover_text(warning);
+                    .on_hover_text(runtime_warning_detail(warning));
                 if response.clicked() {
                     dismiss_warning = true;
                 }
