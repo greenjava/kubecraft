@@ -121,12 +121,45 @@ fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
 }
 
 fn warn_wrapper_unavailable(reason: std::fmt::Arguments<'_>) {
-    static WARNED: OnceLock<()> = OnceLock::new();
-    if WARNED.set(()).is_ok() {
-        eprintln!(
-            "kubecraft: exec-auth timeout wrapper disabled ({reason}); plugins run without a timeout"
-        );
+    record_runtime_warning(format!(
+        "Exec-auth timeout wrapper disabled ({reason}); plugins run without a timeout"
+    ));
+}
+
+const RUNTIME_WARNING_FILE: &str = "runtime-warning.txt";
+
+fn runtime_warning_state() -> &'static std::sync::Mutex<Option<String>> {
+    static WARNING: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+    WARNING.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Records a warning for the UI status bar and persists it for helper subprocesses.
+pub fn record_runtime_warning(message: String) {
+    if let Ok(mut warning) = runtime_warning_state().lock()
+        && warning.is_none()
+    {
+        *warning = Some(message.clone());
     }
+    if let Ok(dir) = crate::store::config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(RUNTIME_WARNING_FILE), &message);
+    }
+}
+
+/// Takes the pending runtime warning, if any, for display in the UI.
+pub fn take_runtime_warning() -> Option<String> {
+    if let Ok(mut warning) = runtime_warning_state().lock()
+        && let Some(message) = warning.take()
+    {
+        if let Ok(dir) = crate::store::config_dir() {
+            let _ = std::fs::remove_file(dir.join(RUNTIME_WARNING_FILE));
+        }
+        return Some(message);
+    }
+    let path = crate::store::config_dir().ok()?.join(RUNTIME_WARNING_FILE);
+    let message = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(path);
+    Some(message)
 }
 
 fn wrap_exec_auth_with(

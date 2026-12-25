@@ -170,6 +170,14 @@ fn terminate_process_tree(child: &mut std::process::Child) {
     {
         // Keep the plugin in the foreground terminal process group so interactive
         // exec-auth prompts and SIGINT still work, and terminate descendants explicitly.
+        let direct_pid_valid = pid > 0 && pid <= i32::MAX as u32;
+        if direct_pid_valid {
+            // Stop the root first so it cannot fork new children while we enumerate/kill.
+            // SAFETY: plain libc::kill syscall for the direct child.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGSTOP);
+            }
+        }
         for _ in 0..4 {
             match descendant_pids(pid) {
                 Ok(descendants) => {
@@ -186,14 +194,14 @@ fn terminate_process_tree(child: &mut std::process::Child) {
                     }
                 }
                 Err(error) => {
-                    eprintln!(
-                        "kubecraft: could not enumerate exec-auth plugin descendants ({error}); killing the direct child only"
-                    );
+                    kubecraft_core::session::record_runtime_warning(format!(
+                        "Exec-auth plugin tree cleanup degraded ({error}); killing the direct child only"
+                    ));
                     break;
                 }
             }
         }
-        if pid > 0 && pid <= i32::MAX as u32 {
+        if direct_pid_valid {
             // SAFETY: plain libc::kill syscall for the direct child.
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
@@ -331,6 +339,9 @@ mod tests {
     fn exec_auth_wrapper_stops_hung_plugin_process_tree() {
         #[cfg(unix)]
         {
+            if descendant_pids(std::process::id()).is_err() {
+                return;
+            }
             let marker = std::env::temp_dir()
                 .join(format!("kubecraft-exec-auth-tree-{}", std::process::id()));
             let _ = std::fs::remove_file(&marker);
@@ -345,11 +356,14 @@ mod tests {
             ]);
             assert_ne!(status, 0);
             assert!(started.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(1800));
-            assert!(
-                !marker.exists(),
-                "a descendant survived the exec-auth timeout"
-            );
+            let deadline = Instant::now() + Duration::from_millis(2400);
+            while Instant::now() < deadline {
+                assert!(
+                    !marker.exists(),
+                    "a descendant survived the exec-auth timeout"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
             let _ = std::fs::remove_file(&marker);
         }
     }

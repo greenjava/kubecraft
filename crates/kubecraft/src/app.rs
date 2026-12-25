@@ -1070,6 +1070,7 @@ pub struct KubecraftApp {
     mcp_save_thread: Option<std::thread::JoinHandle<()>>,
     mcp_save_done_rx: Option<mpsc::Receiver<()>>,
     close_after_mcp_save: bool,
+    runtime_warning: Option<String>,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -1354,6 +1355,7 @@ impl KubecraftApp {
             mcp_save_thread,
             mcp_save_done_rx: Some(mcp_done_rx),
             close_after_mcp_save: false,
+            runtime_warning: None,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -1555,6 +1557,9 @@ impl KubecraftApp {
             return;
         }
         self.last_config_check = Instant::now();
+        if self.runtime_warning.is_none() {
+            self.runtime_warning = kubecraft_core::session::take_runtime_warning();
+        }
         if self.watch_fingerprint() != self.config_fingerprint {
             self.reload_contexts(ctx);
         }
@@ -3138,6 +3143,14 @@ impl KubecraftApp {
                     .size(12.0)
                     .color(p.text_on_primary),
             );
+            if let Some(warning) = &self.runtime_warning {
+                ui.label(
+                    RichText::new(format!("{}  {}", ph::WARNING, t("runtime-warning")))
+                        .size(12.0)
+                        .color(p.text_on_primary),
+                )
+                .on_hover_text(warning);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let right = match &self.selected {
                     Some(active) if self.page != Page::Welcome => {

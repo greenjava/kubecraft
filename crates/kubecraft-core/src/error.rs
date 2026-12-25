@@ -14,7 +14,7 @@ pub enum CoreError {
     Api(String),
     /// A Kubernetes API request could not complete because the server was unreachable.
     Unreachable(String),
-    /// A local validation or request input error.
+    /// A local validation, request input or non-API operation error.
     Invalid(String),
     /// A log or exec stream failed while transferring data.
     Stream(String),

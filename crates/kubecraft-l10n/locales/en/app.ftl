@@ -7,6 +7,7 @@ status-idle = Not connected
 status-loading = Connecting…
 status-ready = Connected
 status-failed = Connection failed
+runtime-warning = Runtime warning
 home-tooltip = Home
 back-tooltip = Back
 forward-tooltip = Forward

@@ -1,1 +1,1 @@
-Kill the full exec-auth plugin process tree on timeout, warn when the timeout wrapper is unavailable, and classify raw resource validation and non-zero exec exits with neutral error messages.
+Terminate exec-auth plugin descendants on a best-effort timeout (detached/daemonized helpers are not guaranteed to be found), surface runtime warnings in the app, and classify raw resource validation and non-zero exec exits with neutral error messages.
