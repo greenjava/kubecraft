@@ -26,6 +26,7 @@ egui-winit = { version = "0.37", default-features = false, features = ["clipboar
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 rfd = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+libc = "0.2"
 
 # Release packaging (cargo-packager). Paths are relative to this crate; release builds run through
 # .github/workflows/release.yml. RPM is built separately by cargo-generate-rpm below.

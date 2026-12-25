@@ -40,6 +40,20 @@ fn t(key: &str) -> String {
     kubecraft_l10n::text(key)
 }
 
+fn runtime_warning_detail(warning: &kubecraft_core::session::RuntimeWarning) -> String {
+    use kubecraft_core::session::RuntimeWarningKind;
+    match warning.kind {
+        RuntimeWarningKind::WrapperDisabled => kubecraft_l10n::text_with_args(
+            "runtime-warning-wrapper-disabled",
+            &[("reason", warning.detail.clone())],
+        ),
+        RuntimeWarningKind::TreeCleanupDegraded => kubecraft_l10n::text_with_args(
+            "runtime-warning-tree-cleanup-degraded",
+            &[("error", warning.detail.clone())],
+        ),
+    }
+}
+
 #[derive(Clone, Default)]
 struct TerminalListener {
     replies: Arc<Mutex<Vec<String>>>,
@@ -1070,6 +1084,7 @@ pub struct KubecraftApp {
     mcp_save_thread: Option<std::thread::JoinHandle<()>>,
     mcp_save_done_rx: Option<mpsc::Receiver<()>>,
     close_after_mcp_save: bool,
+    runtime_warning: Option<kubecraft_core::session::RuntimeWarning>,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
 }
@@ -1354,6 +1369,7 @@ impl KubecraftApp {
             mcp_save_thread,
             mcp_save_done_rx: Some(mcp_done_rx),
             close_after_mcp_save: false,
+            runtime_warning: None,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
@@ -1512,6 +1528,8 @@ impl KubecraftApp {
             self.stop_watch();
             self.close_all_terminals();
             self.reset_metrics();
+            self.runtime_warning = None;
+            kubecraft_core::session::clear_runtime_warnings();
             self.back_stack.clear();
             self.forward_stack.clear();
             self.connection = LoadState::Idle;
@@ -1551,13 +1569,22 @@ impl KubecraftApp {
     }
 
     fn poll_kubeconfig_changes(&mut self, ctx: &egui::Context) {
-        if self.last_config_check.elapsed() < Duration::from_secs(2) {
+        let poll_interval = Duration::from_secs(2);
+        let elapsed = self.last_config_check.elapsed();
+        if elapsed < poll_interval {
+            ctx.request_repaint_after(poll_interval - elapsed);
             return;
         }
         self.last_config_check = Instant::now();
+        let context = self.selected.as_ref().map(|active| active.name.clone());
+        if let Some(warning) = kubecraft_core::session::take_runtime_warning(context.as_deref()) {
+            self.runtime_warning = Some(warning);
+        }
         if self.watch_fingerprint() != self.config_fingerprint {
             self.reload_contexts(ctx);
         }
+        // Keep the poll chain alive even after a successful poll during idle periods.
+        ctx.request_repaint_after(poll_interval);
     }
 
     fn refresh_unedited_mcp_drafts(&mut self) {
@@ -1595,6 +1622,8 @@ impl KubecraftApp {
         self.stop_watch();
         self.close_all_terminals();
         self.reset_metrics();
+        self.runtime_warning = None;
+        kubecraft_core::session::clear_runtime_warnings();
         self.back_stack.clear();
         self.forward_stack.clear();
         self.connection = LoadState::Idle;
@@ -3132,12 +3161,28 @@ impl KubecraftApp {
             LoadState::Ready(_) => (ph::CHECK_CIRCLE, "status-ready"),
             LoadState::Failed(_) => (ph::WARNING, "status-failed"),
         };
+        let mut dismiss_warning = false;
         ui.horizontal_centered(|ui| {
             ui.label(
                 RichText::new(format!("{icon}  {}", t(status_key)))
                     .size(12.0)
                     .color(p.text_on_primary),
             );
+            if let Some(warning) = self.runtime_warning.as_ref() {
+                let response = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {}", ph::WARNING, t("runtime-warning")))
+                                .size(12.0)
+                                .color(p.text_on_primary),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text(runtime_warning_detail(warning));
+                if response.clicked() {
+                    dismiss_warning = true;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let right = match &self.selected {
                     Some(active) if self.page != Page::Welcome => {
@@ -3148,6 +3193,9 @@ impl KubecraftApp {
                 ui.label(RichText::new(right).size(12.0).color(p.text_on_primary));
             });
         });
+        if dismiss_warning {
+            self.runtime_warning = None;
+        }
     }
 
     // ---------------------------------------------------------------- sidebar

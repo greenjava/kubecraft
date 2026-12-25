@@ -1802,6 +1802,7 @@ dependencies = [
  "kubecraft-ext",
  "kubecraft-l10n",
  "kubecraft-mcp",
+ "libc",
  "rfd",
  "serde_json",
  "tokio",

@@ -1,7 +1,11 @@
 //! Client sessions built from kubeconfig contexts.
 
-use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use kube::Client;
@@ -77,16 +81,252 @@ fn build_client(mut kubeconfig: Kubeconfig, context: &str) -> Result<Client, Cor
 /// Wraps an exec auth plugin command with kubecraft's bounded-timeout helper mode so a hung
 /// plugin cannot hold a blocking client-construction slot indefinitely.
 fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
-    let Ok(executable) = std::env::current_exe() else {
+    let has_exec_plugin = kubeconfig
+        .contexts
+        .iter()
+        .find(|entry| entry.name == context)
+        .and_then(|entry| entry.context.as_ref())
+        .and_then(|context_entry| context_entry.user.as_deref())
+        .and_then(|user| {
+            kubeconfig
+                .auth_infos
+                .iter()
+                .find(|entry| entry.name == user)
+        })
+        .and_then(|entry| entry.auth_info.as_ref())
+        .and_then(|auth_info| auth_info.exec.as_ref())
+        .is_some();
+    if !has_exec_plugin {
         return;
+    }
+    let epoch = runtime_warning_epoch();
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => {
+            warn_wrapper_unavailable(
+                context,
+                epoch,
+                format_args!("cannot resolve current executable: {error}"),
+            );
+            return;
+        }
     };
-    if executable.file_stem().and_then(|stem| stem.to_str()) != Some("kubecraft") {
+    if !executable
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("kubecraft"))
+    {
+        warn_wrapper_unavailable(
+            context,
+            epoch,
+            format_args!(
+                "current binary `{}` is not named kubecraft",
+                executable.display()
+            ),
+        );
         return;
     }
     let Some(wrapper) = executable.to_str() else {
+        warn_wrapper_unavailable(
+            context,
+            epoch,
+            format_args!("executable path is not valid UTF-8"),
+        );
         return;
     };
-    wrap_exec_auth_with(kubeconfig, context, wrapper, EXEC_AUTH_TIMEOUT_SECS);
+    wrap_exec_auth_with(
+        kubeconfig,
+        context,
+        wrapper,
+        EXEC_AUTH_TIMEOUT_SECS,
+        runtime_warning_path(context, epoch).as_deref(),
+    );
+}
+
+/// Structured runtime warning kinds surfaced by the app status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeWarningKind {
+    WrapperDisabled,
+    TreeCleanupDegraded,
+}
+
+impl RuntimeWarningKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WrapperDisabled => "wrapper-disabled",
+            Self::TreeCleanupDegraded => "tree-cleanup-degraded",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "wrapper-disabled" => Some(Self::WrapperDisabled),
+            "tree-cleanup-degraded" => Some(Self::TreeCleanupDegraded),
+            _ => None,
+        }
+    }
+}
+
+/// A runtime warning with a raw technical detail string for localized UI formatting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeWarning {
+    pub kind: RuntimeWarningKind,
+    pub detail: String,
+}
+
+static WARNING_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn runtime_warning_epoch() -> u64 {
+    WARNING_EPOCH.load(Ordering::SeqCst)
+}
+
+fn advance_runtime_warning_epoch() {
+    WARNING_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+fn warn_wrapper_unavailable(context: &str, epoch: u64, reason: std::fmt::Arguments<'_>) {
+    record_runtime_warning(
+        context,
+        epoch,
+        RuntimeWarning {
+            kind: RuntimeWarningKind::WrapperDisabled,
+            detail: reason.to_string(),
+        },
+    );
+}
+
+type WarningKey = (u64, String);
+
+fn runtime_warnings() -> &'static Mutex<HashMap<WarningKey, RuntimeWarning>> {
+    static WARNINGS: OnceLock<Mutex<HashMap<WarningKey, RuntimeWarning>>> = OnceLock::new();
+    WARNINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn runtime_warning_nonce() -> &'static str {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        format!("{}-{nanos}", std::process::id())
+    })
+}
+
+fn context_hash(context: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    context.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn runtime_warning_path(context: &str, epoch: u64) -> Option<PathBuf> {
+    crate::store::config_dir().ok().map(|dir| {
+        dir.join(format!(
+            "runtime-warning-{}-{epoch}-{:016x}.txt",
+            runtime_warning_nonce(),
+            context_hash(context)
+        ))
+    })
+}
+
+/// Records an in-process runtime warning for one context and connection generation.
+fn record_runtime_warning(context: &str, epoch: u64, warning: RuntimeWarning) {
+    if let Ok(mut warnings) = runtime_warnings().lock() {
+        warnings.insert((epoch, context.to_owned()), warning);
+    }
+}
+
+/// Records a warning from the exec-auth wrapper subprocess with owner-only atomic write.
+pub fn record_wrapper_warning(path: &Path, warning: &RuntimeWarning) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+    let payload = format!("{}\n{}", warning.kind.as_str(), warning.detail);
+    let written = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&temp)
+            .and_then(|mut file| file.write_all(payload.as_bytes()))
+    };
+    if written.is_ok() && std::fs::rename(&temp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(temp);
+}
+
+fn parse_warning_file(contents: &str) -> Option<RuntimeWarning> {
+    let (kind, detail) = contents.split_once('\n')?;
+    Some(RuntimeWarning {
+        kind: RuntimeWarningKind::parse(kind)?,
+        detail: detail.to_owned(),
+    })
+}
+
+/// Takes the latest pending runtime warning for `context` in the current generation, if any.
+pub fn take_runtime_warning(context: Option<&str>) -> Option<RuntimeWarning> {
+    let context = context?;
+    let epoch = runtime_warning_epoch();
+    let mut latest = runtime_warnings()
+        .lock()
+        .ok()
+        .and_then(|mut warnings| warnings.remove(&(epoch, context.to_owned())));
+    if let Some(path) = runtime_warning_path(context, epoch) {
+        let claimed = path.with_extension(format!("claim-{}", std::process::id()));
+        if std::fs::rename(&path, &claimed).is_ok() {
+            if let Ok(contents) = std::fs::read_to_string(&claimed)
+                && let Some(warning) = parse_warning_file(&contents)
+            {
+                latest = Some(warning);
+            }
+            let _ = std::fs::remove_file(claimed);
+        }
+    }
+    latest
+}
+
+/// Clears pending runtime warnings and starts a new connection generation.
+pub fn clear_runtime_warnings() {
+    if let Ok(mut warnings) = runtime_warnings().lock() {
+        warnings.clear();
+    }
+    // Advance before scanning files so a stale in-flight wrapper can never publish into
+    // the new generation, and old-generation files are ignored by `take_runtime_warning`.
+    advance_runtime_warning_epoch();
+    if let Ok(dir) = crate::store::config_dir()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let prefix = format!("runtime-warning-{}-", runtime_warning_nonce());
+        let max_age = Duration::from_secs(24 * 60 * 60);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("runtime-warning-") {
+                continue;
+            }
+            let owned_by_this_process = name.starts_with(&prefix);
+            let stale = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > max_age);
+            if owned_by_this_process || stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn wrap_exec_auth_with(
@@ -94,6 +334,7 @@ fn wrap_exec_auth_with(
     context: &str,
     wrapper: &str,
     timeout_secs: u64,
+    warning_path: Option<&Path>,
 ) {
     let Some(context_entry) = kubeconfig
         .contexts
@@ -121,6 +362,12 @@ fn wrap_exec_auth_with(
     let mut args = vec![
         "--internal-exec-auth-wrapper".to_owned(),
         timeout_secs.to_string(),
+        // Non-UTF-8 paths cannot be passed safely through command arguments; skip publishing
+        // warnings rather than writing to a lossy, unreadable path.
+        warning_path
+            .and_then(|path| path.to_str())
+            .unwrap_or_default()
+            .to_owned(),
         command,
     ];
     if let Some(original_args) = exec.args.take() {
@@ -208,7 +455,13 @@ mod tests {
             "current-context": "ctx"
         }))
         .expect("valid kubeconfig");
-        wrap_exec_auth_with(&mut kubeconfig, "ctx", "/usr/bin/kubecraft", 10);
+        wrap_exec_auth_with(
+            &mut kubeconfig,
+            "ctx",
+            "/usr/bin/kubecraft",
+            10,
+            Some(Path::new("/tmp/runtime-warning.txt")),
+        );
         let exec = kubeconfig.auth_infos[0]
             .auth_info
             .as_ref()
@@ -221,6 +474,7 @@ mod tests {
                 [
                     "--internal-exec-auth-wrapper",
                     "10",
+                    "/tmp/runtime-warning.txt",
                     "aws",
                     "eks",
                     "get-token"

@@ -1,0 +1,1 @@
+Terminate exec-auth plugin descendants on a best-effort timeout (detached/daemonized helpers and a narrow PID-reuse window are not guaranteed to be handled), surface runtime warnings in the app status bar, and classify raw resource validation and non-zero exec exits with neutral error messages.
