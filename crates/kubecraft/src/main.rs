@@ -200,12 +200,15 @@ fn ps_snapshot() -> Result<String, String> {
             }
         }
     }
+    // EOF proves ps finished writing; give status collection a fresh bounded window so a
+    // slow read cannot discard an already complete snapshot.
+    let wait_deadline = Instant::now() + Duration::from_millis(500);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= wait_deadline => {
                 kill_and_reap_ps(&mut child);
-                return Err("ps timed out".to_owned());
+                return Err("ps did not exit after closing stdout".to_owned());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {

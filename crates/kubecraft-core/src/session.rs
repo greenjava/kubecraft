@@ -362,9 +362,12 @@ fn wrap_exec_auth_with(
     let mut args = vec![
         "--internal-exec-auth-wrapper".to_owned(),
         timeout_secs.to_string(),
+        // Non-UTF-8 paths cannot be passed safely through command arguments; skip publishing
+        // warnings rather than writing to a lossy, unreadable path.
         warning_path
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+            .and_then(|path| path.to_str())
+            .unwrap_or_default()
+            .to_owned(),
         command,
     ];
     if let Some(original_args) = exec.args.take() {
