@@ -3542,6 +3542,7 @@ impl KubecraftApp {
             self.mcp_retry_updates.extend(updates);
         } else {
             self.mcp_save_generation = generation;
+            self.mcp_timed_out_generation = None;
             self.mcp_retry_updates.extend(updates);
             self.mcp_saving = true;
             self.mcp_save_started = Some(Instant::now());

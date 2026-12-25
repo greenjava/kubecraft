@@ -3,6 +3,7 @@ name = "kubecraft-mcp"
 description = "Model Context Protocol server exposing Kubecraft's Kubernetes read tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

@@ -3,6 +3,7 @@ name = "kubecraft-l10n"
 description = "Kubecraft's interface text: Fluent catalogs in locales/ and lookup in the chosen language"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
