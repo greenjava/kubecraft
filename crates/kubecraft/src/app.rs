@@ -5277,7 +5277,7 @@ impl Drop for KubecraftApp {
         let finished = self
             .mcp_save_done_rx
             .take()
-            .is_some_and(|rx| rx.recv_timeout(Duration::from_secs(1)).is_ok());
+            .is_some_and(|rx| rx.recv_timeout(Duration::from_millis(250)).is_ok());
         if let Some(handle) = self.mcp_save_thread.take()
             && finished
         {

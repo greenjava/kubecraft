@@ -323,18 +323,37 @@ impl KubecraftMcp {
             estimated = estimated.saturating_add(size);
             kept.push(item);
         }
-        let truncated = omitted > 0;
-        let output = json!({
-            "context": params.context,
-            "resource": def.plural,
-            "namespace": listed_namespace,
-            "count": kept.len(),
-            "items": kept,
-            "continue_token": if truncated { None } else { continue_token },
-            "truncated": truncated,
-            "omitted": omitted,
-        });
-        Ok(json_output(&output)?)
+        let mut truncated = omitted > 0;
+        let mut token = if truncated { None } else { continue_token };
+        loop {
+            let output = json!({
+                "context": params.context,
+                "resource": def.plural,
+                "namespace": listed_namespace,
+                "count": kept.len(),
+                "items": &kept,
+                "continue_token": &token,
+                "truncated": truncated,
+                "omitted": omitted,
+            });
+            let text = serde_json::to_string_pretty(&output)
+                .map_err(|error| format!("could not serialize the tool result: {error}"))?;
+            if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+                return Ok(text);
+            }
+            if !truncated {
+                truncated = true;
+                token = None;
+                continue;
+            }
+            if !kept.is_empty() {
+                kept.pop();
+                omitted = omitted.saturating_add(1);
+                token = None;
+                continue;
+            }
+            return Ok(json_output(&output)?);
+        }
     }
 
     #[tool(
