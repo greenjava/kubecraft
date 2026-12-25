@@ -404,6 +404,10 @@ type McpFingerprint = Option<u64>;
 
 /// Content hash used to detect external changes to `<config>/mcp.json`.
 fn policy_fingerprint_at(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > kubecraft_core::mcp::MAX_POLICY_BYTES {
+        return Some(meta.len() ^ u64::MAX);
+    }
     let bytes = std::fs::read(path).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
@@ -491,12 +495,7 @@ impl KubecraftApp {
         let mut expanded = HashSet::new();
         expanded.insert("workloads".to_owned());
         let initial_policy_path = kubecraft_core::mcp::policy_path().ok();
-        let (initial_policy, initial_fingerprint, initial_stable) =
-            load_mcp_policy_snapshot(initial_policy_path.as_deref());
-        let (mcp_policy, mcp_error, mcp_load_failed) = match initial_policy {
-            Ok(policy) => (policy, None, false),
-            Err(error) => (McpPolicy::default(), Some(error), true),
-        };
+        let mcp_policy = McpPolicy::default();
         let (mcp_save_tx, mcp_save_rx) = mpsc::channel::<McpWorkerCommand>();
         let (mcp_done_tx, mcp_done_rx) = mpsc::channel::<()>();
         let (mcp_save_tx, mcp_save_thread, mcp_worker_error) = {
@@ -506,8 +505,12 @@ impl KubecraftApp {
                 .name("mcp-policy-save".to_owned())
                 .spawn(move || {
                     let policy_path = initial_policy_path;
+                    let (initial, initial_fingerprint, initial_stable) =
+                        load_mcp_policy_snapshot(policy_path.as_deref());
                     let mut last_fingerprint = initial_fingerprint;
                     let mut needs_reload = !initial_stable;
+                    let _ = tx_events.send(WorkerEvent::McpPolicyReloaded(initial));
+                    repaint.request_repaint();
                     loop {
                         let command = match mcp_save_rx.recv_timeout(Duration::from_secs(2)) {
                             Ok(command) => Some(command),
@@ -586,7 +589,8 @@ impl KubecraftApp {
                 ),
             }
         };
-        let mcp_error = mcp_error.or(mcp_worker_error);
+        let mcp_error = mcp_worker_error;
+        let mcp_load_failed = mcp_error.is_some();
         let mut app = Self {
             runtime,
             runtime_error,
@@ -5747,11 +5751,11 @@ fn page_loadable(title_key: &'static str) -> bool {
 
 fn page_is_namespaced(page: Page) -> bool {
     match page {
+        Page::Welcome | Page::Overview | Page::AddCluster | Page::Mcp => false,
         Page::Resource("nav-pods") => true,
         Page::Resource("nav-releases") => true,
         Page::Resource("nav-charts") => false,
         Page::Resource(key) => resource_def(key).is_some_and(|def| def.namespaced),
-        _ => true,
     }
 }
 

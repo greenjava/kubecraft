@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use crate::error::CoreError;
 use crate::store::{KubeconfigStore, config_dir};
 
 const FILE_NAME: &str = "mcp.json";
+/// Upper bound on the policy file size read from disk.
+pub const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 
 /// How much access the MCP server grants to a kubeconfig context.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,13 +156,25 @@ pub fn load_policy() -> Result<McpPolicy, CoreError> {
 
 /// Loads a policy file; a missing file means every context is disabled.
 pub fn load_policy_from(path: &Path) -> Result<McpPolicy, CoreError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(McpPolicy::default()),
         Err(error) => {
             return Err(CoreError::Store(format!("{}: {error}", path.display())));
         }
     };
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return Err(CoreError::Store(format!(
+            "{}: policy file exceeds {MAX_POLICY_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
     let mut policy: McpPolicy = serde_json::from_str(&text)
         .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
     policy.normalize()?;
@@ -694,6 +708,14 @@ mod tests {
             r#"{"contexts":{"prod":{"mode":"read-only","namespaces":["Upper"]}}}"#,
         )
         .expect("write");
+        assert!(load_policy_from(&path).is_err());
+    }
+
+    #[test]
+    fn oversized_policy_file_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp.json");
+        fs::write(&path, vec![b' '; (MAX_POLICY_BYTES as usize) + 1]).expect("write");
         assert!(load_policy_from(&path).is_err());
     }
 
