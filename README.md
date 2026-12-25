@@ -89,8 +89,19 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   `kubectl auth can-i create pods --subresource=exec -n <namespace>`.
 - **Live watch**: while viewing pods, the overview, or a built-in resource page, Kubernetes
   watch streams keep the table updated in real time and reconnect automatically.
-- **Metrics**: the cluster overview queries metrics-server (`metrics.k8s.io/v1beta1`) every
-  five seconds and draws CPU and memory sparklines plus the top pods by CPU and memory.
+- **Metrics**: the cluster overview and open node/pod detail graphs query metrics-server
+  (`metrics.k8s.io/v1beta1`) every five seconds and draw Freelens-style CPU, memory and pod
+  graphs over 5 minutes, 15 minutes or 1 hour, with usage, requests, limits, allocatable
+  capacity and capacity legends and cluster CPU/memory/pods donut gauges. History is kept
+  in memory for the current context only (switching contexts clears it), capped to 64 node
+  and 200 pod series, preferring the selected resource and already tracked active series.
+  Requests and limits still display when metrics-server is unavailable if pod list
+  permission is available, and capacity/allocatable with node list permission. Cluster
+  and node limit lines are only shown when every active pod in scope declares a finite
+  limit for that resource; otherwise the limit line is omitted. Cluster CPU/memory usage
+  requires a NodeMetrics sample for every node in the Nodes list, with missing samples
+  surfaced as a warning; disk, network and filesystem graphs are omitted because
+  metrics-server does not expose them.
 - **Admission pages**: Mutating/Validating Webhook Configs and Mutating/Validating
   Admission Policies and their Bindings are listed with webhook counts, failure policy,
   reinvocation policy, validations count and validation actions, with details and YAML.
