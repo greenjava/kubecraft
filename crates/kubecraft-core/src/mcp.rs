@@ -268,7 +268,21 @@ fn rename_over(temp: &Path, path: &Path) -> std::io::Result<()> {
             if !path.exists() {
                 return Err(error);
             }
-            let backup = path.with_extension(format!("bak-{}", std::process::id()));
+            let backup = (0..1000_u32)
+                .map(|attempt| {
+                    path.with_extension(if attempt == 0 {
+                        format!("bak-{}", std::process::id())
+                    } else {
+                        format!("bak-{}-{attempt}", std::process::id())
+                    })
+                })
+                .find(|candidate| !candidate.exists())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "could not choose a policy backup path",
+                    )
+                })?;
             fs::rename(path, &backup)?;
             match fs::rename(temp, path) {
                 Ok(()) => {

@@ -5168,6 +5168,9 @@ impl eframe::App for KubecraftApp {
             // On failure keep the window open so the user sees the error and can
             // retry or reset the pending policy changes.
         }
+        if self.mcp_saving {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         if let Some(refresh) = self.action_refresh.take() {
             match refresh {
                 ActionRefresh::Pods => self.start_load(ui.ctx()),

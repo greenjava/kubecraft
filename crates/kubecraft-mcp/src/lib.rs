@@ -341,14 +341,10 @@ impl KubecraftMcp {
             if text.len() <= MAX_TOOL_OUTPUT_BYTES {
                 return Ok(text);
             }
-            if !truncated {
-                truncated = true;
-                token = None;
-                continue;
-            }
             if !kept.is_empty() {
                 kept.pop();
                 omitted = omitted.saturating_add(1);
+                truncated = true;
                 token = None;
                 continue;
             }
