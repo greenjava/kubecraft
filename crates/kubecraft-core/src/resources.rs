@@ -784,13 +784,13 @@ pub async fn list_raw_resources(
     let list = api
         .list(&query.to_list_params())
         .await
-        .map_err(|error| CoreError::Api(error.to_string()))?;
+        .map_err(CoreError::from_kube)?;
     let mut items = Vec::with_capacity(list.items.len());
     for object in list.items {
-        items.push(
-            serde_json::to_value(object)
-                .map_err(|error| CoreError::Api(format!("invalid resource object: {error}")))?,
-        );
+        items
+            .push(serde_json::to_value(object).map_err(|error| {
+                CoreError::Invalid(format!("invalid resource object: {error}"))
+            })?);
     }
     Ok(RawResourcePage {
         items,
@@ -806,18 +806,15 @@ pub async fn get_raw_resource(
     name: &str,
 ) -> Result<Value, CoreError> {
     if def.namespaced && namespace.is_none() {
-        return Err(CoreError::Api(format!(
+        return Err(CoreError::Invalid(format!(
             "a namespace is required to get a {}",
             def.plural
         )));
     }
     let api = raw_api(client, def, namespace)?;
-    let object = api
-        .get(name)
-        .await
-        .map_err(|error| CoreError::Api(error.to_string()))?;
+    let object = api.get(name).await.map_err(CoreError::from_kube)?;
     serde_json::to_value(object)
-        .map_err(|error| CoreError::Api(format!("invalid resource object: {error}")))
+        .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}")))
 }
 
 fn raw_api(
@@ -826,7 +823,7 @@ fn raw_api(
     namespace: Option<&str>,
 ) -> Result<Api<DynamicObject>, CoreError> {
     if !def.namespaced && namespace.is_some() {
-        return Err(CoreError::Api(format!(
+        return Err(CoreError::Invalid(format!(
             "{} is cluster-scoped and does not take a namespace",
             def.plural
         )));

@@ -77,13 +77,44 @@ fn build_client(mut kubeconfig: Kubeconfig, context: &str) -> Result<Client, Cor
 /// Wraps an exec auth plugin command with kubecraft's bounded-timeout helper mode so a hung
 /// plugin cannot hold a blocking client-construction slot indefinitely.
 fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
-    let Ok(executable) = std::env::current_exe() else {
+    let has_exec_plugin = kubeconfig
+        .contexts
+        .iter()
+        .find(|entry| entry.name == context)
+        .and_then(|entry| entry.context.as_ref())
+        .and_then(|context_entry| context_entry.user.as_deref())
+        .and_then(|user| {
+            kubeconfig
+                .auth_infos
+                .iter()
+                .find(|entry| entry.name == user)
+        })
+        .and_then(|entry| entry.auth_info.as_ref())
+        .and_then(|auth_info| auth_info.exec.as_ref())
+        .is_some();
+    if !has_exec_plugin {
         return;
+    }
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => {
+            eprintln!(
+                "kubecraft: exec-auth timeout wrapper disabled (cannot resolve current executable: {error})"
+            );
+            return;
+        }
     };
     if executable.file_stem().and_then(|stem| stem.to_str()) != Some("kubecraft") {
+        eprintln!(
+            "kubecraft: exec-auth timeout wrapper disabled for binary `{}`; plugins run without a timeout",
+            executable.display()
+        );
         return;
     }
     let Some(wrapper) = executable.to_str() else {
+        eprintln!(
+            "kubecraft: exec-auth timeout wrapper disabled (non-UTF-8 executable path); plugins run without a timeout"
+        );
         return;
     };
     wrap_exec_auth_with(kubeconfig, context, wrapper, EXEC_AUTH_TIMEOUT_SECS);

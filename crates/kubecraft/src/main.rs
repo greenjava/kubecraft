@@ -120,6 +120,32 @@ fn run_mcp_command(args: &[String]) -> i32 {
     }
 }
 
+fn terminate_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        // The plugin was started in its own process group (process_group(0)), so a
+        // negative pid reaches the plugin and any helpers that inherited its stdio pipes.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_exec_auth_wrapper(args: &[String]) -> i32 {
     let Some(timeout_secs) = args.first().and_then(|value| value.parse::<u64>().ok()) else {
         eprintln!("invalid internal exec-auth wrapper arguments");
@@ -135,6 +161,11 @@ fn run_exec_auth_wrapper(args: &[String]) -> i32 {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -149,14 +180,12 @@ fn run_exec_auth_wrapper(args: &[String]) -> i32 {
             Ok(None) => {}
             Err(error) => {
                 eprintln!("failed to wait for exec-auth plugin `{program}`: {error}");
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_tree(&mut child);
                 return 1;
             }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_tree(&mut child);
             eprintln!("exec-auth plugin `{program}` timed out after {timeout_secs}s");
             return 1;
         }
@@ -237,18 +266,18 @@ mod tests {
     }
 
     #[test]
-    fn exec_auth_wrapper_stops_hung_plugins() {
+    fn exec_auth_wrapper_stops_hung_plugin_process_tree() {
         #[cfg(unix)]
         {
             let started = Instant::now();
             let status = run_exec_auth_wrapper(&[
-                "0".to_owned(),
+                "1".to_owned(),
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "sleep 5".to_owned(),
+                "sleep 5 & wait".to_owned(),
             ]);
             assert_ne!(status, 0);
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < Duration::from_secs(3));
         }
     }
 }

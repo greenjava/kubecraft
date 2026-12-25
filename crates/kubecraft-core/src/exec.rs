@@ -127,7 +127,7 @@ pub async fn exec_once(
                 .filter(|message| !message.trim().is_empty())
                 .or(status.reason)
                 .unwrap_or_else(|| "command failed".to_owned());
-            return Err(CoreError::Api(format!("exec failed: {message}")));
+            return Err(CoreError::Invalid(format!("exec failed: {message}")));
         }
         let mut text = String::from_utf8_lossy(&stdout).into_owned();
         let stderr = String::from_utf8_lossy(&stderr);
