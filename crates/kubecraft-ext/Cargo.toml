@@ -3,6 +3,7 @@ name = "kubecraft-ext"
 description = "Kubecraft extension manifest contract and WebAssembly extension interface"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

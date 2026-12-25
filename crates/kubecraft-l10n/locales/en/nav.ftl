@@ -57,3 +57,4 @@ nav-mutatingadmissionpolicybindings = Mutating Admission Policy Bindings
 nav-validatingadmissionpolicies = Validating Admission Policies
 nav-validatingadmissionpolicybindings = Validating Admission Policy Bindings
 nav-extensions = Extensions
+nav-mcp = MCP

@@ -1,0 +1,1 @@
+Add a read-only Model Context Protocol server over stdio (`kubecraft mcp --stdio`) with an MCP page in the app to enable contexts per policy bound to their server URL, filter allowed namespaces for namespaced resources/logs/metrics (cluster-scoped kinds remain readable), redact Secret `data`/`stringData` values and last-applied annotations, and cap response sizes.

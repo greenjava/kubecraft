@@ -11,6 +11,7 @@ feature can be tested and automated without a window.
 | `kubecraft` | egui/eframe application: window, theme, context browser, resource views, worker bridge. |
 | `kubecraft-l10n` | Fluent message catalogs and lookup. English in `locales/en` is the source language. |
 | `kubecraft-ext` | Extension manifest types and validation, and the component-model WIT contract for extensions. |
+| `kubecraft-mcp` | Read-only Model Context Protocol server over stdio, gated by the shared MCP policy. |
 
 ## UI layout
 
@@ -82,6 +83,22 @@ or one-shot exec output through the selected context source, caches results in
 `HostAccess` and re-renders the command (up to three rounds). The ABI, limits and JSON
 schemas are documented in `docs/EXTENSIONS.md`; the WIT file remains the long-term
 component-model contract.
+
+## MCP server
+
+`kubecraft mcp --stdio` runs the `kubecraft-mcp` crate: an rmcp stdio server exposing
+read-only tools (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`,
+`list_pod_metrics`) backed by `kubecraft-core`. The app's MCP page edits
+`<config>/mcp.json` (per-context `disabled`/`read-only` and an optional namespace
+allowlist, applied explicitly from the page and saved off the UI thread), authored in
+`kubecraft-core::mcp`; the server re-reads it on every call so changes apply after a
+successful save without restarting clients, and the app reloads external file edits.
+Contexts are discovered from the main kubeconfig (`--kubeconfig` on the mcp subcommand, or
+`$KUBECONFIG`/default) and the app's kubeconfig store, deduplicated main-first, and requests
+go through `kubecraft-core::session` on Tokio. Secret data/stringData values and the
+last-applied annotation are redacted by requested resource kind, namespace-scoped reads
+only issue requests for allowed namespaces, and responses are capped at 256 KiB (JSON
+results use a valid truncation envelope). See `docs/MCP.md`.
 
 ## Non-goals
 

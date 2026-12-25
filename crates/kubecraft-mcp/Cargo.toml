@@ -1,0 +1,15 @@
+[package]
+name = "kubecraft-mcp"
+description = "Model Context Protocol server exposing Kubecraft's Kubernetes read tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kubecraft-core = { path = "../kubecraft-core" }
+rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

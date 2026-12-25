@@ -1,6 +1,6 @@
 //! Kubeconfig inventory: the contexts a user can choose from, with their cluster target.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use kube::config::{Kubeconfig, NamedCluster};
@@ -24,6 +24,8 @@ pub struct ContextInfo {
 pub struct Inventory {
     pub contexts: Vec<ContextInfo>,
     pub current_context: Option<String>,
+    /// Duplicate context or cluster names found in the kubeconfig, if any.
+    pub ambiguous: Vec<String>,
 }
 
 impl Inventory {
@@ -54,7 +56,107 @@ pub fn load_inventory_from(path: &Path) -> Result<Inventory, CoreError> {
     Ok(inventory_from(kubeconfig))
 }
 
+fn sanitize_server_url(server: &str) -> Option<String> {
+    let without_query = &server[..server.find(['?', '#']).unwrap_or(server.len())];
+    let Some(scheme_end) = without_query.find("://") else {
+        if without_query.contains('@') || !looks_like_host_port(without_query) {
+            return None;
+        }
+        return Some(without_query.to_owned());
+    };
+    if without_query[..scheme_end].contains('@') {
+        return None;
+    }
+    let authority_start = scheme_end + 3;
+    let rest = &without_query[authority_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path = &rest[authority_end..];
+    let host = if let Some(at) = authority.rfind('@') {
+        &authority[at + 1..]
+    } else {
+        if path.contains('@') && !looks_like_host_port(authority) {
+            return None;
+        }
+        authority
+    };
+    if host.is_empty() || !looks_like_host_port(host) {
+        return None;
+    }
+    Some(format!(
+        "{}://{}{}",
+        &without_query[..scheme_end],
+        host,
+        path
+    ))
+}
+
+fn looks_like_host_port(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return false;
+        };
+        let rest = &bracketed[end + 1..];
+        return rest.is_empty()
+            || rest.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+            });
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+}
+
+/// Returns the sanitized server URL for `context` from an already-read kubeconfig snapshot.
+pub fn context_server(kubeconfig: &Kubeconfig, context: &str) -> Result<Option<String>, CoreError> {
+    let inventory = inventory_from(kubeconfig.clone());
+    if !inventory.ambiguous.is_empty() {
+        return Err(CoreError::Contexts(inventory.ambiguous.join(" · ")));
+    }
+    Ok(inventory
+        .contexts
+        .into_iter()
+        .find(|info| info.name == context)
+        .and_then(|info| info.server))
+}
+
 fn inventory_from(kubeconfig: Kubeconfig) -> Inventory {
+    let mut cluster_names = HashSet::new();
+    let mut duplicate_clusters = BTreeSet::new();
+    for named in &kubeconfig.clusters {
+        if !cluster_names.insert(named.name.clone()) {
+            duplicate_clusters.insert(named.name.clone());
+        }
+    }
+    let mut context_names = HashSet::new();
+    let mut duplicate_contexts = BTreeSet::new();
+    for named in &kubeconfig.contexts {
+        if !context_names.insert(named.name.clone()) {
+            duplicate_contexts.insert(named.name.clone());
+        }
+    }
+    let mut ambiguous: Vec<String> = duplicate_clusters
+        .into_iter()
+        .map(|name| format!("duplicate cluster name `{name}`"))
+        .collect();
+    ambiguous.extend(
+        duplicate_contexts
+            .into_iter()
+            .map(|name| format!("duplicate context name `{name}`")),
+    );
     let servers: HashMap<String, Option<String>> = kubeconfig
         .clusters
         .into_iter()
@@ -68,7 +170,11 @@ fn inventory_from(kubeconfig: Kubeconfig) -> Inventory {
         .into_iter()
         .filter_map(|named| {
             let context = named.context?;
-            let server = servers.get(&context.cluster).cloned().flatten();
+            let server = servers
+                .get(&context.cluster)
+                .cloned()
+                .flatten()
+                .and_then(|server| sanitize_server_url(&server));
             Some(ContextInfo {
                 is_current: current.as_deref() == Some(named.name.as_str()),
                 name: named.name,
@@ -82,6 +188,7 @@ fn inventory_from(kubeconfig: Kubeconfig) -> Inventory {
     Inventory {
         contexts,
         current_context: current,
+        ambiguous,
     }
 }
 
@@ -141,5 +248,77 @@ users:
         let inventory = inventory_from_yaml(KUBECONFIG).expect("fixture parses");
         assert_eq!(inventory.contexts.len(), 2);
         assert!(inventory_from_yaml("clusters: [unterminated").is_err());
+    }
+
+    #[test]
+    fn server_userinfo_and_query_are_not_exposed() {
+        assert_eq!(
+            sanitize_server_url("https://user:token@prod.example.test:6443/path"),
+            Some("https://prod.example.test:6443/path".to_owned())
+        );
+        assert_eq!(
+            sanitize_server_url("https://prod.example.test:6443/path?token=secret#frag"),
+            Some("https://prod.example.test:6443/path".to_owned())
+        );
+        assert_eq!(
+            sanitize_server_url("https://host:6443/prefix/@tenant"),
+            Some("https://host:6443/prefix/@tenant".to_owned())
+        );
+        assert_eq!(
+            sanitize_server_url("https://host:6443?token=a@b"),
+            Some("https://host:6443".to_owned())
+        );
+        assert_eq!(sanitize_server_url("https://user:pa/ss@host:6443"), None);
+        assert_eq!(sanitize_server_url("user@host:6443"), None);
+        assert_eq!(sanitize_server_url("user:password@host/path://x"), None);
+        assert_eq!(
+            sanitize_server_url("api.example.com:6443?token=secret#frag"),
+            Some("api.example.com:6443".to_owned())
+        );
+        assert_eq!(sanitize_server_url("not a url"), None);
+        assert_eq!(sanitize_server_url("/path"), None);
+        assert_eq!(
+            sanitize_server_url("https://prod.example.test:6443"),
+            Some("https://prod.example.test:6443".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_context_and_cluster_names_are_reported() {
+        let yaml = r#"
+apiVersion: v1
+kind: Config
+clusters:
+  - name: shared
+    cluster:
+      server: https://a.example.test:6443
+  - name: shared
+    cluster:
+      server: https://b.example.test:6443
+contexts:
+  - name: prod
+    context:
+      cluster: shared
+      user: u
+  - name: prod
+    context:
+      cluster: shared
+      user: u
+users: []
+"#;
+        let inventory = inventory_from_yaml(yaml).expect("fixture parses");
+        assert_eq!(inventory.ambiguous.len(), 2);
+        assert!(
+            inventory
+                .ambiguous
+                .iter()
+                .any(|item| item.contains("cluster"))
+        );
+        assert!(
+            inventory
+                .ambiguous
+                .iter()
+                .any(|item| item.contains("context"))
+        );
     }
 }
