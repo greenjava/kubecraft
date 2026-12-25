@@ -121,18 +121,19 @@ fn run_mcp_command(args: &[String]) -> i32 {
 }
 
 #[cfg(unix)]
-fn descendant_pids(root: u32) -> Vec<u32> {
-    let output = match std::process::Command::new("ps")
+fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
+    let output = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    {
-        Ok(output) => output,
-        Err(_) => return Vec::new(),
-    };
+        .map_err(|error| format!("could not run ps: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("ps exited with {}", output.status));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut parsed = 0usize;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
@@ -141,7 +142,11 @@ fn descendant_pids(root: u32) -> Vec<u32> {
         let Some(ppid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
             continue;
         };
+        parsed += 1;
         children.entry(ppid).or_default().push(pid);
+    }
+    if parsed == 0 && !text.trim().is_empty() {
+        return Err("ps output did not contain pid/ppid pairs".to_owned());
     }
     let mut descendants = Vec::new();
     let mut stack = vec![root];
@@ -153,22 +158,42 @@ fn descendant_pids(root: u32) -> Vec<u32> {
             }
         }
     }
-    descendants
+    Ok(descendants)
 }
 
 fn terminate_process_tree(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     let pid = child.id();
     #[cfg(unix)]
     {
         // Keep the plugin in the foreground terminal process group so interactive
         // exec-auth prompts and SIGINT still work, and terminate descendants explicitly.
-        for descendant in descendant_pids(pid).into_iter().rev() {
-            // SAFETY: plain libc::kill syscall with a positive pid and SIGKILL.
-            unsafe {
-                libc::kill(descendant as i32, libc::SIGKILL);
+        for _ in 0..4 {
+            match descendant_pids(pid) {
+                Ok(descendants) => {
+                    if descendants.is_empty() {
+                        break;
+                    }
+                    for descendant in descendants.into_iter().rev() {
+                        if descendant > 0 && descendant <= i32::MAX as u32 {
+                            // SAFETY: plain libc::kill syscall with a positive pid and SIGKILL.
+                            unsafe {
+                                libc::kill(descendant as i32, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "kubecraft: could not enumerate exec-auth plugin descendants ({error}); killing the direct child only"
+                    );
+                    break;
+                }
             }
         }
-        if pid <= i32::MAX as u32 {
+        if pid > 0 && pid <= i32::MAX as u32 {
             // SAFETY: plain libc::kill syscall for the direct child.
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
