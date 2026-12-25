@@ -10,15 +10,20 @@ use crate::pods::{PodRow, list_pods};
 
 /// Builds a client for `context` from `KUBECONFIG` (or the default kubeconfig).
 pub async fn connect(context: &str) -> Result<Client, CoreError> {
-    let kubeconfig =
-        Kubeconfig::read().map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+    let kubeconfig = tokio::task::spawn_blocking(Kubeconfig::read)
+        .await
+        .map_err(|error| CoreError::Connect(format!("kubeconfig task failed: {error}")))?
+        .map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
     connect_with(kubeconfig, context).await
 }
 
 /// Builds a client for `context` from an explicit kubeconfig path.
 pub async fn connect_from(path: &Path, context: &str) -> Result<Client, CoreError> {
-    let kubeconfig =
-        Kubeconfig::read_from(path).map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+    let path = path.to_path_buf();
+    let kubeconfig = tokio::task::spawn_blocking(move || Kubeconfig::read_from(&path))
+        .await
+        .map_err(|error| CoreError::Connect(format!("kubeconfig task failed: {error}")))?
+        .map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
     connect_with(kubeconfig, context).await
 }
 
@@ -31,6 +36,35 @@ async fn connect_with(kubeconfig: Kubeconfig, context: &str) -> Result<Client, C
         .await
         .map_err(|error| CoreError::Connect(error.to_string()))?;
     Client::try_from(config).map_err(|error| CoreError::Connect(error.to_string()))
+}
+
+/// Connects to `context` after verifying that the same kubeconfig snapshot still binds
+/// `expected_server` to it, preventing a file replacement race between discovery and connect.
+pub async fn connect_verified(
+    context: &str,
+    kubeconfig_path: Option<&Path>,
+    expected_server: Option<&str>,
+) -> Result<Client, CoreError> {
+    let path = kubeconfig_path.map(Path::to_path_buf);
+    let context_name = context.to_owned();
+    let expected = expected_server.map(str::to_owned);
+    let kubeconfig = tokio::task::spawn_blocking(move || -> Result<Kubeconfig, CoreError> {
+        let kubeconfig = match &path {
+            Some(path) => Kubeconfig::read_from(path),
+            None => Kubeconfig::read(),
+        }
+        .map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+        let server = crate::config::context_server(&kubeconfig, &context_name)?;
+        if server.as_deref() != expected.as_deref() {
+            return Err(CoreError::Connect(format!(
+                "context `{context_name}` server changed between discovery and connect; refusing access"
+            )));
+        }
+        Ok(kubeconfig)
+    })
+    .await
+    .map_err(|error| CoreError::Connect(format!("kubeconfig task failed: {error}")))??;
+    connect_with(kubeconfig, context).await
 }
 
 /// Connects to `context` and lists pods in every namespace.

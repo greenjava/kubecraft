@@ -8,6 +8,8 @@ pub enum Page {
     Welcome,
     Overview,
     AddCluster,
+    /// Access policy page of the Model Context Protocol server.
+    Mcp,
     /// A resource view; the value is the localization key of the page title.
     Resource(&'static str),
 }
@@ -183,6 +185,13 @@ pub fn sections() -> Vec<NavSection> {
             page: Some(Page::Resource("nav-extensions")),
             children: Vec::new(),
         },
+        NavSection {
+            id: "mcp",
+            title_key: "nav-mcp",
+            icon: ph::PLUGS,
+            page: Some(Page::Mcp),
+            children: Vec::new(),
+        },
     ]
 }
 
@@ -190,6 +199,7 @@ pub fn sections() -> Vec<NavSection> {
 pub fn section_for_page(page: Page) -> Option<&'static str> {
     match page {
         Page::Overview => Some("cluster"),
+        Page::Mcp => Some("mcp"),
         Page::Resource(key) => match key {
             "nav-pods"
             | "nav-workloads-overview"

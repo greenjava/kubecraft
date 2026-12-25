@@ -726,6 +726,130 @@ pub async fn list_resources(client: Client, def: ResourceDef) -> Result<Resource
     })
 }
 
+/// Raw JSON snapshot of one paginated resource listing, for the MCP server.
+#[derive(Clone, Debug)]
+pub struct RawResourcePage {
+    pub items: Vec<Value>,
+    pub continue_token: Option<String>,
+}
+
+/// Filters applied to a raw resource listing.
+#[derive(Clone, Debug, Default)]
+pub struct RawListQuery {
+    pub label_selector: Option<String>,
+    pub field_selector: Option<String>,
+    pub limit: Option<u32>,
+    pub continue_token: Option<String>,
+}
+
+impl RawListQuery {
+    fn to_list_params(&self) -> ListParams {
+        let mut params = ListParams::default();
+        if let Some(selector) = self
+            .label_selector
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            params = params.labels(selector);
+        }
+        if let Some(selector) = self
+            .field_selector
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            params = params.fields(selector);
+        }
+        if let Some(limit) = self.limit {
+            params = params.limit(limit);
+        }
+        if let Some(token) = self
+            .continue_token
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            params = params.continue_token(token);
+        }
+        params
+    }
+}
+
+/// Lists a resource kind as raw JSON objects with optional namespace, selectors and paging.
+pub async fn list_raw_resources(
+    client: Client,
+    def: ResourceDef,
+    namespace: Option<&str>,
+    query: &RawListQuery,
+) -> Result<RawResourcePage, CoreError> {
+    let api = raw_api(client, def, namespace)?;
+    let list = api
+        .list(&query.to_list_params())
+        .await
+        .map_err(|error| CoreError::Api(error.to_string()))?;
+    let mut items = Vec::with_capacity(list.items.len());
+    for object in list.items {
+        items.push(
+            serde_json::to_value(object)
+                .map_err(|error| CoreError::Api(format!("invalid resource object: {error}")))?,
+        );
+    }
+    Ok(RawResourcePage {
+        items,
+        continue_token: list.metadata.continue_.filter(|token| !token.is_empty()),
+    })
+}
+
+/// Fetches one resource as a raw JSON object.
+pub async fn get_raw_resource(
+    client: Client,
+    def: ResourceDef,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<Value, CoreError> {
+    if def.namespaced && namespace.is_none() {
+        return Err(CoreError::Api(format!(
+            "a namespace is required to get a {}",
+            def.plural
+        )));
+    }
+    let api = raw_api(client, def, namespace)?;
+    let object = api
+        .get(name)
+        .await
+        .map_err(|error| CoreError::Api(error.to_string()))?;
+    serde_json::to_value(object)
+        .map_err(|error| CoreError::Api(format!("invalid resource object: {error}")))
+}
+
+fn raw_api(
+    client: Client,
+    def: ResourceDef,
+    namespace: Option<&str>,
+) -> Result<Api<DynamicObject>, CoreError> {
+    if !def.namespaced && namespace.is_some() {
+        return Err(CoreError::Api(format!(
+            "{} is cluster-scoped and does not take a namespace",
+            def.plural
+        )));
+    }
+    let api_resource = ApiResource {
+        group: def.group.to_owned(),
+        version: def.version.to_owned(),
+        api_version: def.api_version.to_owned(),
+        kind: def.kind.to_owned(),
+        plural: def.plural.to_owned(),
+    };
+    let scope = if def.namespaced {
+        Scope::Namespaced
+    } else {
+        Scope::Cluster
+    };
+    let api: Api<DynamicObject> = Api::dynamic(client, &api_resource, &scope);
+    Ok(match (def.namespaced, namespace) {
+        (true, Some(namespace)) => api.constrain(namespace),
+        _ => api,
+    })
+}
+
 /// Converts a dynamic Kubernetes object into a table row for `def`.
 pub fn row_from_object(def: &ResourceDef, object: DynamicObject) -> ResourceRow {
     resource_row(def, object)

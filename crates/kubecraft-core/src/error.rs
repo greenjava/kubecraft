@@ -11,6 +11,8 @@ pub enum CoreError {
     Api(String),
     /// A custom kubeconfig could not be stored or listed.
     Store(String),
+    /// One or more kubeconfig files could not be read while discovering MCP contexts.
+    Contexts(String),
     /// A Helm command failed or helm is not installed.
     Helm(String),
 }
@@ -22,6 +24,7 @@ impl fmt::Display for CoreError {
             Self::Connect(message) => write!(f, "connection: {message}"),
             Self::Api(message) => write!(f, "Kubernetes API: {message}"),
             Self::Store(message) => write!(f, "kubeconfig store: {message}"),
+            Self::Contexts(message) => write!(f, "context discovery: {message}"),
             Self::Helm(message) => write!(f, "Helm: {message}"),
         }
     }

@@ -58,6 +58,17 @@ pub async fn fetch_pod_logs_from_tail(
     pod_logs(client, namespace, name, container, tail_lines).await
 }
 
+/// Fetches pod logs using an already-built client.
+pub async fn fetch_pod_logs_with_client(
+    client: Client,
+    namespace: &str,
+    name: &str,
+    container: Option<&str>,
+    tail_lines: Option<i64>,
+) -> Result<String, CoreError> {
+    pod_logs(client, namespace, name, container, tail_lines).await
+}
+
 async fn pod_logs(
     client: Client,
     namespace: &str,

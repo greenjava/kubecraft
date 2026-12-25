@@ -4,12 +4,14 @@ members = [
   "crates/kubecraft-core",
   "crates/kubecraft-ext",
   "crates/kubecraft-l10n",
+  "crates/kubecraft-mcp",
 ]
 default-members = [
   "crates/kubecraft",
   "crates/kubecraft-core",
   "crates/kubecraft-ext",
   "crates/kubecraft-l10n",
+  "crates/kubecraft-mcp",
 ]
 resolver = "2"
 

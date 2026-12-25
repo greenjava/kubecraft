@@ -108,6 +108,7 @@ mod tests {
         assert!(set_language("en"));
         assert_eq!(text("app-title"), "Kubecraft");
         assert_ne!(text("contexts-heading"), "contexts-heading");
+        assert_eq!(text("mcp-title"), "MCP server");
     }
 
     #[test]
