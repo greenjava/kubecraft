@@ -120,9 +120,27 @@ fn run_mcp_command(args: &[String]) -> i32 {
     }
 }
 
+const MAX_PS_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DESCENDANTS: usize = 4096;
+
+#[cfg(unix)]
+fn kill_and_reap_ps(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn ps_snapshot() -> Result<String, String> {
-    const MAX_PS_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
     let mut child = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
         .stdin(Stdio::null())
@@ -130,51 +148,72 @@ fn ps_snapshot() -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("could not run ps: {error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ps stdout was not captured".to_owned())?;
-    let reader = std::thread::Builder::new()
-        .name("ps-snapshot-reader".to_owned())
-        .spawn(move || {
-            use std::io::Read;
-            let mut output = Vec::new();
-            stdout
-                .take(MAX_PS_OUTPUT_BYTES + 1)
-                .read_to_end(&mut output)
-                .map_err(|error| format!("could not read ps output: {error}"))?;
-            if output.len() as u64 > MAX_PS_OUTPUT_BYTES {
-                return Err(format!("ps output exceeded {MAX_PS_OUTPUT_BYTES} bytes"));
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            kill_and_reap_ps(&mut child);
+            return Err("ps stdout was not captured".to_owned());
+        }
+    };
+    let fd = stdout.as_raw_fd();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut output = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_and_reap_ps(&mut child);
+            return Err("ps timed out".to_owned());
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll on a single valid pipe fd with a stack pollfd.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-            Ok(output)
-        })
-        .map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            format!("could not start ps output reader: {error}")
-        })?;
-    let deadline = Instant::now() + Duration::from_millis(300);
+            kill_and_reap_ps(&mut child);
+            return Err(format!("could not poll ps output: {error}"));
+        }
+        if ready == 0 {
+            continue;
+        }
+        let mut buffer = [0u8; 8192];
+        match stdout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                output.extend_from_slice(&buffer[..count]);
+                if output.len() as u64 > MAX_PS_OUTPUT_BYTES {
+                    kill_and_reap_ps(&mut child);
+                    return Err(format!("ps output exceeded {MAX_PS_OUTPUT_BYTES} bytes"));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                kill_and_reap_ps(&mut child);
+                return Err(format!("could not read ps output: {error}"));
+            }
+        }
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
+                kill_and_reap_ps(&mut child);
                 return Err("ps timed out".to_owned());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
+                kill_and_reap_ps(&mut child);
                 return Err(format!("could not wait for ps: {error}"));
             }
         }
     };
-    let output = reader
-        .join()
-        .map_err(|_| "ps output reader panicked".to_owned())??;
     if !status.success() {
         return Err(format!("ps exited with {status}"));
     }
@@ -182,9 +221,7 @@ fn ps_snapshot() -> Result<String, String> {
 }
 
 #[cfg(unix)]
-fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
-    const MAX_DESCENDANTS: usize = 4096;
-    let text = ps_snapshot()?;
+fn parse_descendant_pids(root: u32, text: &str) -> Result<Vec<u32>, (Vec<u32>, String)> {
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let mut parsed = 0usize;
     for line in text.lines() {
@@ -199,7 +236,10 @@ fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
         children.entry(ppid).or_default().push(pid);
     }
     if parsed == 0 && !text.trim().is_empty() {
-        return Err("ps output did not contain pid/ppid pairs".to_owned());
+        return Err((
+            Vec::new(),
+            "ps output did not contain pid/ppid pairs".to_owned(),
+        ));
     }
     let mut descendants = Vec::new();
     let mut visited = std::collections::HashSet::from([root]);
@@ -211,8 +251,9 @@ fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
                     continue;
                 }
                 if descendants.len() >= MAX_DESCENDANTS {
-                    return Err(format!(
-                        "ps reported more than {MAX_DESCENDANTS} descendants"
+                    return Err((
+                        descendants,
+                        format!("ps reported more than {MAX_DESCENDANTS} descendants"),
                     ));
                 }
                 descendants.push(*kid);
@@ -221,6 +262,12 @@ fn descendant_pids(root: u32) -> Result<Vec<u32>, String> {
         }
     }
     Ok(descendants)
+}
+
+#[cfg(unix)]
+fn descendant_pids(root: u32) -> Result<Vec<u32>, (Vec<u32>, String)> {
+    let text = ps_snapshot().map_err(|error| (Vec::new(), error))?;
+    parse_descendant_pids(root, &text)
 }
 
 fn record_tree_cleanup_warning(warning_path: &str, detail: String) {
@@ -273,7 +320,15 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                     );
                 }
             }
-            Err(error) => {
+            Err((partial, error)) => {
+                for descendant in partial {
+                    signal_process(
+                        descendant,
+                        libc::SIGKILL,
+                        "descendant",
+                        &mut cleanup_warning,
+                    );
+                }
                 if cleanup_warning.is_none() {
                     cleanup_warning = Some(error);
                 }
@@ -320,11 +375,6 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
             Err(error) => {
                 cleanup_warning = Some(format!("could not start taskkill: {error}"));
             }
-        }
-        // If the plugin exited concurrently before taskkill completed, a non-zero taskkill
-        // status is expected and cleanup is not degraded.
-        if cleanup_warning.is_some() && matches!(child.try_wait(), Ok(Some(_))) {
-            cleanup_warning = None;
         }
     }
     let _ = child.kill();
@@ -463,7 +513,17 @@ mod tests {
         #[cfg(unix)]
         {
             if descendant_pids(std::process::id()).is_err() {
-                eprintln!("skipping process-tree assertion because ps is unavailable");
+                eprintln!("ps unavailable; verifying wrapper timeout without tree assertion");
+                let started = Instant::now();
+                let status = run_exec_auth_wrapper(&[
+                    "1".to_owned(),
+                    String::new(),
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "sleep 5".to_owned(),
+                ]);
+                assert_ne!(status, 0);
+                assert!(started.elapsed() < Duration::from_secs(4));
                 return;
             }
             let marker = std::env::temp_dir()
@@ -491,5 +551,34 @@ mod tests {
             }
             let _ = std::fs::remove_file(&marker);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_parser_walks_tree_in_parent_before_child_order() {
+        let snapshot = "1 0\n10 1\n11 10\n12 11\n13 11\n14 12\n20 1\n";
+        let descendants = parse_descendant_pids(10, snapshot).expect("valid tree");
+        assert_eq!(descendants, vec![11, 12, 13, 14]);
+        let position = |pid: u32| descendants.iter().position(|entry| *entry == pid).unwrap();
+        assert!(position(11) < position(12));
+        assert!(position(11) < position(13));
+        assert!(position(12) < position(14));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_parser_ignores_cycles_and_returns_partial_cap_results() {
+        let cyclic = "10 11\n11 10\n12 10\n";
+        assert_eq!(
+            parse_descendant_pids(10, cyclic).expect("cycle skipped"),
+            vec![11, 12]
+        );
+        let mut large = String::from("10 1\n");
+        for pid in 11..=11 + MAX_DESCENDANTS {
+            large.push_str(&format!("{pid} 10\n"));
+        }
+        let (partial, error) = parse_descendant_pids(10, &large).expect_err("cap exceeded");
+        assert_eq!(partial.len(), MAX_DESCENDANTS);
+        assert!(error.contains("more than"));
     }
 }
