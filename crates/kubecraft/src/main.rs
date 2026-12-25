@@ -122,6 +122,7 @@ fn run_mcp_command(args: &[String]) -> i32 {
 
 #[cfg(unix)]
 fn ps_snapshot() -> Result<String, String> {
+    const MAX_PS_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
     let mut child = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
         .stdin(Stdio::null())
@@ -129,17 +130,23 @@ fn ps_snapshot() -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("could not run ps: {error}"))?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "ps stdout was not captured".to_owned())?;
     let reader = std::thread::Builder::new()
         .name("ps-snapshot-reader".to_owned())
         .spawn(move || {
+            use std::io::Read;
             let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut stdout, &mut output)
-                .map(|_| output)
-                .map_err(|error| format!("could not read ps output: {error}"))
+            stdout
+                .take(MAX_PS_OUTPUT_BYTES + 1)
+                .read_to_end(&mut output)
+                .map_err(|error| format!("could not read ps output: {error}"))?;
+            if output.len() as u64 > MAX_PS_OUTPUT_BYTES {
+                return Err(format!("ps output exceeded {MAX_PS_OUTPUT_BYTES} bytes"));
+            }
+            Ok(output)
         })
         .map_err(|error| {
             let _ = child.kill();
@@ -226,6 +233,21 @@ fn record_tree_cleanup_warning(warning_path: &str, detail: String) {
     );
 }
 
+#[cfg(unix)]
+fn signal_process(pid: u32, signal: libc::c_int, role: &str, cleanup_warning: &mut Option<String>) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    // SAFETY: plain libc::kill syscall with a positive pid and a known Unix signal.
+    let result = unsafe { libc::kill(pid as i32, signal) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) && cleanup_warning.is_none() {
+            *cleanup_warning = Some(format!("could not signal {role} pid {pid}: {error}"));
+        }
+    }
+}
+
 fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -236,26 +258,20 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
     {
         // Keep the plugin in the foreground terminal process group so interactive
         // exec-auth prompts and SIGINT still work, and terminate descendants explicitly.
-        let direct_pid_valid = pid > 0 && pid <= i32::MAX as u32;
         match descendant_pids(pid) {
             Ok(descendants) => {
                 if !descendants.is_empty() {
-                    if direct_pid_valid {
-                        // Snapshot before stopping the root: macOS `ps`/wait interaction while a
-                        // stopped child is present has been unreliable, and stopping here still
-                        // prevents the root from forking while its descendants are killed.
-                        // SAFETY: plain libc::kill syscall for the direct child.
-                        unsafe {
-                            libc::kill(pid as i32, libc::SIGSTOP);
-                        }
-                    }
+                    // Snapshot before stopping the root: macOS `ps`/wait interaction while a
+                    // stopped child is present has been unreliable, and stopping here still
+                    // prevents the root from forking while its descendants are killed.
+                    signal_process(pid, libc::SIGSTOP, "root", &mut cleanup_warning);
                     for descendant in descendants.into_iter().rev() {
-                        if descendant > 0 && descendant <= i32::MAX as u32 {
-                            // SAFETY: plain libc::kill syscall with a positive pid and SIGKILL.
-                            unsafe {
-                                libc::kill(descendant as i32, libc::SIGKILL);
-                            }
-                        }
+                        signal_process(
+                            descendant,
+                            libc::SIGKILL,
+                            "descendant",
+                            &mut cleanup_warning,
+                        );
                     }
                 }
             }
@@ -263,14 +279,10 @@ fn terminate_process_tree(child: &mut std::process::Child, warning_path: &str) {
                 cleanup_warning = Some(error);
             }
         }
-        if direct_pid_valid {
-            // SAFETY: plain libc::kill syscalls for the direct child; SIGCONT makes sure a
-            // stopped process wakes up to process SIGKILL on every Unix implementation.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-                libc::kill(pid as i32, libc::SIGCONT);
-            }
-        }
+        // SIGCONT makes sure a stopped process wakes up to process SIGKILL on every Unix
+        // implementation.
+        signal_process(pid, libc::SIGKILL, "root", &mut cleanup_warning);
+        signal_process(pid, libc::SIGCONT, "root", &mut cleanup_warning);
     }
     #[cfg(windows)]
     {
