@@ -4,8 +4,8 @@
 //! the source. Code names a message by its id with [`tr!`]; a missing message falls back to
 //! English and then to its id.
 
-use fluent_bundle::FluentResource;
 use fluent_bundle::concurrent::FluentBundle;
+use fluent_bundle::{FluentArgs, FluentResource};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use unic_langid::LanguageIdentifier;
@@ -61,6 +61,10 @@ pub fn set_language(code: &str) -> bool {
 }
 
 fn format_in(language: &str, id: &str) -> Option<String> {
+    format_in_with_args(language, id, None)
+}
+
+fn format_in_with_args(language: &str, id: &str, args: Option<&FluentArgs>) -> Option<String> {
     let mut cache = cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -68,6 +72,8 @@ fn format_in(language: &str, id: &str) -> Option<String> {
         let (_, files) = languages().iter().find(|(code, _)| *code == language)?;
         let locale: LanguageIdentifier = language.parse().unwrap_or_default();
         let mut bundle = FluentBundle::new_concurrent(vec![locale]);
+        // Avoid invisible bidi isolation marks around placeables in immediate-mode UI text.
+        bundle.set_use_isolating(false);
         for (_, source) in *files {
             let resource = FluentResource::try_new((*source).to_owned()).ok()?;
             // A malformed entry must not take the rest of the catalog down.
@@ -79,7 +85,7 @@ fn format_in(language: &str, id: &str) -> Option<String> {
     let message = bundle.get_message(id)?;
     let pattern = message.value()?;
     let mut errors = Vec::new();
-    let value = bundle.format_pattern(pattern, None, &mut errors);
+    let value = bundle.format_pattern(pattern, args, &mut errors);
     Some(value.into_owned())
 }
 
@@ -88,6 +94,18 @@ pub fn text(id: &str) -> String {
     let current = current_language();
     format_in(&current, id)
         .or_else(|| format_in(FALLBACK, id))
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Looks up `id` with Fluent placeable arguments, falling back to English then the id.
+pub fn text_with_args(id: &str, args: &[(&str, String)]) -> String {
+    let mut fluent_args = FluentArgs::new();
+    for (name, value) in args {
+        fluent_args.set(*name, value.as_str());
+    }
+    let current = current_language();
+    format_in_with_args(&current, id, Some(&fluent_args))
+        .or_else(|| format_in_with_args(FALLBACK, id, Some(&fluent_args)))
         .unwrap_or_else(|| id.to_owned())
 }
 
@@ -109,6 +127,19 @@ mod tests {
         assert_eq!(text("app-title"), "Kubecraft");
         assert_ne!(text("contexts-heading"), "contexts-heading");
         assert_eq!(text("mcp-title"), "MCP server");
+    }
+
+    #[test]
+    fn placeable_arguments_format_messages() {
+        assert!(set_language("en"));
+        let value = text_with_args(
+            "graph-legend-value",
+            &[
+                ("label", "Usage".to_owned()),
+                ("value", "1.50 cores".to_owned()),
+            ],
+        );
+        assert_eq!(value, "Usage: 1.50 cores");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! One-shot non-interactive command execution in a pod.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
@@ -31,6 +31,10 @@ pub(crate) fn exec_error_message(error: &kube::Error, namespace: &str) -> String
 }
 
 /// Runs `command` in a pod container and returns stdout plus stderr as text.
+///
+/// The overall deadline covers both client construction and command execution. Client
+/// construction runs on a blocking thread because Kubernetes exec auth plugins are
+/// synchronous; the kubecraft binary bounds those plugins with its wrapper timeout.
 pub async fn exec_once(
     kubeconfig: Option<&Path>,
     context: &str,
@@ -40,28 +44,32 @@ pub async fn exec_once(
     command: Vec<String>,
 ) -> Result<String, CoreError> {
     if command.is_empty() {
-        return Err(CoreError::Api("exec command must not be empty".to_owned()));
+        return Err(CoreError::Invalid(
+            "exec command must not be empty".to_owned(),
+        ));
     }
-    let client = match kubeconfig {
-        Some(path) => crate::session::connect_from(path, context).await?,
-        None => crate::session::connect(context).await?,
-    };
-    let api: Api<Pod> = Api::namespaced(client, namespace);
-    let mut params = AttachParams::default()
-        .stdin(false)
-        .stdout(true)
-        .stderr(true)
-        .tty(false)
-        .max_stdout_buf_size(64 * 1024)
-        .max_stderr_buf_size(16 * 1024);
-    if let Some(container) = container {
-        params = params.container(container);
-    }
+    let kubeconfig_path: Option<PathBuf> = kubeconfig.map(Path::to_path_buf);
+    let context_owned = context.to_owned();
     let run = async move {
-        let mut process = api
-            .exec(pod, command, &params)
-            .await
-            .map_err(|error| CoreError::Api(exec_error_message(&error, namespace)))?;
+        let client = match kubeconfig_path {
+            Some(path) => crate::session::connect_from(&path, &context_owned).await?,
+            None => crate::session::connect(&context_owned).await?,
+        };
+        let api: Api<Pod> = Api::namespaced(client, namespace);
+        let mut params = AttachParams::default()
+            .stdin(false)
+            .stdout(true)
+            .stderr(true)
+            .tty(false)
+            .max_stdout_buf_size(64 * 1024)
+            .max_stderr_buf_size(16 * 1024);
+        if let Some(container) = container {
+            params = params.container(container);
+        }
+        let mut process = api.exec(pod, command, &params).await.map_err(|error| {
+            let message = exec_error_message(&error, namespace);
+            CoreError::from_kube_with(&error, message)
+        })?;
         let mut stdout = process.stdout();
         let mut stderr = process.stderr();
         let status = process.take_status();
@@ -73,7 +81,7 @@ pub async fn exec_once(
                     let read = reader
                         .read(&mut chunk)
                         .await
-                        .map_err(|error| CoreError::Api(error.to_string()))?;
+                        .map_err(|error| CoreError::Stream(error.to_string()))?;
                     if read == 0 {
                         break;
                     }
@@ -91,7 +99,7 @@ pub async fn exec_once(
                     let read = reader
                         .read(&mut chunk)
                         .await
-                        .map_err(|error| CoreError::Api(error.to_string()))?;
+                        .map_err(|error| CoreError::Stream(error.to_string()))?;
                     if read == 0 {
                         break;
                     }
@@ -110,7 +118,7 @@ pub async fn exec_once(
         let (stdout, stderr, joined, status) = tokio::join!(out, err, process.join(), status);
         let stdout = stdout?;
         let stderr = stderr?;
-        joined.map_err(|error| CoreError::Api(error.to_string()))?;
+        joined.map_err(|error| CoreError::Stream(error.to_string()))?;
         if let Some(status) = status
             && status.status.as_deref() != Some("Success")
         {
@@ -133,7 +141,7 @@ pub async fn exec_once(
     };
     tokio::time::timeout(TIMEOUT, run)
         .await
-        .map_err(|_| CoreError::Api("exec timed out".to_owned()))?
+        .map_err(|_| CoreError::Timeout(format!("exec timed out after {}s", TIMEOUT.as_secs())))?
 }
 
 #[cfg(test)]

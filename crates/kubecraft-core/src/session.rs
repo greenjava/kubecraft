@@ -1,41 +1,147 @@
 //! Client sessions built from kubeconfig contexts.
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use kube::Client;
-use kube::config::{Config, KubeConfigOptions, Kubeconfig};
+use kube::config::{Config, Kubeconfig};
+use tokio::sync::Semaphore;
 
 use crate::error::CoreError;
 use crate::pods::{PodRow, list_pods};
 
-/// Builds a client for `context` from `KUBECONFIG` (or the default kubeconfig).
-pub async fn connect(context: &str) -> Result<Client, CoreError> {
-    let kubeconfig = tokio::task::spawn_blocking(Kubeconfig::read)
+const MAX_BLOCKING_CLIENT_TASKS: usize = 4;
+const CLIENT_TASK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const EXEC_AUTH_TIMEOUT_SECS: u64 = 10;
+static CLIENT_TASKS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_BLOCKING_CLIENT_TASKS)));
+
+async fn run_client_task(
+    task: impl FnOnce() -> Result<Client, CoreError> + Send + 'static,
+) -> Result<Client, CoreError> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let permit = match tokio::time::timeout(
+            CLIENT_TASK_ACQUIRE_TIMEOUT,
+            CLIENT_TASKS.clone().acquire_owned(),
+        )
         .await
-        .map_err(|error| CoreError::Connect(format!("kubeconfig task failed: {error}")))?
-        .map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
-    connect_with(kubeconfig, context).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return Err(CoreError::Connect(
+                    "client connection tasks are unavailable".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err(CoreError::Timeout(format!(
+                    "timed out waiting for a client connection slot after {}s",
+                    CLIENT_TASK_ACQUIRE_TIMEOUT.as_secs()
+                )));
+            }
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            task()
+        })
+        .await
+        .map_err(|error| CoreError::Connect(format!("client task failed: {error}")))?
+    } else {
+        task()
+    }
+}
+
+/// Builds a client for `context` from `KUBECONFIG` (or the default kubeconfig).
+///
+/// Client construction runs on a blocking thread because exec auth plugins are synchronous.
+pub async fn connect(context: &str) -> Result<Client, CoreError> {
+    let context = context.to_owned();
+    run_client_task(move || connect_blocking(&context)).await
 }
 
 /// Builds a client for `context` from an explicit kubeconfig path.
 pub async fn connect_from(path: &Path, context: &str) -> Result<Client, CoreError> {
     let path = path.to_path_buf();
-    let kubeconfig = tokio::task::spawn_blocking(move || Kubeconfig::read_from(&path))
-        .await
-        .map_err(|error| CoreError::Connect(format!("kubeconfig task failed: {error}")))?
-        .map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
-    connect_with(kubeconfig, context).await
+    let context = context.to_owned();
+    run_client_task(move || connect_blocking_from(&path, &context)).await
 }
 
-async fn connect_with(kubeconfig: Kubeconfig, context: &str) -> Result<Client, CoreError> {
-    let options = KubeConfigOptions {
-        context: Some(context.to_owned()),
-        ..KubeConfigOptions::default()
-    };
-    let config = Config::from_custom_kubeconfig(kubeconfig, &options)
-        .await
-        .map_err(|error| CoreError::Connect(error.to_string()))?;
+fn build_client(mut kubeconfig: Kubeconfig, context: &str) -> Result<Client, CoreError> {
+    kubeconfig.current_context = Some(context.to_owned());
+    bound_exec_auth(&mut kubeconfig, context);
+    let config =
+        Config::try_from(kubeconfig).map_err(|error| CoreError::Connect(error.to_string()))?;
     Client::try_from(config).map_err(|error| CoreError::Connect(error.to_string()))
+}
+
+/// Wraps an exec auth plugin command with kubecraft's bounded-timeout helper mode so a hung
+/// plugin cannot hold a blocking client-construction slot indefinitely.
+fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    if executable.file_stem().and_then(|stem| stem.to_str()) != Some("kubecraft") {
+        return;
+    }
+    let Some(wrapper) = executable.to_str() else {
+        return;
+    };
+    wrap_exec_auth_with(kubeconfig, context, wrapper, EXEC_AUTH_TIMEOUT_SECS);
+}
+
+fn wrap_exec_auth_with(
+    kubeconfig: &mut Kubeconfig,
+    context: &str,
+    wrapper: &str,
+    timeout_secs: u64,
+) {
+    let Some(context_entry) = kubeconfig
+        .contexts
+        .iter()
+        .find(|entry| entry.name == context)
+        .and_then(|entry| entry.context.as_ref())
+    else {
+        return;
+    };
+    let Some(user) = context_entry.user.as_deref() else {
+        return;
+    };
+    let Some(exec) = kubeconfig
+        .auth_infos
+        .iter_mut()
+        .find(|entry| entry.name == user)
+        .and_then(|entry| entry.auth_info.as_mut())
+        .and_then(|auth_info| auth_info.exec.as_mut())
+    else {
+        return;
+    };
+    let Some(command) = exec.command.take() else {
+        return;
+    };
+    let mut args = vec![
+        "--internal-exec-auth-wrapper".to_owned(),
+        timeout_secs.to_string(),
+        command,
+    ];
+    if let Some(original_args) = exec.args.take() {
+        args.extend(original_args);
+    }
+    exec.command = Some(wrapper.to_owned());
+    exec.args = Some(args);
+}
+
+/// Builds a client synchronously so callers can run exec auth plugins off the async worker.
+pub(crate) fn connect_blocking(context: &str) -> Result<Client, CoreError> {
+    let kubeconfig =
+        Kubeconfig::read().map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+    build_client(kubeconfig, context)
+}
+
+/// Builds a client synchronously from an explicit kubeconfig path.
+pub(crate) fn connect_blocking_from(path: &Path, context: &str) -> Result<Client, CoreError> {
+    let kubeconfig =
+        Kubeconfig::read_from(path).map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+    build_client(kubeconfig, context)
 }
 
 /// Connects to `context` after verifying that the same kubeconfig snapshot still binds
@@ -48,7 +154,7 @@ pub async fn connect_verified(
     let path = kubeconfig_path.map(Path::to_path_buf);
     let context_name = context.to_owned();
     let expected = expected_server.map(str::to_owned);
-    let kubeconfig = tokio::task::spawn_blocking(move || -> Result<Kubeconfig, CoreError> {
+    run_client_task(move || {
         let kubeconfig = match &path {
             Some(path) => Kubeconfig::read_from(path),
             None => Kubeconfig::read(),
@@ -60,11 +166,9 @@ pub async fn connect_verified(
                 "context `{context_name}` server changed between discovery and connect; refusing access"
             )));
         }
-        Ok(kubeconfig)
+        build_client(kubeconfig, &context_name)
     })
     .await
-    .map_err(|error| CoreError::Connect(format!("kubeconfig task failed: {error}")))??;
-    connect_with(kubeconfig, context).await
 }
 
 /// Connects to `context` and lists pods in every namespace.
@@ -77,4 +181,53 @@ pub async fn fetch_pods(context: &str) -> Result<Vec<PodRow>, CoreError> {
 pub async fn fetch_pods_from(path: &Path, context: &str) -> Result<Vec<PodRow>, CoreError> {
     let client = connect_from(path, context).await?;
     list_pods(client).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_auth_plugin_commands_are_wrapped_with_timeout() {
+        let mut kubeconfig: Kubeconfig = serde_json::from_value(serde_json::json!({
+            "contexts": [{
+                "name": "ctx",
+                "context": { "cluster": "cluster", "user": "user" }
+            }],
+            "clusters": [{ "name": "cluster", "cluster": { "server": "https://example" } }],
+            "users": [{
+                "name": "user",
+                "user": {
+                    "exec": {
+                        "apiVersion": "client.authentication.k8s.io/v1",
+                        "command": "aws",
+                        "args": ["eks", "get-token"]
+                    }
+                }
+            }],
+            "current-context": "ctx"
+        }))
+        .expect("valid kubeconfig");
+        wrap_exec_auth_with(&mut kubeconfig, "ctx", "/usr/bin/kubecraft", 10);
+        let exec = kubeconfig.auth_infos[0]
+            .auth_info
+            .as_ref()
+            .and_then(|auth| auth.exec.as_ref())
+            .expect("exec config");
+        assert_eq!(exec.command.as_deref(), Some("/usr/bin/kubecraft"));
+        assert_eq!(
+            exec.args.as_deref(),
+            Some(
+                [
+                    "--internal-exec-auth-wrapper",
+                    "10",
+                    "aws",
+                    "eks",
+                    "get-token"
+                ]
+                .map(str::to_owned)
+                .as_slice()
+            )
+        );
+    }
 }

@@ -92,7 +92,7 @@ pub async fn list_pods(client: Client) -> Result<Vec<PodRow>, CoreError> {
     let list = api
         .list(&ListParams::default())
         .await
-        .map_err(|error| CoreError::Api(error.to_string()))?;
+        .map_err(CoreError::from_kube)?;
     let mut rows: Vec<PodRow> = list.items.into_iter().map(PodRow::from_pod).collect();
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(rows)

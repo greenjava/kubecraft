@@ -85,14 +85,14 @@ async fn pod_logs(
     let mut stream = api
         .log_stream(name, &params)
         .await
-        .map_err(|error| CoreError::Api(error.to_string()))?;
+        .map_err(CoreError::from_kube)?;
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
         let read = stream
             .read(&mut chunk)
             .await
-            .map_err(|error| CoreError::Api(error.to_string()))?;
+            .map_err(|error| CoreError::Stream(error.to_string()))?;
         if read == 0 {
             break;
         }

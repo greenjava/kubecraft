@@ -4,10 +4,13 @@
 
 mod ansi;
 mod app;
+mod charts;
 mod nav;
 mod theme;
 
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use app::{KubecraftApp, StartOptions};
 
@@ -117,6 +120,50 @@ fn run_mcp_command(args: &[String]) -> i32 {
     }
 }
 
+fn run_exec_auth_wrapper(args: &[String]) -> i32 {
+    let Some(timeout_secs) = args.first().and_then(|value| value.parse::<u64>().ok()) else {
+        eprintln!("invalid internal exec-auth wrapper arguments");
+        return 2;
+    };
+    let Some(program) = args.get(1) else {
+        eprintln!("missing exec-auth plugin command");
+        return 2;
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(&args[2..]);
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("could not start exec-auth plugin `{program}`: {error}");
+            return 1;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(1),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("failed to wait for exec-auth plugin `{program}`: {error}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return 1;
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("exec-auth plugin `{program}` timed out after {timeout_secs}s");
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn main() -> eframe::Result {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some("mcp") {
@@ -125,6 +172,10 @@ fn main() -> eframe::Result {
             std::process::exit(code);
         }
         return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--internal-exec-auth-wrapper") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(run_exec_auth_wrapper(&args));
     }
     let args = match parse_args() {
         Ok(args) => args,
@@ -155,4 +206,49 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(move |cc| Ok(Box::new(KubecraftApp::new(cc, options)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_auth_wrapper_propagates_exit_status() {
+        #[cfg(unix)]
+        {
+            let status = run_exec_auth_wrapper(&[
+                "5".to_owned(),
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "exit 7".to_owned(),
+            ]);
+            assert_eq!(status, 7);
+        }
+        #[cfg(windows)]
+        {
+            let status = run_exec_auth_wrapper(&[
+                "5".to_owned(),
+                "cmd".to_owned(),
+                "/C".to_owned(),
+                "exit 7".to_owned(),
+            ]);
+            assert_eq!(status, 7);
+        }
+    }
+
+    #[test]
+    fn exec_auth_wrapper_stops_hung_plugins() {
+        #[cfg(unix)]
+        {
+            let started = Instant::now();
+            let status = run_exec_auth_wrapper(&[
+                "0".to_owned(),
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "sleep 5".to_owned(),
+            ]);
+            assert_ne!(status, 0);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
 }

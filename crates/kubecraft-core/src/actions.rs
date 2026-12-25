@@ -32,7 +32,7 @@ async fn delete_pod_with(client: Client, namespace: &str, name: &str) -> Result<
     api.delete(name, &DeleteParams::default())
         .await
         .map(|_| ())
-        .map_err(|error| CoreError::Api(error.to_string()))
+        .map_err(CoreError::from_kube)
 }
 
 /// Deletes a built-in resource from the default kubeconfig.
@@ -65,12 +65,12 @@ async fn delete_resource_with(
     name: &str,
 ) -> Result<(), CoreError> {
     let def = resource_def(title_key)
-        .ok_or_else(|| CoreError::Api(format!("resource `{title_key}` is not supported")))?;
+        .ok_or_else(|| CoreError::Invalid(format!("resource `{title_key}` is not supported")))?;
     let api = dynamic_api(client, def, namespace)?;
     api.delete(name, &DeleteParams::default())
         .await
         .map(|_| ())
-        .map_err(|error| CoreError::Api(error.to_string()))
+        .map_err(CoreError::from_kube)
 }
 
 /// Replaces a resource from an edited YAML document using the default kubeconfig.
@@ -106,11 +106,11 @@ async fn replace_resource_with(
     yaml: &str,
 ) -> Result<(), CoreError> {
     let def = resource_def(title_key)
-        .ok_or_else(|| CoreError::Api(format!("resource `{title_key}` is not supported")))?;
+        .ok_or_else(|| CoreError::Invalid(format!("resource `{title_key}` is not supported")))?;
     let value: serde_json::Value = serde_yaml::from_str(yaml)
-        .map_err(|error| CoreError::Api(format!("invalid YAML: {error}")))?;
+        .map_err(|error| CoreError::Invalid(format!("invalid YAML: {error}")))?;
     let mut object: DynamicObject = serde_json::from_value(value)
-        .map_err(|error| CoreError::Api(format!("invalid resource object: {error}")))?;
+        .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}")))?;
     object.metadata.name = Some(name.to_owned());
     if def.namespaced
         && let Some(namespace) = namespace
@@ -121,7 +121,7 @@ async fn replace_resource_with(
     api.replace(name, &PostParams::default(), &object)
         .await
         .map(|_| ())
-        .map_err(|error| CoreError::Api(error.to_string()))
+        .map_err(CoreError::from_kube)
 }
 
 /// Whether the resource kind can be scaled through [`scale_resource`].
@@ -165,12 +165,12 @@ async fn scale_resource_with(
     replicas: i32,
 ) -> Result<(), CoreError> {
     if !supports_scale(title_key) {
-        return Err(CoreError::Api(format!(
+        return Err(CoreError::Invalid(format!(
             "resource `{title_key}` cannot be scaled"
         )));
     }
     let def = resource_def(title_key)
-        .ok_or_else(|| CoreError::Api(format!("resource `{title_key}` is not supported")))?;
+        .ok_or_else(|| CoreError::Invalid(format!("resource `{title_key}` is not supported")))?;
     let api = dynamic_api(client, def, Some(namespace))?;
     api.patch(
         name,
@@ -179,7 +179,7 @@ async fn scale_resource_with(
     )
     .await
     .map(|_| ())
-    .map_err(|error| CoreError::Api(error.to_string()))
+    .map_err(CoreError::from_kube)
 }
 
 fn dynamic_api(
@@ -202,7 +202,7 @@ fn dynamic_api(
     let api: Api<DynamicObject> = Api::dynamic(client, &resource, &scope);
     if def.namespaced {
         let namespace = namespace.ok_or_else(|| {
-            CoreError::Api("a namespace is required for this resource".to_owned())
+            CoreError::Invalid("a namespace is required for this resource".to_owned())
         })?;
         Ok(api.constrain(namespace))
     } else {

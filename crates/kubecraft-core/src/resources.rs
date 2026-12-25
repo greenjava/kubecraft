@@ -690,7 +690,7 @@ pub async fn fetch_resources_from(
 }
 
 fn unsupported(title_key: &str) -> CoreError {
-    CoreError::Api(format!("resource page `{title_key}` is not supported"))
+    CoreError::Invalid(format!("resource page `{title_key}` is not supported"))
 }
 
 /// Lists a resource kind from an already-built client.
@@ -711,7 +711,7 @@ pub async fn list_resources(client: Client, def: ResourceDef) -> Result<Resource
     let list = api
         .list(&ListParams::default())
         .await
-        .map_err(|error| CoreError::Api(error.to_string()))?;
+        .map_err(CoreError::from_kube)?;
     let mut rows: Vec<ResourceRow> = list
         .items
         .into_iter()

@@ -23,12 +23,16 @@ use egui_phosphor::regular as ph;
 use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy};
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::{
-    ContextInfo, KubeconfigStore, MetricSample, PodRow, ResourceList, ResourceRow, Tone,
-    resource_def,
+    ContextInfo, KubeconfigStore, MetricSample, MetricsSnapshot, NodeMetricSample, PodRow,
+    ResourceList, ResourceRow, Tone, resource_def,
 };
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 
 use crate::ansi::ansi_log_job;
+use crate::charts::{
+    ChartData, ChartSeries, MetricUnit, UsagePoint, chart_colors, chart_legend, donut_chart,
+    legend_row, time_series_chart,
+};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette};
 
@@ -106,6 +110,7 @@ enum WorkerEvent {
     Failed {
         context: ActiveContext,
         message: String,
+        api_error: bool,
     },
     ResourcesLoaded {
         context: ActiveContext,
@@ -153,10 +158,14 @@ enum WorkerEvent {
     },
     MetricsLoaded {
         context: ActiveContext,
-        samples: Vec<MetricSample>,
+        generation: u64,
+        request: u64,
+        snapshot: MetricsSnapshot,
     },
     MetricsFailed {
         context: ActiveContext,
+        generation: u64,
+        request: u64,
         message: String,
     },
     ExtensionAccessReady {
@@ -186,8 +195,330 @@ enum WatchTarget {
 enum MetricsState {
     Idle,
     Loading,
-    Ready(Vec<MetricSample>),
+    Ready(Arc<MetricsSnapshot>),
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceMetric {
+    Cpu,
+    Memory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeGraphTab {
+    Cpu,
+    Memory,
+    Pods,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeRange {
+    FiveMinutes,
+    FifteenMinutes,
+    OneHour,
+}
+
+impl TimeRange {
+    const ALL: [TimeRange; 3] = [Self::FiveMinutes, Self::FifteenMinutes, Self::OneHour];
+
+    fn secs(self) -> f64 {
+        match self {
+            Self::FiveMinutes => 300.0,
+            Self::FifteenMinutes => 900.0,
+            Self::OneHour => 3600.0,
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "range-5m",
+            Self::FifteenMinutes => "range-15m",
+            Self::OneHour => "range-1h",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::FiveMinutes => 0,
+            Self::FifteenMinutes => 1,
+            Self::OneHour => 2,
+        }
+    }
+}
+
+const HISTORY_RETENTION_SECS: f64 = 3600.0;
+const MAX_POD_HISTORY_SERIES: usize = 200;
+const MAX_NODE_HISTORY_SERIES: usize = 64;
+
+/// Keeps the selected series, existing active series, new active series and finally recent
+/// inactive series, up to `cap` total. Existing histories survive temporary sample gaps
+/// while active pods/nodes still get priority. Existing keys are sorted so eviction among
+/// tracked series does not depend on hash-map iteration order.
+fn bounded_series_keys<K: Clone + Eq + Hash + Ord>(
+    existing: impl Iterator<Item = K>,
+    active: &[K],
+    selected: Option<K>,
+    cap: usize,
+) -> Vec<K> {
+    let active_set: HashSet<&K> = active.iter().collect();
+    let mut existing: Vec<K> = existing.collect();
+    existing.sort();
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(selected) = selected {
+        seen.insert(selected.clone());
+        keys.push(selected);
+    }
+    for key in &existing {
+        if keys.len() >= cap {
+            break;
+        }
+        if active_set.contains(key) && !seen.contains(key) {
+            seen.insert(key.clone());
+            keys.push(key.clone());
+        }
+    }
+    for key in active {
+        if keys.len() >= cap {
+            break;
+        }
+        if !seen.contains(key) {
+            seen.insert(key.clone());
+            keys.push(key.clone());
+        }
+    }
+    for key in existing {
+        if keys.len() >= cap {
+            break;
+        }
+        if !seen.contains(&key) {
+            seen.insert(key.clone());
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+fn push_usage_point(history: &mut VecDeque<UsagePoint>, point: UsagePoint) {
+    history.push_back(point);
+    prune_usage_history(history, point.at);
+}
+
+fn prune_usage_history(history: &mut VecDeque<UsagePoint>, now: f64) {
+    while history
+        .front()
+        .is_some_and(|oldest| now - oldest.at > HISTORY_RETENTION_SECS)
+    {
+        history.pop_front();
+    }
+}
+
+/// Cluster usage is presented only from NodeMetrics when the Nodes list succeeded and every
+/// node in it has a sample. Pod metrics are not substituted because the cluster gauge
+/// divides by node capacity and pod-only totals exclude node overhead and would mix series
+/// in the history. Usage samples for nodes absent from the capacity list are ignored.
+fn cluster_usage(snapshot: &MetricsSnapshot) -> Option<(f64, f64)> {
+    if snapshot.node_usage.is_empty()
+        || !snapshot.node_resources_available()
+        || snapshot.node_resources.is_empty()
+    {
+        return None;
+    }
+    let samples: HashMap<&str, &NodeMetricSample> = snapshot
+        .node_usage
+        .iter()
+        .map(|sample| (sample.name.as_str(), sample))
+        .collect();
+    let mut cpu = 0.0;
+    let mut memory = 0.0;
+    for node in &snapshot.node_resources {
+        let sample = samples.get(node.name.as_str())?;
+        cpu += sample.cpu_millicores;
+        memory += sample.memory_bytes;
+    }
+    Some((cpu, memory))
+}
+
+fn complete_node_sum(
+    snapshot: &MetricsSnapshot,
+    pick: fn(&kubecraft_core::NodeResources) -> Option<f64>,
+) -> Option<f64> {
+    if !snapshot.node_resources_available() || snapshot.node_resources.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for node in &snapshot.node_resources {
+        total += pick(node)?;
+    }
+    Some(total)
+}
+
+#[derive(Clone, Copy)]
+enum PodLimitSum {
+    Unset,
+    Bounded(f64),
+    Unbounded,
+}
+
+impl PodLimitSum {
+    fn add(self, value: Option<f64>) -> Self {
+        match value {
+            None => Self::Unbounded,
+            Some(value) => match self {
+                Self::Unset => Self::Bounded(value),
+                Self::Bounded(total) => Self::Bounded(total + value),
+                Self::Unbounded => Self::Unbounded,
+            },
+        }
+    }
+
+    fn into_option(self) -> Option<f64> {
+        match self {
+            Self::Bounded(value) => Some(value),
+            Self::Unset | Self::Unbounded => None,
+        }
+    }
+}
+
+fn complete_pod_limit_sum<'a>(
+    snapshot: &MetricsSnapshot,
+    pods: impl IntoIterator<Item = &'a kubecraft_core::PodResources>,
+    pick: fn(&kubecraft_core::PodResources) -> Option<f64>,
+) -> Option<f64> {
+    if !snapshot.pod_resources_available() {
+        return None;
+    }
+    let mut total = PodLimitSum::Unset;
+    for pod in pods {
+        total = total.add(pick(pod));
+    }
+    total.into_option()
+}
+
+/// Per-node pod aggregates computed once per metrics snapshot for history recording and
+/// node detail graphs.
+#[derive(Clone, Copy)]
+struct NodePodSummary {
+    pods: f64,
+    cpu_requests: f64,
+    memory_requests: f64,
+    cpu_limits: PodLimitSum,
+    memory_limits: PodLimitSum,
+}
+
+impl Default for NodePodSummary {
+    fn default() -> Self {
+        Self {
+            pods: 0.0,
+            cpu_requests: 0.0,
+            memory_requests: 0.0,
+            cpu_limits: PodLimitSum::Unset,
+            memory_limits: PodLimitSum::Unset,
+        }
+    }
+}
+
+impl NodePodSummary {
+    fn add_pod(&mut self, pod: &kubecraft_core::PodResources) {
+        self.pods += 1.0;
+        self.cpu_requests += pod.cpu_request_millicores;
+        self.memory_requests += pod.memory_request_bytes;
+        self.cpu_limits = self.cpu_limits.add(pod.cpu_limit_millicores);
+        self.memory_limits = self.memory_limits.add(pod.memory_limit_bytes);
+    }
+}
+
+type SeriesPoints = Arc<Vec<(f64, Option<f64>)>>;
+
+struct MetricsViewCache {
+    fallback_pods: Option<usize>,
+    totals: ClusterTotals,
+    top_cpu: Vec<MetricSample>,
+    top_memory: Vec<MetricSample>,
+    cpu_series: [SeriesPoints; 3],
+    memory_series: [SeriesPoints; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClusterTotals {
+    cpu_usage: Option<f64>,
+    cpu_requests: Option<f64>,
+    cpu_limits: Option<f64>,
+    cpu_allocatable: Option<f64>,
+    cpu_capacity: Option<f64>,
+    memory_usage: Option<f64>,
+    memory_requests: Option<f64>,
+    memory_limits: Option<f64>,
+    memory_allocatable: Option<f64>,
+    memory_capacity: Option<f64>,
+    pods_usage: Option<f64>,
+    pods_capacity: Option<f64>,
+}
+
+fn cluster_totals(snapshot: &MetricsSnapshot, fallback_pods: Option<usize>) -> ClusterTotals {
+    let usage = cluster_usage(snapshot);
+    let sum_pods = |pick: fn(&kubecraft_core::PodResources) -> f64| -> Option<f64> {
+        snapshot.pod_resources_available().then_some(
+            snapshot
+                .pod_resources
+                .iter()
+                .filter(|pod| pod.is_active())
+                .map(pick)
+                .sum(),
+        )
+    };
+    let pods_usage = if snapshot.pod_resources_available() {
+        Some(
+            snapshot
+                .pod_resources
+                .iter()
+                .filter(|pod| pod.is_active())
+                .count() as f64,
+        )
+    } else {
+        fallback_pods.map(|pods| pods as f64)
+    };
+    ClusterTotals {
+        cpu_usage: usage.map(|(cpu, _)| cpu),
+        cpu_requests: sum_pods(|pod| pod.cpu_request_millicores),
+        cpu_limits: complete_pod_limit_sum(
+            snapshot,
+            snapshot.pod_resources.iter().filter(|pod| pod.is_active()),
+            |pod| pod.cpu_limit_millicores,
+        ),
+        cpu_allocatable: complete_node_sum(snapshot, |node| node.cpu_allocatable_millicores),
+        cpu_capacity: complete_node_sum(snapshot, |node| node.cpu_capacity_millicores),
+        memory_usage: usage.map(|(_, memory)| memory),
+        memory_requests: sum_pods(|pod| pod.memory_request_bytes),
+        memory_limits: complete_pod_limit_sum(
+            snapshot,
+            snapshot.pod_resources.iter().filter(|pod| pod.is_active()),
+            |pod| pod.memory_limit_bytes,
+        ),
+        memory_allocatable: complete_node_sum(snapshot, |node| node.memory_allocatable_bytes),
+        memory_capacity: complete_node_sum(snapshot, |node| node.memory_capacity_bytes),
+        pods_usage,
+        pods_capacity: complete_node_sum(snapshot, |node| {
+            node.pods_capacity.map(|pods| pods as f64)
+        }),
+    }
+}
+
+fn filter_history(history: &VecDeque<UsagePoint>, now: f64, range_secs: f64) -> Vec<UsagePoint> {
+    let start = now - range_secs;
+    history
+        .iter()
+        .filter(|point| point.at >= start && point.at <= now)
+        .copied()
+        .collect()
+}
+
+fn series_points(
+    points: &[UsagePoint],
+    pick: fn(&UsagePoint) -> Option<f64>,
+) -> Vec<(f64, Option<f64>)> {
+    points.iter().map(|point| (point.at, pick(point))).collect()
 }
 
 enum TerminalState {
@@ -696,9 +1027,25 @@ pub struct KubecraftApp {
     terminal_output: Arc<Mutex<TerminalOutputQueue>>,
     watch_stop: Option<tokio::sync::watch::Sender<bool>>,
     watch_target: Option<(ActiveContext, WatchTarget)>,
+    connection_reachable: bool,
     metrics: MetricsState,
-    metrics_history: VecDeque<(Option<f64>, Option<f64>)>,
+    metrics_refresh_error: Option<String>,
+    metrics_generation: u64,
+    metrics_request: u64,
+    metrics_in_flight: bool,
+    metrics_view_cache: Option<MetricsViewCache>,
+    started_at: Instant,
+    cluster_history: VecDeque<UsagePoint>,
+    node_history: HashMap<String, VecDeque<UsagePoint>>,
+    node_pod_summaries: HashMap<String, NodePodSummary>,
+    pod_history: HashMap<PodKey, VecDeque<UsagePoint>>,
     last_metrics_refresh: Instant,
+    overview_metric: ResourceMetric,
+    overview_range: TimeRange,
+    node_tab: NodeGraphTab,
+    node_range: TimeRange,
+    pod_tab: ResourceMetric,
+    pod_range: TimeRange,
     extension_host: ExtensionHost,
     extension_selection: Option<(String, String)>,
     extension_view: Option<Result<RenderOutput, String>>,
@@ -964,9 +1311,25 @@ impl KubecraftApp {
             terminal_output: Arc::new(Mutex::new(TerminalOutputQueue::default())),
             watch_stop: None,
             watch_target: None,
+            connection_reachable: false,
             metrics: MetricsState::Idle,
-            metrics_history: VecDeque::new(),
+            metrics_refresh_error: None,
+            metrics_generation: 0,
+            metrics_request: 0,
+            metrics_in_flight: false,
+            metrics_view_cache: None,
+            started_at: Instant::now(),
+            cluster_history: VecDeque::new(),
+            node_history: HashMap::new(),
+            node_pod_summaries: HashMap::new(),
+            pod_history: HashMap::new(),
             last_metrics_refresh: Instant::now() - Duration::from_secs(10),
+            overview_metric: ResourceMetric::Cpu,
+            overview_range: TimeRange::OneHour,
+            node_tab: NodeGraphTab::Cpu,
+            node_range: TimeRange::OneHour,
+            pod_tab: ResourceMetric::Cpu,
+            pod_range: TimeRange::OneHour,
             extension_host: ExtensionHost::load(ExtensionHost::default_dir()),
             extension_selection: None,
             extension_view: None,
@@ -1125,6 +1488,7 @@ impl KubecraftApp {
         } else {
             Some(errors.join(" · "))
         };
+        let previous_selected = self.selected.clone();
         let still_valid = self.selected.as_ref().is_some_and(|selected| {
             self.contexts
                 .iter()
@@ -1132,6 +1496,9 @@ impl KubecraftApp {
         });
         if !still_valid {
             self.selected = self.default_selection();
+        }
+        if self.selected != previous_selected {
+            self.reset_metrics();
         }
         self.config_fingerprint = self.watch_fingerprint();
     }
@@ -1144,9 +1511,7 @@ impl KubecraftApp {
             self.invalidate_extension_run();
             self.stop_watch();
             self.close_all_terminals();
-            self.metrics = MetricsState::Idle;
-            self.metrics_history.clear();
-            self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
+            self.reset_metrics();
             self.back_stack.clear();
             self.forward_stack.clear();
             self.connection = LoadState::Idle;
@@ -1229,9 +1594,7 @@ impl KubecraftApp {
         self.invalidate_extension_run();
         self.stop_watch();
         self.close_all_terminals();
-        self.metrics = MetricsState::Idle;
-        self.metrics_history.clear();
-        self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
+        self.reset_metrics();
         self.back_stack.clear();
         self.forward_stack.clear();
         self.connection = LoadState::Idle;
@@ -1255,6 +1618,7 @@ impl KubecraftApp {
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         self.connection = LoadState::Loading;
+        self.connection_reachable = false;
         runtime.spawn(async move {
             let result = match &active.source {
                 ContextSource::Default => kubecraft_core::fetch_pods(&active.name).await,
@@ -1267,10 +1631,14 @@ impl KubecraftApp {
                     context: active,
                     pods,
                 },
-                Err(error) => WorkerEvent::Failed {
-                    context: active,
-                    message: error.to_string(),
-                },
+                Err(error) => {
+                    let api_error = matches!(error, kubecraft_core::CoreError::Api(_));
+                    WorkerEvent::Failed {
+                        context: active,
+                        message: error.to_string(),
+                        api_error,
+                    }
+                }
             };
             let _ = tx.send(event);
             repaint.request_repaint();
@@ -1295,11 +1663,17 @@ impl KubecraftApp {
             match event {
                 WorkerEvent::Loaded { context, pods } => {
                     if self.selected.as_ref() == Some(&context) {
+                        self.connection_reachable = true;
                         self.apply_pods(pods);
                     }
                 }
-                WorkerEvent::Failed { context, message } => {
+                WorkerEvent::Failed {
+                    context,
+                    message,
+                    api_error,
+                } => {
                     if self.selected.as_ref() == Some(&context) {
+                        self.connection_reachable = api_error;
                         self.connection = LoadState::Failed(message);
                         self.selected_pod = None;
                     }
@@ -1416,28 +1790,37 @@ impl KubecraftApp {
                         self.resource_load = ResourceLoad::Ready(list);
                     }
                 }
-                WorkerEvent::MetricsLoaded { context, samples } => {
-                    if self.selected.as_ref() == Some(&context) {
-                        let cpu = samples
-                            .iter()
-                            .filter_map(|sample| sample.cpu_millicores)
-                            .reduce(|left, right| left + right);
-                        let memory = samples
-                            .iter()
-                            .filter_map(|sample| sample.memory_bytes)
-                            .reduce(|left, right| left + right);
-                        self.metrics_history.push_back((cpu, memory));
-                        while self.metrics_history.len() > 48 {
-                            self.metrics_history.pop_front();
+                WorkerEvent::MetricsLoaded {
+                    context,
+                    generation,
+                    request,
+                    snapshot,
+                } => {
+                    if self.metrics_event_current(generation, request) {
+                        self.metrics_in_flight = false;
+                        if self.selected.as_ref() == Some(&context) {
+                            self.metrics_refresh_error = None;
+                            let now = self.started_at.elapsed().as_secs_f64();
+                            self.record_metrics_snapshot(now, &snapshot);
+                            self.metrics = MetricsState::Ready(Arc::new(snapshot));
+                            self.metrics_view_cache = None;
                         }
-                        self.metrics = MetricsState::Ready(samples);
                     }
                 }
-                WorkerEvent::MetricsFailed { context, message } => {
-                    if self.selected.as_ref() == Some(&context)
-                        && !matches!(self.metrics, MetricsState::Ready(_))
-                    {
-                        self.metrics = MetricsState::Failed(message);
+                WorkerEvent::MetricsFailed {
+                    context,
+                    generation,
+                    request,
+                    message,
+                } => {
+                    if self.metrics_event_current(generation, request) {
+                        self.metrics_in_flight = false;
+                        if self.selected.as_ref() == Some(&context) {
+                            self.metrics_refresh_error = Some(message.clone());
+                            if !matches!(self.metrics, MetricsState::Ready(_)) {
+                                self.metrics = MetricsState::Failed(message);
+                            }
+                        }
                     }
                 }
                 WorkerEvent::ExtensionAccessReady {
@@ -1996,16 +2379,192 @@ impl KubecraftApp {
         self.watch_target = Some((active, target));
     }
 
+    fn reset_metrics(&mut self) {
+        self.metrics_generation = self.metrics_generation.wrapping_add(1);
+        self.metrics = MetricsState::Idle;
+        self.metrics_refresh_error = None;
+        self.metrics_in_flight = false;
+        self.metrics_view_cache = None;
+        self.cluster_history.clear();
+        self.node_history.clear();
+        self.node_pod_summaries.clear();
+        self.pod_history.clear();
+        self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
+    }
+
+    fn metrics_event_current(&self, generation: u64, request: u64) -> bool {
+        generation == self.metrics_generation && request == self.metrics_request
+    }
+
+    fn record_metrics_snapshot(&mut self, now: f64, snapshot: &MetricsSnapshot) {
+        let cluster_usage = cluster_usage(snapshot);
+        let cluster_pods = snapshot.pod_resources_available().then_some(
+            snapshot
+                .pod_resources
+                .iter()
+                .filter(|pod| pod.is_active())
+                .count() as f64,
+        );
+        if cluster_usage.is_some() || cluster_pods.is_some() {
+            push_usage_point(
+                &mut self.cluster_history,
+                UsagePoint {
+                    at: now,
+                    cpu: cluster_usage.map(|(cpu, _)| cpu),
+                    memory: cluster_usage.map(|(_, memory)| memory),
+                    pods: cluster_pods,
+                },
+            );
+        }
+
+        self.pod_history.retain(|_, history| {
+            prune_usage_history(history, now);
+            !history.is_empty()
+        });
+        self.node_history.retain(|_, history| {
+            prune_usage_history(history, now);
+            !history.is_empty()
+        });
+
+        let mut node_pod_summaries: HashMap<String, NodePodSummary> = HashMap::new();
+        if snapshot.pod_resources_available() {
+            for pod in snapshot.pod_resources.iter().filter(|pod| pod.is_active()) {
+                if let Some(node) = &pod.node {
+                    node_pod_summaries
+                        .entry(node.clone())
+                        .or_default()
+                        .add_pod(pod);
+                }
+            }
+        }
+
+        let mut node_names: Vec<String> = snapshot
+            .node_resources
+            .iter()
+            .map(|node| node.name.clone())
+            .collect();
+        for node in &snapshot.node_usage {
+            node_names.push(node.name.clone());
+        }
+        node_names.extend(node_pod_summaries.keys().cloned());
+        node_names.sort();
+        node_names.dedup();
+        let selected_node = if self.page == Page::Resource("nav-nodes") {
+            self.selected_resource
+                .as_ref()
+                .map(|(_, name)| name.clone())
+        } else {
+            None
+        };
+        let tracked_nodes = bounded_series_keys(
+            self.node_history.keys().cloned(),
+            &node_names,
+            selected_node,
+            MAX_NODE_HISTORY_SERIES,
+        );
+        let tracked_node_set: HashSet<String> = tracked_nodes.into_iter().collect();
+        self.node_history
+            .retain(|name, _| tracked_node_set.contains(name));
+        let node_usage_by_name: HashMap<&str, &NodeMetricSample> = snapshot
+            .node_usage
+            .iter()
+            .map(|node| (node.name.as_str(), node))
+            .collect();
+        for name in node_names {
+            if !tracked_node_set.contains(&name) {
+                continue;
+            }
+            let usage = node_usage_by_name.get(name.as_str()).copied();
+            let pods = snapshot.pod_resources_available().then(|| {
+                node_pod_summaries
+                    .get(&name)
+                    .map_or(0.0, |summary| summary.pods)
+            });
+            let point = UsagePoint {
+                at: now,
+                cpu: usage.map(|node| node.cpu_millicores),
+                memory: usage.map(|node| node.memory_bytes),
+                pods,
+            };
+            if point.cpu.is_some() || point.memory.is_some() || point.pods.is_some() {
+                push_usage_point(self.node_history.entry(name).or_default(), point);
+            }
+        }
+        self.node_pod_summaries = node_pod_summaries;
+
+        let active_keys: Vec<PodKey> = if snapshot.pod_metrics_available() {
+            snapshot
+                .pod_usage
+                .iter()
+                .map(|sample| {
+                    (
+                        sample.namespace.clone().unwrap_or_default(),
+                        sample.name.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tracked_pods = bounded_series_keys(
+            self.pod_history.keys().cloned(),
+            &active_keys,
+            self.selected_pod.clone(),
+            MAX_POD_HISTORY_SERIES,
+        );
+        let tracked_pod_set: HashSet<PodKey> = tracked_pods.into_iter().collect();
+        self.pod_history
+            .retain(|key, _| tracked_pod_set.contains(key));
+        if snapshot.pod_metrics_available() {
+            for sample in &snapshot.pod_usage {
+                let key = (
+                    sample.namespace.clone().unwrap_or_default(),
+                    sample.name.clone(),
+                );
+                if !tracked_pod_set.contains(&key) {
+                    continue;
+                }
+                push_usage_point(
+                    self.pod_history.entry(key).or_default(),
+                    UsagePoint {
+                        at: now,
+                        cpu: sample.cpu_millicores,
+                        memory: sample.memory_bytes,
+                        pods: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn metrics_needed(&self) -> bool {
+        if self.selected.is_none() {
+            return false;
+        }
+        match self.page {
+            Page::Overview => match &self.connection {
+                LoadState::Ready(_) => true,
+                LoadState::Failed(_) => {
+                    self.connection_reachable || matches!(self.metrics, MetricsState::Ready(_))
+                }
+                _ => false,
+            },
+            Page::Resource("nav-pods") => self.selected_pod.is_some(),
+            Page::Resource("nav-nodes") => {
+                matches!(self.resource_load, ResourceLoad::Ready(_))
+                    && self.selected_resource.is_some()
+            }
+            _ => false,
+        }
+    }
+
     fn ensure_metrics(&mut self, ctx: &egui::Context) {
-        if self.page != Page::Overview
-            || !matches!(self.connection, LoadState::Ready(_))
-            || self.selected.is_none()
-        {
+        if !self.metrics_needed() || self.metrics_in_flight {
             return;
         }
-        if matches!(self.metrics, MetricsState::Loading)
-            || self.last_metrics_refresh.elapsed() < Duration::from_secs(5)
-        {
+        let elapsed = self.last_metrics_refresh.elapsed();
+        if elapsed < Duration::from_secs(5) {
+            ctx.request_repaint_after(Duration::from_secs(5) - elapsed);
             return;
         }
         let Some(active) = self.selected.clone() else {
@@ -2015,28 +2574,50 @@ impl KubecraftApp {
             return;
         };
         self.last_metrics_refresh = Instant::now();
-        if !matches!(self.metrics, MetricsState::Ready(_)) {
+        self.metrics_request = self.metrics_request.wrapping_add(1);
+        let request = self.metrics_request;
+        let generation = self.metrics_generation;
+        self.metrics_in_flight = true;
+        if matches!(self.metrics, MetricsState::Idle) {
             self.metrics = MetricsState::Loading;
         }
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        const METRICS_TIMEOUT: Duration = Duration::from_secs(15);
         runtime.spawn(async move {
-            let result = match &active.source {
-                ContextSource::Default => {
-                    kubecraft_core::metrics::fetch_pod_metrics(&active.name).await
+            let result = tokio::time::timeout(METRICS_TIMEOUT, async {
+                match &active.source {
+                    ContextSource::Default => {
+                        kubecraft_core::metrics::fetch_metrics_snapshot(&active.name).await
+                    }
+                    ContextSource::File(path) => {
+                        kubecraft_core::metrics::fetch_metrics_snapshot_from(path, &active.name)
+                            .await
+                    }
                 }
-                ContextSource::File(path) => {
-                    kubecraft_core::metrics::fetch_pod_metrics_from(path, &active.name).await
-                }
-            };
+            })
+            .await;
             let event = match result {
-                Ok(samples) => WorkerEvent::MetricsLoaded {
+                Ok(Ok(snapshot)) => WorkerEvent::MetricsLoaded {
                     context: active,
-                    samples,
+                    generation,
+                    request,
+                    snapshot,
                 },
-                Err(error) => WorkerEvent::MetricsFailed {
+                Ok(Err(error)) => WorkerEvent::MetricsFailed {
                     context: active,
+                    generation,
+                    request,
                     message: error.to_string(),
+                },
+                Err(_) => WorkerEvent::MetricsFailed {
+                    context: active,
+                    generation,
+                    request,
+                    message: kubecraft_l10n::text_with_args(
+                        "metrics-timeout",
+                        &[("seconds", METRICS_TIMEOUT.as_secs().to_string())],
+                    ),
                 },
             };
             let _ = tx.send(event);
@@ -2966,6 +3547,11 @@ impl KubecraftApp {
                                         start = true;
                                     }
                                 });
+                            if self.connection_reachable
+                                || matches!(self.metrics, MetricsState::Ready(_))
+                            {
+                                self.metrics_ui(ui, p);
+                            }
                         } else if matches!(self.connection, LoadState::Loading) {
                             Frame::new()
                                 .fill(p.content_bg)
@@ -3135,160 +3721,438 @@ impl KubecraftApp {
         open_pods
     }
 
-    fn metrics_ui(&self, ui: &mut egui::Ui, p: &Palette) {
+    fn metrics_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.add_space(16.0);
-        match &self.metrics {
-            MetricsState::Failed(message) if self.metrics_history.is_empty() => {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(4.0)
-                    .inner_margin(16)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(t("metrics-unavailable"))
-                                .strong()
-                                .color(p.color_soft_error),
-                        );
-                        ui.label(
-                            RichText::new(message.as_str())
-                                .size(12.0)
-                                .color(p.text_primary),
-                        );
-                    });
-            }
-            MetricsState::Idle | MetricsState::Loading if self.metrics_history.is_empty() => {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(4.0)
-                    .inner_margin(16)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(t("metrics-loading")).color(p.text_primary));
+        if self.cluster_history.is_empty() {
+            match &self.metrics {
+                MetricsState::Failed(message) => {
+                    metrics_unavailable_card(ui, p, message);
+                    return;
+                }
+                MetricsState::Idle | MetricsState::Loading => {
+                    Frame::new()
+                        .fill(p.content_bg)
+                        .corner_radius(4.0)
+                        .inner_margin(16)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(t("metrics-loading")).color(p.text_primary));
+                            });
                         });
-                    });
+                    return;
+                }
+                MetricsState::Ready(_) => {}
             }
-            MetricsState::Ready(samples) => {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(4.0)
-                    .inner_margin(16)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(t("metrics-title"))
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(8.0);
-                        if samples.is_empty() {
-                            ui.label(RichText::new(t("metrics-empty")).color(p.text_primary));
-                            return;
-                        }
-                        if samples.iter().any(kubecraft_core::MetricSample::is_partial) {
-                            ui.label(
-                                RichText::new(t("metrics-partial"))
-                                    .size(11.0)
-                                    .color(p.color_warning),
-                            );
-                        } else if samples
-                            .iter()
-                            .any(|sample| !sample.is_partial() && sample.is_unavailable())
-                        {
-                            ui.label(
-                                RichText::new(t("metrics-incomplete"))
-                                    .size(11.0)
-                                    .color(p.color_warning),
-                            );
-                        }
-                        let cpu_total = samples
-                            .iter()
-                            .filter_map(|sample| sample.cpu_millicores)
-                            .reduce(|left, right| left + right);
-                        let memory_total = samples
-                            .iter()
-                            .filter_map(|sample| sample.memory_bytes)
-                            .reduce(|left, right| left + right);
-                        if cpu_total.is_none() && memory_total.is_none() {
-                            ui.label(RichText::new(t("metrics-unavailable")).color(p.text_primary));
-                            return;
-                        }
-                        let cpu_values: Vec<Option<f64>> =
-                            self.metrics_history.iter().map(|(cpu, _)| *cpu).collect();
-                        let mem_values: Vec<Option<f64>> = self
-                            .metrics_history
-                            .iter()
-                            .map(|(_, memory)| *memory)
-                            .collect();
-                        ui.horizontal_top(|ui| {
-                            let width = ((ui.available_width() - 24.0) / 2.0).max(200.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(width, 110.0),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    let label = match cpu_total {
-                                        Some(total) => {
-                                            format!("{}  {}", t("metrics-cpu"), format_cpu(total))
-                                        }
-                                        None => format!(
-                                            "{}  {}",
-                                            t("metrics-cpu"),
-                                            t("metrics-unavailable")
-                                        ),
-                                    };
-                                    ui.label(RichText::new(label).size(13.0).color(p.text_primary));
-                                    if cpu_total.is_some() {
-                                        sparkline(ui, p, &cpu_values, p.color_info, 70.0);
-                                    }
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                vec2(width, 110.0),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    let label = match memory_total {
-                                        Some(total) => format!(
-                                            "{}  {}",
-                                            t("metrics-memory"),
-                                            format_memory(total)
-                                        ),
-                                        None => format!(
-                                            "{}  {}",
-                                            t("metrics-memory"),
-                                            t("metrics-unavailable")
-                                        ),
-                                    };
-                                    ui.label(RichText::new(label).size(13.0).color(p.text_primary));
-                                    if memory_total.is_some() {
-                                        sparkline(ui, p, &mem_values, p.color_success, 70.0);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(12.0);
-                        metric_bars(
-                            ui,
-                            p,
-                            &t("metrics-top-cpu"),
-                            samples,
-                            |sample| sample.cpu_millicores,
-                            format_cpu,
-                            p.color_info,
-                        );
-                        ui.add_space(10.0);
-                        metric_bars(
-                            ui,
-                            p,
-                            &t("metrics-top-memory"),
-                            samples,
-                            |sample| sample.memory_bytes,
-                            format_memory,
-                            p.color_success,
-                        );
-                    });
-            }
-            _ => {}
         }
+        let MetricsState::Ready(snapshot) = &self.metrics else {
+            return;
+        };
+        let snapshot = snapshot.clone();
+        let fallback_pods = match &self.connection {
+            LoadState::Ready(pods) => Some(
+                pods.iter()
+                    .filter(|pod| pod.phase != "Succeeded" && pod.phase != "Failed")
+                    .count(),
+            ),
+            _ => None,
+        };
+        let now = self.started_at.elapsed().as_secs_f64();
+        let cache_current = self
+            .metrics_view_cache
+            .as_ref()
+            .is_some_and(|cache| cache.fallback_pods == fallback_pods);
+        if !cache_current {
+            let history = &self.cluster_history;
+            let build_series = |pick: fn(&UsagePoint) -> Option<f64>| {
+                TimeRange::ALL.map(|range| {
+                    let points = filter_history(history, now, range.secs());
+                    Arc::new(series_points(&points, pick))
+                })
+            };
+            let cpu_series = build_series(|point| point.cpu);
+            let memory_series = build_series(|point| point.memory);
+            self.metrics_view_cache = Some(MetricsViewCache {
+                fallback_pods,
+                totals: cluster_totals(&snapshot, fallback_pods),
+                top_cpu: top_pod_samples(&snapshot.pod_usage, |sample| sample.cpu_millicores),
+                top_memory: top_pod_samples(&snapshot.pod_usage, |sample| sample.memory_bytes),
+                cpu_series,
+                memory_series,
+            });
+        }
+        let cache = self
+            .metrics_view_cache
+            .as_ref()
+            .expect("metrics view cache was just populated");
+        let totals = cache.totals;
+        let colors = chart_colors(p);
+
+        let mut metric = self.overview_metric;
+        let mut range = self.overview_range;
+        let total_width = ui.available_width().max(260.0);
+        let gap = 12.0;
+        let wide = total_width >= 760.0;
+        let donut_column_width = if wide {
+            ((total_width - 300.0 - 3.0 * gap) / 3.0).clamp(110.0, 175.0)
+        } else {
+            ((total_width - 2.0 * gap) / 3.0).max(90.0)
+        };
+        let chart_width = if wide {
+            (total_width - 3.0 * donut_column_width - 3.0 * gap).max(280.0)
+        } else {
+            total_width
+        };
+        let draw_chart = |ui: &mut egui::Ui, metric: &mut ResourceMetric, range: &mut TimeRange| {
+            ui.horizontal(|ui| {
+                for (candidate, label) in [
+                    (ResourceMetric::Cpu, t("metrics-cpu")),
+                    (ResourceMetric::Memory, t("metrics-memory")),
+                ] {
+                    let active = *metric == candidate;
+                    let button =
+                        egui::Button::new(RichText::new(label).size(12.0).color(if active {
+                            p.text_on_primary
+                        } else {
+                            p.text_accent
+                        }))
+                        .fill(if active { p.primary } else { p.layout_bg })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(3.0);
+                    if ui.add(button).clicked() {
+                        *metric = candidate;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button(
+                        format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
+                        |ui| {
+                            for candidate in TimeRange::ALL {
+                                if ui.button(t(candidate.label_key())).clicked() {
+                                    *range = candidate;
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            let (unit, usage_points, requests, limits, allocatable, capacity) = match *metric {
+                ResourceMetric::Cpu => (
+                    MetricUnit::Cpu,
+                    cache.cpu_series[range.index()].clone(),
+                    totals.cpu_requests,
+                    totals.cpu_limits,
+                    totals.cpu_allocatable,
+                    totals.cpu_capacity,
+                ),
+                ResourceMetric::Memory => (
+                    MetricUnit::Memory,
+                    cache.memory_series[range.index()].clone(),
+                    totals.memory_requests,
+                    totals.memory_limits,
+                    totals.memory_allocatable,
+                    totals.memory_capacity,
+                ),
+            };
+            let mut series = vec![ChartSeries::new(
+                t("graph-usage"),
+                colors.usage,
+                ChartData::History(usage_points),
+            )];
+            for (label_key, value, color) in [
+                ("graph-requests", requests, colors.requests),
+                ("graph-limits", limits, colors.limits),
+                ("graph-allocatable", allocatable, colors.allocatable),
+                ("graph-capacity", capacity, colors.capacity),
+            ] {
+                if let Some(value) = value {
+                    series.push(ChartSeries::new(
+                        t(label_key),
+                        color,
+                        ChartData::Constant(value),
+                    ));
+                }
+            }
+            time_series_chart(ui, p, &series, now, range.secs(), unit, 220.0);
+            ui.add_space(4.0);
+            chart_legend(ui, p, &series, unit, now);
+        };
+
+        if wide {
+            ui.set_min_width(total_width);
+            ui.label(
+                RichText::new(t("metrics-title"))
+                    .strong()
+                    .color(p.text_accent),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                metrics_panel(ui, p, chart_width, 310.0, |ui| {
+                    draw_chart(ui, &mut metric, &mut range);
+                });
+                overview_donut_cards(ui, p, &totals, donut_column_width);
+            });
+        } else {
+            ui.label(
+                RichText::new(t("metrics-title"))
+                    .strong()
+                    .color(p.text_accent),
+            );
+            ui.add_space(8.0);
+            metrics_panel(ui, p, chart_width, 310.0, |ui| {
+                draw_chart(ui, &mut metric, &mut range);
+            });
+            ui.add_space(12.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                overview_donut_cards(ui, p, &totals, donut_column_width);
+            });
+        }
+        self.overview_metric = metric;
+        self.overview_range = range;
+
+        metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 8.0);
+
+        ui.add_space(16.0);
+        metrics_panel(ui, p, ui.available_width(), 180.0, |ui| {
+            ui.label(
+                RichText::new(t("metrics-title"))
+                    .strong()
+                    .color(p.text_accent),
+            );
+            ui.add_space(8.0);
+            metric_bars(
+                ui,
+                p,
+                &t("metrics-top-cpu"),
+                &cache.top_cpu,
+                |sample| sample.cpu_millicores,
+                format_cpu,
+                p.color_info,
+            );
+            ui.add_space(10.0);
+            metric_bars(
+                ui,
+                p,
+                &t("metrics-top-memory"),
+                &cache.top_memory,
+                |sample| sample.memory_bytes,
+                format_memory,
+                p.color_success,
+            );
+        });
+    }
+
+    fn node_graph_ui(&mut self, ui: &mut egui::Ui, p: &Palette, node_name: &str) {
+        let mut tab = self.node_tab;
+        let mut range = self.node_range;
+        let snapshot = match &self.metrics {
+            MetricsState::Ready(snapshot) => Some(snapshot.clone()),
+            _ => None,
+        };
+        ui.horizontal(|ui| {
+            for (candidate, label) in [
+                (NodeGraphTab::Cpu, t("metrics-cpu")),
+                (NodeGraphTab::Memory, t("metrics-memory")),
+                (NodeGraphTab::Pods, t("graph-pods")),
+            ] {
+                if tab_button(ui, p, &label, tab == candidate) {
+                    tab = candidate;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.menu_button(
+                format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
+                |ui| {
+                    for candidate in TimeRange::ALL {
+                        if ui.button(t(candidate.label_key())).clicked() {
+                            range = candidate;
+                            ui.close();
+                        }
+                    }
+                },
+            );
+        });
+        self.node_tab = tab;
+        self.node_range = range;
+        let Some(snapshot) = snapshot else {
+            metrics_pending_hint(ui, p, &self.metrics);
+            return;
+        };
+        let now = self.started_at.elapsed().as_secs_f64();
+        let points = self
+            .node_history
+            .get(node_name)
+            .map(|history| filter_history(history, now, range.secs()))
+            .unwrap_or_default();
+        let node = if snapshot.node_resources_available() {
+            snapshot
+                .node_resources
+                .binary_search_by(|node| node.name.as_str().cmp(node_name))
+                .ok()
+                .and_then(|index| snapshot.node_resources.get(index))
+        } else {
+            None
+        };
+        let summary = snapshot.pod_resources_available().then(|| {
+            self.node_pod_summaries
+                .get(node_name)
+                .copied()
+                .unwrap_or_default()
+        });
+        let pod_requests_cpu = summary.map(|summary| summary.cpu_requests);
+        let pod_requests_memory = summary.map(|summary| summary.memory_requests);
+        let pod_limits_cpu = summary.and_then(|summary| summary.cpu_limits.into_option());
+        let pod_limits_memory = summary.and_then(|summary| summary.memory_limits.into_option());
+        let colors = chart_colors(p);
+        let (unit, usage_points, requests, limits, allocatable, capacity) = match tab {
+            NodeGraphTab::Cpu => (
+                MetricUnit::Cpu,
+                series_points(&points, |point| point.cpu),
+                pod_requests_cpu,
+                pod_limits_cpu,
+                node.and_then(|node| node.cpu_allocatable_millicores),
+                node.and_then(|node| node.cpu_capacity_millicores),
+            ),
+            NodeGraphTab::Memory => (
+                MetricUnit::Memory,
+                series_points(&points, |point| point.memory),
+                pod_requests_memory,
+                pod_limits_memory,
+                node.and_then(|node| node.memory_allocatable_bytes),
+                node.and_then(|node| node.memory_capacity_bytes),
+            ),
+            NodeGraphTab::Pods => (
+                MetricUnit::Pods,
+                series_points(&points, |point| point.pods),
+                None,
+                None,
+                node.and_then(|node| node.pods_allocatable)
+                    .map(|pods| pods as f64),
+                node.and_then(|node| node.pods_capacity)
+                    .map(|pods| pods as f64),
+            ),
+        };
+        let mut series = vec![ChartSeries::new(
+            t("graph-usage"),
+            colors.usage,
+            ChartData::History(Arc::new(usage_points)),
+        )];
+        for (label_key, value, color) in [
+            ("graph-requests", requests, colors.requests),
+            ("graph-limits", limits, colors.limits),
+            ("graph-allocatable", allocatable, colors.allocatable),
+            ("graph-capacity", capacity, colors.capacity),
+        ] {
+            if let Some(value) = value {
+                series.push(ChartSeries::new(
+                    t(label_key),
+                    color,
+                    ChartData::Constant(value),
+                ));
+            }
+        }
+        time_series_chart(ui, p, &series, now, range.secs(), unit, 170.0);
+        ui.add_space(4.0);
+        chart_legend(ui, p, &series, unit, now);
+        metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 6.0);
+    }
+
+    fn pod_graph_ui(&mut self, ui: &mut egui::Ui, p: &Palette, namespace: &str, name: &str) {
+        let mut tab = self.pod_tab;
+        let mut range = self.pod_range;
+        let snapshot = match &self.metrics {
+            MetricsState::Ready(snapshot) => Some(snapshot.clone()),
+            _ => None,
+        };
+        ui.horizontal(|ui| {
+            for (candidate, label) in [
+                (ResourceMetric::Cpu, t("metrics-cpu")),
+                (ResourceMetric::Memory, t("metrics-memory")),
+            ] {
+                if tab_button(ui, p, &label, tab == candidate) {
+                    tab = candidate;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.menu_button(
+                format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
+                |ui| {
+                    for candidate in TimeRange::ALL {
+                        if ui.button(t(candidate.label_key())).clicked() {
+                            range = candidate;
+                            ui.close();
+                        }
+                    }
+                },
+            );
+        });
+        self.pod_tab = tab;
+        self.pod_range = range;
+        let Some(snapshot) = snapshot else {
+            metrics_pending_hint(ui, p, &self.metrics);
+            return;
+        };
+        let now = self.started_at.elapsed().as_secs_f64();
+        let points = self
+            .pod_history
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .map(|history| filter_history(history, now, range.secs()))
+            .unwrap_or_default();
+        let pod = if snapshot.pod_resources_available() {
+            snapshot
+                .pod_resources
+                .binary_search_by(|pod| {
+                    (pod.namespace.as_str(), pod.name.as_str()).cmp(&(namespace, name))
+                })
+                .ok()
+                .and_then(|index| snapshot.pod_resources.get(index))
+        } else {
+            None
+        };
+        let colors = chart_colors(p);
+        let (unit, usage, requests, limits) = match tab {
+            ResourceMetric::Cpu => (
+                MetricUnit::Cpu,
+                series_points(&points, |point| point.cpu),
+                pod.map(|pod| pod.cpu_request_millicores),
+                pod.and_then(|pod| pod.cpu_limit_millicores),
+            ),
+            ResourceMetric::Memory => (
+                MetricUnit::Memory,
+                series_points(&points, |point| point.memory),
+                pod.map(|pod| pod.memory_request_bytes),
+                pod.and_then(|pod| pod.memory_limit_bytes),
+            ),
+        };
+        let mut series = vec![ChartSeries::new(
+            t("graph-usage"),
+            colors.usage,
+            ChartData::History(Arc::new(usage)),
+        )];
+        for (label_key, value, color) in [
+            ("graph-requests", requests, colors.requests),
+            ("graph-limits", limits, colors.limits),
+        ] {
+            if let Some(value) = value {
+                series.push(ChartSeries::new(
+                    t(label_key),
+                    color,
+                    ChartData::Constant(value),
+                ));
+            }
+        }
+        time_series_chart(ui, p, &series, now, range.secs(), unit, 160.0);
+        ui.add_space(4.0);
+        chart_legend(ui, p, &series, unit, now);
+        metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 6.0);
     }
 
     fn pods_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -4660,6 +5524,12 @@ impl KubecraftApp {
                                 ui.label(RichText::new(t("no-value")).color(p.text_primary));
                                 return;
                             };
+                            if title_key == "nav-nodes" {
+                                metrics_panel(ui, p, ui.available_width(), 0.0, |ui| {
+                                    self.node_graph_ui(ui, p, &selected.1);
+                                });
+                                ui.add_space(16.0);
+                            }
                             let name_label = t("pod-name");
                             let namespace_label = t("pod-namespace");
                             let age_label = t("pod-created-label");
@@ -5058,6 +5928,10 @@ impl KubecraftApp {
                     });
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+                        metrics_panel(ui, p, ui.available_width(), 0.0, |ui| {
+                            self.pod_graph_ui(ui, p, &selected.0, &selected.1);
+                        });
+                        ui.add_space(16.0);
                         if let Some(pod) = &pod {
                             let none = t("no-value");
                             detail_section(
@@ -6128,6 +7002,393 @@ fn card(ui: &mut egui::Ui, p: &Palette, width: f32, title: &str, add: impl FnOnc
     });
 }
 
+fn metrics_panel(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    width: f32,
+    min_height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        vec2(width, min_height),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            Frame::new()
+                .fill(p.content_bg)
+                .corner_radius(4.0)
+                .inner_margin(16)
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2((width - 32.0).max(80.0), (min_height - 32.0).max(0.0)));
+                    add(ui);
+                });
+        },
+    );
+}
+
+fn metrics_unavailable_card(ui: &mut egui::Ui, p: &Palette, message: &str) {
+    Frame::new()
+        .fill(p.content_bg)
+        .corner_radius(4.0)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(t("metrics-unavailable"))
+                    .strong()
+                    .color(p.color_soft_error),
+            );
+            ui.label(RichText::new(message).size(12.0).color(p.text_primary));
+        });
+}
+
+fn metric_warning(ui: &mut egui::Ui, p: &Palette, label_key: &str, message: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(t(label_key))
+                .size(11.0)
+                .strong()
+                .color(p.color_soft_error),
+        );
+        ui.label(RichText::new(message).size(11.0).color(p.text_primary));
+    });
+}
+
+/// Nodes present in the successful Nodes list that have no NodeMetrics sample. Cluster
+/// CPU/memory usage is withheld until every listed node is sampled so partial coverage is
+/// never presented as a complete total.
+fn missing_node_metric_count(snapshot: &MetricsSnapshot) -> usize {
+    if !snapshot.node_resources_available() || !snapshot.node_metrics_available() {
+        return 0;
+    }
+    let sampled: HashSet<&str> = snapshot
+        .node_usage
+        .iter()
+        .map(|sample| sample.name.as_str())
+        .collect();
+    snapshot
+        .node_resources
+        .iter()
+        .filter(|node| !sampled.contains(node.name.as_str()))
+        .count()
+}
+
+fn usage_warning(snapshot: &MetricsSnapshot) -> Option<String> {
+    let mut messages = Vec::new();
+    if snapshot.pod_usage_skipped > 0 {
+        messages.push(kubecraft_l10n::text_with_args(
+            "metrics-pod-samples-ignored",
+            &[("count", snapshot.pod_usage_skipped.to_string())],
+        ));
+    }
+    if snapshot.node_usage_skipped > 0 {
+        messages.push(kubecraft_l10n::text_with_args(
+            "metrics-node-samples-ignored",
+            &[("count", snapshot.node_usage_skipped.to_string())],
+        ));
+    }
+    let missing_nodes = missing_node_metric_count(snapshot);
+    if missing_nodes > 0 {
+        messages.push(kubecraft_l10n::text_with_args(
+            "metrics-nodes-missing-samples",
+            &[("count", missing_nodes.to_string())],
+        ));
+    }
+    if snapshot.pod_usage.iter().any(MetricSample::is_partial) {
+        messages.push(kubecraft_l10n::text("metrics-partial"));
+    } else if snapshot
+        .pod_usage
+        .iter()
+        .any(|sample| !sample.is_partial() && sample.is_unavailable())
+    {
+        messages.push(kubecraft_l10n::text("metrics-incomplete"));
+    }
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages.join(" · "))
+    }
+}
+
+fn section_error_message(sections: [(&str, Option<&str>, Option<u64>); 2]) -> Option<String> {
+    let mut messages = Vec::new();
+    for (section, error, timeout_secs) in sections {
+        if let Some(error) = error {
+            messages.push(kubecraft_l10n::text_with_args(
+                "metrics-section-error",
+                &[
+                    ("section", section.to_owned()),
+                    ("message", error.to_owned()),
+                ],
+            ));
+        }
+        if let Some(seconds) = timeout_secs {
+            let timeout = kubecraft_l10n::text_with_args(
+                "metrics-timeout",
+                &[("seconds", seconds.to_string())],
+            );
+            messages.push(kubecraft_l10n::text_with_args(
+                "metrics-section-timeout",
+                &[("section", section.to_owned()), ("timeout", timeout)],
+            ));
+        }
+    }
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages.join(" · "))
+    }
+}
+
+fn metric_snapshot_warnings(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    snapshot: &MetricsSnapshot,
+    refresh_error: Option<&str>,
+    spacing: f32,
+) {
+    if let Some(message) = section_error_message([
+        (
+            "PodMetrics",
+            snapshot.pod_usage_error.as_deref(),
+            snapshot.pod_usage_timeout_secs,
+        ),
+        (
+            "NodeMetrics",
+            snapshot.node_usage_error.as_deref(),
+            snapshot.node_usage_timeout_secs,
+        ),
+    ]) {
+        ui.add_space(spacing);
+        metric_warning(ui, p, "metrics-unavailable", &message);
+    }
+    if let Some(message) = section_error_message([
+        (
+            "Pods",
+            snapshot.pod_resources_error.as_deref(),
+            snapshot.pod_resources_timeout_secs,
+        ),
+        (
+            "Nodes",
+            snapshot.node_resources_error.as_deref(),
+            snapshot.node_resources_timeout_secs,
+        ),
+    ]) {
+        ui.add_space(spacing);
+        metric_warning(ui, p, "metrics-resources-unavailable", &message);
+    }
+    if let Some(message) = usage_warning(snapshot) {
+        ui.add_space(spacing);
+        metric_warning(ui, p, "metrics-partial-usage", &message);
+    }
+    if let Some(message) = refresh_error {
+        ui.add_space(spacing);
+        metric_warning(ui, p, "metrics-refresh-failed", message);
+    }
+}
+
+fn metrics_pending_hint(ui: &mut egui::Ui, p: &Palette, state: &MetricsState) {
+    Frame::new()
+        .fill(p.main_bg)
+        .corner_radius(3.0)
+        .inner_margin(12)
+        .show(ui, |ui| match state {
+            MetricsState::Failed(message) => {
+                ui.label(
+                    RichText::new(t("metrics-unavailable"))
+                        .size(12.0)
+                        .strong()
+                        .color(p.color_soft_error),
+                );
+                ui.label(
+                    RichText::new(message.as_str())
+                        .size(11.0)
+                        .color(p.text_primary),
+                );
+            }
+            _ => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(t("metrics-loading"))
+                            .size(12.0)
+                            .color(p.text_primary),
+                    );
+                });
+            }
+        });
+}
+
+fn tab_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(if active {
+            p.text_on_primary
+        } else {
+            p.text_accent
+        }))
+        .fill(if active { p.primary } else { p.layout_bg })
+        .stroke(Stroke::NONE)
+        .corner_radius(3.0),
+    )
+    .clicked()
+}
+
+fn overview_donut_cards(ui: &mut egui::Ui, p: &Palette, totals: &ClusterTotals, width: f32) {
+    let colors = chart_colors(p);
+    resource_donut_card(
+        ui,
+        p,
+        width,
+        &t("metrics-cpu"),
+        totals.cpu_usage,
+        totals.cpu_requests,
+        totals.cpu_limits,
+        totals.cpu_allocatable,
+        totals.cpu_capacity,
+        MetricUnit::Cpu,
+        colors.usage,
+    );
+    resource_donut_card(
+        ui,
+        p,
+        width,
+        &t("metrics-memory"),
+        totals.memory_usage,
+        totals.memory_requests,
+        totals.memory_limits,
+        totals.memory_allocatable,
+        totals.memory_capacity,
+        MetricUnit::Memory,
+        colors.usage,
+    );
+    pods_donut_card(ui, p, width, totals.pods_usage, totals.pods_capacity);
+}
+
+fn optional_metric(value: Option<f64>, unit: MetricUnit) -> String {
+    value.map_or_else(|| t("no-value"), |value| unit.format(value))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resource_donut_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    width: f32,
+    title: &str,
+    usage: Option<f64>,
+    requests: Option<f64>,
+    limits: Option<f64>,
+    allocatable: Option<f64>,
+    capacity: Option<f64>,
+    unit: MetricUnit,
+    color: Color32,
+) {
+    let colors = chart_colors(p);
+    metrics_panel(ui, p, width, 310.0, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(title).size(12.0).color(p.text_primary));
+            let diameter = (width - 48.0).clamp(76.0, 128.0);
+            let denominator = capacity
+                .filter(|value| *value > 0.0)
+                .or_else(|| allocatable.filter(|value| *value > 0.0));
+            let fraction = match (usage, denominator) {
+                (Some(usage), Some(denominator)) if denominator > 0.0 => usage / denominator,
+                _ => 0.0,
+            };
+            let requests_fraction = match (requests, denominator) {
+                (Some(requests), Some(denominator)) if denominator > 0.0 => {
+                    Some(requests / denominator)
+                }
+                _ => None,
+            };
+            let center = if usage.is_some() && denominator.is_some() {
+                format!("{:.0}%", fraction * 100.0)
+            } else {
+                t("no-value")
+            };
+            donut_chart(ui, p, diameter, fraction, requests_fraction, color, &center);
+        });
+        ui.add_space(6.0);
+        legend_row(
+            ui,
+            p,
+            color,
+            &t("graph-usage"),
+            &optional_metric(usage, unit),
+        );
+        legend_row(
+            ui,
+            p,
+            colors.requests,
+            &t("graph-requests"),
+            &optional_metric(requests, unit),
+        );
+        legend_row(
+            ui,
+            p,
+            colors.limits,
+            &t("graph-limits"),
+            &optional_metric(limits, unit),
+        );
+        legend_row(
+            ui,
+            p,
+            colors.allocatable,
+            &t("graph-allocatable-capacity"),
+            &optional_metric(allocatable, unit),
+        );
+        legend_row(
+            ui,
+            p,
+            colors.capacity,
+            &t("graph-capacity"),
+            &optional_metric(capacity, unit),
+        );
+    });
+}
+
+fn pods_donut_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    width: f32,
+    usage: Option<f64>,
+    capacity: Option<f64>,
+) {
+    let colors = chart_colors(p);
+    metrics_panel(ui, p, width, 310.0, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(t("graph-pods"))
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            let diameter = (width - 48.0).clamp(76.0, 128.0);
+            let fraction = match (usage, capacity) {
+                (Some(usage), Some(capacity)) if capacity > 0.0 => usage / capacity,
+                _ => 0.0,
+            };
+            let center = if usage.is_some() && capacity.is_some_and(|capacity| capacity > 0.0) {
+                format!("{:.0}%", fraction * 100.0)
+            } else {
+                t("no-value")
+            };
+            donut_chart(ui, p, diameter, fraction, None, colors.requests, &center);
+        });
+        ui.add_space(6.0);
+        legend_row(
+            ui,
+            p,
+            colors.requests,
+            &t("graph-usage"),
+            &optional_metric(usage, MetricUnit::Pods),
+        );
+        legend_row(
+            ui,
+            p,
+            colors.capacity,
+            &t("graph-capacity"),
+            &optional_metric(capacity, MetricUnit::Pods),
+        );
+    });
+}
+
 fn page_loadable(title_key: &'static str) -> bool {
     kubecraft_core::resource_supported(title_key)
         || matches!(title_key, "nav-releases" | "nav-charts")
@@ -6252,20 +7513,11 @@ fn terminal_key_bytes(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -
 }
 
 fn format_cpu(millicores: f64) -> String {
-    if millicores >= 1000.0 {
-        format!("{:.2} cores", millicores / 1000.0)
-    } else {
-        format!("{millicores:.0}m")
-    }
+    MetricUnit::Cpu.format(millicores)
 }
 
 fn format_memory(bytes: f64) -> String {
-    let gib = bytes / (1024.0 * 1024.0 * 1024.0);
-    if gib >= 1.0 {
-        format!("{gib:.2} GiB")
-    } else {
-        format!("{:.1} MiB", bytes / (1024.0 * 1024.0))
-    }
+    MetricUnit::Memory.format(bytes)
 }
 
 fn shorten_name(name: &str, max_chars: usize) -> String {
@@ -6278,43 +7530,20 @@ fn shorten_name(name: &str, max_chars: usize) -> String {
     }
 }
 
-fn sparkline(ui: &mut egui::Ui, p: &Palette, values: &[Option<f64>], color: Color32, height: f32) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, p.main_bg);
-    for index in 1..4 {
-        let y = rect.top() + rect.height() * index as f32 / 4.0;
-        ui.painter().line_segment(
-            [pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(1.0, p.border),
-        );
-    }
-    if values.len() < 2 {
-        return;
-    }
-    let max = values
+fn top_pod_samples(
+    samples: &[MetricSample],
+    value: fn(&MetricSample) -> Option<f64>,
+) -> Vec<MetricSample> {
+    let mut sorted: Vec<(&MetricSample, f64)> = samples
         .iter()
-        .flatten()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let points: Vec<Option<egui::Pos2>> = values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let value = (*value)?;
-            let x = rect.left() + rect.width() * index as f32 / (values.len() - 1) as f32;
-            let y =
-                rect.bottom() - (rect.height() * (value / max) as f32).clamp(0.0, rect.height());
-            Some(pos2(x, y))
-        })
+        .filter_map(|sample| value(sample).map(|amount| (sample, amount)))
         .collect();
-    for pair in points.windows(2) {
-        if let (Some(left), Some(right)) = (pair[0], pair[1]) {
-            ui.painter()
-                .line_segment([left, right], Stroke::new(2.0, color));
-        }
-    }
+    sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.truncate(5);
+    sorted
+        .into_iter()
+        .map(|(sample, _)| sample.clone())
+        .collect()
 }
 
 fn metric_bars(
@@ -6954,6 +8183,417 @@ mod tests {
         assert!(!extension_event_current(2, Some(&context_a), 1, &context_a));
         assert!(!extension_event_current(2, Some(&context_b), 2, &context_a));
         assert!(!extension_event_current(2, None, 2, &context_a));
+    }
+
+    #[test]
+    fn cluster_totals_sum_usage_requests_and_capacity() {
+        let snapshot = MetricsSnapshot {
+            pod_usage: vec![MetricSample {
+                name: "api-1".to_owned(),
+                namespace: Some("shop".to_owned()),
+                cpu_millicores: Some(100.0),
+                memory_bytes: Some(1000.0),
+                dropped_containers: 0,
+            }],
+            node_usage: vec![kubecraft_core::NodeMetricSample {
+                name: "node-a".to_owned(),
+                cpu_millicores: 400.0,
+                memory_bytes: 4000.0,
+            }],
+            pod_resources: vec![
+                kubecraft_core::PodResources {
+                    name: "api-1".to_owned(),
+                    namespace: "shop".to_owned(),
+                    node: Some("node-a".to_owned()),
+                    phase: "Running".to_owned(),
+                    cpu_request_millicores: 250.0,
+                    cpu_limit_millicores: Some(500.0),
+                    memory_request_bytes: 2000.0,
+                    memory_limit_bytes: Some(4000.0),
+                },
+                kubecraft_core::PodResources {
+                    name: "worker-0".to_owned(),
+                    namespace: "batch".to_owned(),
+                    node: Some("node-b".to_owned()),
+                    phase: "Pending".to_owned(),
+                    cpu_request_millicores: 150.0,
+                    cpu_limit_millicores: Some(300.0),
+                    memory_request_bytes: 1000.0,
+                    memory_limit_bytes: Some(2000.0),
+                },
+                kubecraft_core::PodResources {
+                    name: "job-0".to_owned(),
+                    namespace: "batch".to_owned(),
+                    node: Some("node-a".to_owned()),
+                    phase: "Succeeded".to_owned(),
+                    cpu_request_millicores: 900.0,
+                    cpu_limit_millicores: Some(900.0),
+                    memory_request_bytes: 900.0,
+                    memory_limit_bytes: Some(900.0),
+                },
+            ],
+            node_resources: vec![kubecraft_core::NodeResources {
+                name: "node-a".to_owned(),
+                cpu_capacity_millicores: Some(2000.0),
+                cpu_allocatable_millicores: Some(1800.0),
+                memory_capacity_bytes: Some(8000.0),
+                memory_allocatable_bytes: Some(7000.0),
+                pods_capacity: Some(110),
+                pods_allocatable: Some(100),
+            }],
+            ..MetricsSnapshot::default()
+        };
+        let totals = cluster_totals(&snapshot, None);
+        assert_eq!(totals.cpu_usage, Some(400.0));
+        assert_eq!(totals.memory_usage, Some(4000.0));
+        assert_eq!(totals.cpu_requests, Some(400.0));
+        assert_eq!(totals.cpu_limits, Some(800.0));
+        assert_eq!(totals.cpu_allocatable, Some(1800.0));
+        assert_eq!(totals.cpu_capacity, Some(2000.0));
+        assert_eq!(totals.memory_requests, Some(3000.0));
+        assert_eq!(totals.memory_limits, Some(6000.0));
+        assert_eq!(totals.pods_usage, Some(2.0));
+        assert_eq!(totals.pods_capacity, Some(110.0));
+    }
+
+    #[test]
+    fn unbounded_pod_limit_makes_the_cluster_limit_incomplete() {
+        let snapshot = MetricsSnapshot {
+            pod_resources: vec![
+                kubecraft_core::PodResources {
+                    name: "api-1".to_owned(),
+                    namespace: "shop".to_owned(),
+                    node: Some("node-a".to_owned()),
+                    phase: "Running".to_owned(),
+                    cpu_request_millicores: 250.0,
+                    cpu_limit_millicores: Some(500.0),
+                    memory_request_bytes: 2000.0,
+                    memory_limit_bytes: None,
+                },
+                kubecraft_core::PodResources {
+                    name: "worker-0".to_owned(),
+                    namespace: "batch".to_owned(),
+                    node: Some("node-b".to_owned()),
+                    phase: "Running".to_owned(),
+                    cpu_request_millicores: 150.0,
+                    cpu_limit_millicores: None,
+                    memory_request_bytes: 1000.0,
+                    memory_limit_bytes: Some(2000.0),
+                },
+            ],
+            ..MetricsSnapshot::default()
+        };
+        let totals = cluster_totals(&snapshot, None);
+        assert_eq!(totals.cpu_requests, Some(400.0));
+        assert_eq!(totals.cpu_limits, None);
+        assert_eq!(totals.memory_requests, Some(3000.0));
+        assert_eq!(totals.memory_limits, None);
+    }
+
+    #[test]
+    fn cluster_usage_requires_node_metrics_and_reports_unavailable() {
+        let pod_only = MetricsSnapshot {
+            pod_usage: vec![MetricSample {
+                name: "api-1".to_owned(),
+                namespace: None,
+                cpu_millicores: Some(120.0),
+                memory_bytes: Some(2048.0),
+                dropped_containers: 0,
+            }],
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(cluster_usage(&pod_only), None);
+        assert_eq!(cluster_totals(&pod_only, Some(7)).pods_usage, Some(0.0));
+        assert_eq!(cluster_usage(&MetricsSnapshot::default()), None);
+        assert_eq!(
+            cluster_totals(&MetricsSnapshot::default(), None).cpu_usage,
+            None
+        );
+
+        let unavailable = MetricsSnapshot {
+            pod_usage_error: Some("forbidden".to_owned()),
+            node_usage_error: Some("forbidden".to_owned()),
+            pod_resources_error: Some("forbidden".to_owned()),
+            node_resources_error: Some("forbidden".to_owned()),
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(cluster_usage(&unavailable), None);
+        assert_eq!(cluster_totals(&unavailable, Some(7)).pods_usage, Some(7.0));
+        assert_eq!(cluster_totals(&unavailable, None).pods_usage, None);
+        assert_eq!(cluster_totals(&unavailable, None).cpu_requests, None);
+        assert_eq!(cluster_totals(&unavailable, None).cpu_allocatable, None);
+    }
+
+    #[test]
+    fn section_timeout_messages_use_localized_timeout_text() {
+        let message = section_error_message([
+            ("PodMetrics", Some("forbidden"), None),
+            ("NodeMetrics", None, Some(10)),
+        ])
+        .expect("message");
+        assert_eq!(
+            message,
+            "PodMetrics: forbidden · NodeMetrics: Metrics request timed out after 10s"
+        );
+        assert_eq!(
+            section_error_message([("Pods", None, None), ("Nodes", None, None)]),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_node_metric_samples_are_counted_and_warned() {
+        let snapshot = MetricsSnapshot {
+            node_usage: vec![kubecraft_core::NodeMetricSample {
+                name: "node-a".to_owned(),
+                cpu_millicores: 1000.0,
+                memory_bytes: 2000.0,
+            }],
+            node_resources: vec![
+                kubecraft_core::NodeResources {
+                    name: "node-a".to_owned(),
+                    cpu_capacity_millicores: Some(2000.0),
+                    cpu_allocatable_millicores: Some(1800.0),
+                    memory_capacity_bytes: Some(4000.0),
+                    memory_allocatable_bytes: Some(3800.0),
+                    pods_capacity: Some(110),
+                    pods_allocatable: Some(100),
+                },
+                kubecraft_core::NodeResources {
+                    name: "node-b".to_owned(),
+                    cpu_capacity_millicores: Some(2000.0),
+                    cpu_allocatable_millicores: Some(1800.0),
+                    memory_capacity_bytes: Some(4000.0),
+                    memory_allocatable_bytes: Some(3800.0),
+                    pods_capacity: Some(110),
+                    pods_allocatable: Some(100),
+                },
+            ],
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(missing_node_metric_count(&snapshot), 1);
+        assert!(usage_warning(&snapshot).is_some());
+        let with_error = MetricsSnapshot {
+            node_usage_error: Some("forbidden".to_owned()),
+            ..snapshot
+        };
+        assert_eq!(missing_node_metric_count(&with_error), 0);
+    }
+
+    #[test]
+    fn top_pod_samples_are_sorted_and_capped() {
+        use kubecraft_core::MetricSample;
+        let samples: Vec<MetricSample> = (0..8)
+            .map(|index| MetricSample {
+                name: format!("pod-{index}"),
+                namespace: Some("shop".to_owned()),
+                cpu_millicores: Some(index as f64),
+                memory_bytes: Some((index * 10) as f64),
+                dropped_containers: 0,
+            })
+            .collect();
+        let top = top_pod_samples(&samples, |sample| sample.cpu_millicores);
+        assert_eq!(top.len(), 5);
+        assert_eq!(top[0].name, "pod-7");
+        assert_eq!(top[4].name, "pod-3");
+    }
+
+    #[test]
+    fn node_pod_summary_aggregates_requests_limits_and_counts() {
+        let mut summary = NodePodSummary::default();
+        summary.add_pod(&kubecraft_core::PodResources {
+            name: "api-1".to_owned(),
+            namespace: "shop".to_owned(),
+            node: Some("node-a".to_owned()),
+            phase: "Running".to_owned(),
+            cpu_request_millicores: 250.0,
+            cpu_limit_millicores: Some(500.0),
+            memory_request_bytes: 2000.0,
+            memory_limit_bytes: Some(4000.0),
+        });
+        summary.add_pod(&kubecraft_core::PodResources {
+            name: "worker-0".to_owned(),
+            namespace: "batch".to_owned(),
+            node: Some("node-a".to_owned()),
+            phase: "Running".to_owned(),
+            cpu_request_millicores: 150.0,
+            cpu_limit_millicores: None,
+            memory_request_bytes: 1000.0,
+            memory_limit_bytes: Some(2000.0),
+        });
+        assert_eq!(summary.pods, 2.0);
+        assert_eq!(summary.cpu_requests, 400.0);
+        assert_eq!(summary.memory_requests, 3000.0);
+        assert_eq!(summary.cpu_limits.into_option(), None);
+        assert_eq!(summary.memory_limits.into_option(), Some(6000.0));
+
+        let empty = NodePodSummary::default();
+        assert_eq!(empty.cpu_limits.into_option(), None);
+        assert_eq!(empty.memory_limits.into_option(), None);
+        let snapshot = MetricsSnapshot::default();
+        let totals = cluster_totals(&snapshot, None);
+        assert_eq!(totals.cpu_limits, None);
+        assert_eq!(totals.memory_limits, None);
+    }
+
+    #[test]
+    fn bounded_series_keys_reserve_selected_and_cap_tracking() {
+        let active = vec!["a", "b", "c", "d"];
+        let existing = vec!["c", "old"];
+        let tracked = bounded_series_keys(existing.into_iter(), &active, Some("d"), 3);
+        assert_eq!(tracked.len(), 3);
+        assert!(tracked.contains(&"d"));
+        assert!(tracked.contains(&"c"));
+        assert!(tracked.contains(&"a"));
+        assert!(!tracked.contains(&"old"));
+
+        let tracked_pods = bounded_series_keys(
+            Vec::<(String, String)>::new().into_iter(),
+            &[
+                ("shop".to_owned(), "a".to_owned()),
+                ("shop".to_owned(), "b".to_owned()),
+                ("shop".to_owned(), "c".to_owned()),
+            ],
+            Some(("shop".to_owned(), "c".to_owned())),
+            2,
+        );
+        assert_eq!(tracked_pods.len(), 2);
+        assert!(tracked_pods.contains(&("shop".to_owned(), "c".to_owned())));
+
+        let tracked_sorted =
+            bounded_series_keys(["b", "a", "c"].into_iter(), &["c", "b", "a"], None, 2);
+        assert_eq!(tracked_sorted, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn usage_history_retains_one_hour_and_filters_range() {
+        let mut history = VecDeque::new();
+        push_usage_point(
+            &mut history,
+            UsagePoint {
+                at: 10.0,
+                cpu: Some(1.0),
+                memory: Some(2.0),
+                pods: Some(3.0),
+            },
+        );
+        push_usage_point(
+            &mut history,
+            UsagePoint {
+                at: 4000.0,
+                cpu: Some(4.0),
+                memory: None,
+                pods: None,
+            },
+        );
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].at, 4000.0);
+        let recent = filter_history(&history, 4010.0, 300.0);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(
+            series_points(&recent, |point| point.memory),
+            vec![(4000.0, None)]
+        );
+        assert_eq!(
+            series_points(&recent, |point| point.cpu),
+            vec![(4000.0, Some(4.0))]
+        );
+        assert!(filter_history(&history, 5000.0, 300.0).is_empty());
+    }
+
+    #[test]
+    fn cluster_usage_requires_complete_node_coverage() {
+        let snapshot = MetricsSnapshot {
+            node_usage: vec![kubecraft_core::NodeMetricSample {
+                name: "node-a".to_owned(),
+                cpu_millicores: 1000.0,
+                memory_bytes: 2000.0,
+            }],
+            node_resources: vec![
+                kubecraft_core::NodeResources {
+                    name: "node-a".to_owned(),
+                    cpu_capacity_millicores: Some(2000.0),
+                    cpu_allocatable_millicores: Some(1800.0),
+                    memory_capacity_bytes: Some(4000.0),
+                    memory_allocatable_bytes: Some(3800.0),
+                    pods_capacity: Some(110),
+                    pods_allocatable: Some(100),
+                },
+                kubecraft_core::NodeResources {
+                    name: "node-b".to_owned(),
+                    cpu_capacity_millicores: Some(2000.0),
+                    cpu_allocatable_millicores: Some(1800.0),
+                    memory_capacity_bytes: Some(4000.0),
+                    memory_allocatable_bytes: Some(3800.0),
+                    pods_capacity: Some(110),
+                    pods_allocatable: Some(100),
+                },
+            ],
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(cluster_usage(&snapshot), None);
+        let complete = MetricsSnapshot {
+            node_usage: vec![
+                kubecraft_core::NodeMetricSample {
+                    name: "node-a".to_owned(),
+                    cpu_millicores: 1000.0,
+                    memory_bytes: 2000.0,
+                },
+                kubecraft_core::NodeMetricSample {
+                    name: "node-b".to_owned(),
+                    cpu_millicores: 500.0,
+                    memory_bytes: 1000.0,
+                },
+            ],
+            ..snapshot
+        };
+        assert_eq!(cluster_usage(&complete), Some((1500.0, 3000.0)));
+
+        let mut with_extra_sample = complete.clone();
+        with_extra_sample
+            .node_usage
+            .push(kubecraft_core::NodeMetricSample {
+                name: "node-deleted".to_owned(),
+                cpu_millicores: 9000.0,
+                memory_bytes: 9000.0,
+            });
+        assert_eq!(cluster_usage(&with_extra_sample), Some((1500.0, 3000.0)));
+
+        let nodes_unavailable = MetricsSnapshot {
+            node_usage: complete.node_usage.clone(),
+            node_resources_error: Some("forbidden".to_owned()),
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(cluster_usage(&nodes_unavailable), None);
+
+        let empty_nodes = MetricsSnapshot {
+            node_usage: complete.node_usage.clone(),
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(cluster_usage(&empty_nodes), None);
+        let totals = cluster_totals(&empty_nodes, None);
+        assert_eq!(totals.cpu_capacity, None);
+        assert_eq!(totals.pods_capacity, None);
+    }
+
+    #[test]
+    fn cluster_totals_require_complete_node_denominators() {
+        let snapshot = MetricsSnapshot {
+            node_resources: vec![kubecraft_core::NodeResources {
+                name: "node-a".to_owned(),
+                cpu_capacity_millicores: Some(2000.0),
+                cpu_allocatable_millicores: Some(1800.0),
+                memory_capacity_bytes: None,
+                memory_allocatable_bytes: Some(7000.0),
+                pods_capacity: Some(110),
+                pods_allocatable: Some(100),
+            }],
+            ..MetricsSnapshot::default()
+        };
+        let totals = cluster_totals(&snapshot, None);
+        assert_eq!(totals.cpu_capacity, Some(2000.0));
+        assert_eq!(totals.memory_capacity, None);
+        assert_eq!(totals.pods_capacity, Some(110.0));
     }
 
     #[test]

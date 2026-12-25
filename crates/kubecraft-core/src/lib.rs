@@ -24,7 +24,10 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use exec::exec_once;
-pub use metrics::{MetricSample, fetch_pod_metrics, fetch_pod_metrics_from};
+pub use metrics::{
+    MetricSample, MetricsSnapshot, NodeMetricSample, NodeResources, PodResources,
+    fetch_metrics_snapshot, fetch_metrics_snapshot_from, fetch_pod_metrics, fetch_pod_metrics_from,
+};
 pub use pods::{PodRow, list_pods};
 pub use resources::{
     RawListQuery, RawResourcePage, ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone,

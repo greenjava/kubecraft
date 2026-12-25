@@ -74,9 +74,17 @@ rendering. Pending coalesced output is flushed into the session before a close e
 handled. Closing the active terminal only transfers keyboard focus to the next live
 terminal when egui's live focus state still points at the closing terminal, preferring a
 live terminal tab over a Logs fallback, and terminal tab titles include the namespace
-and container. `kubecraft-core::metrics` lists `PodMetrics` from
-`metrics.k8s.io/v1beta1`, parses CPU/memory quantities, and the overview keeps a 48-sample
-history for CPU and memory sparklines and top-pod bars.
+and container. `kubecraft-core::metrics` lists `PodMetrics` and `NodeMetrics` from
+`metrics.k8s.io/v1beta1`, lists pods and nodes for requests, limits, allocatable capacity
+and pod slots, parses CPU/memory quantities and returns one `MetricsSnapshot` with
+partial results and per-section errors. The app refreshes that snapshot every five
+seconds on the overview and while a node or pod detail graph is open, keeps bounded
+one-hour in-memory usage histories for the cluster, nodes and pods (capped to 64 node and
+200 pod series, keeping the selected resource and already tracked active series first),
+and draws native egui line charts and donut gauges (`crates/kubecraft/src/charts.rs`).
+Metric history starts when the context is opened and is cleared on context switch; only
+CPU, memory and pod-count graphs are drawn: metrics-server does not provide disk, network
+or filesystem usage.
 
 ## Extensions (active)
 
