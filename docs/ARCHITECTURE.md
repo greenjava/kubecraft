@@ -54,6 +54,42 @@ parses the JSON into the same `ResourceList` rows as Kubernetes resources, and s
 clear error when helm is missing. Favorites are persisted as a JSON list of sidebar keys
 in the user configuration directory.
 
+## Port forwarding
+
+`kubecraft-core::portforward` runs local TCP listeners bound to `127.0.0.1` (a chosen port
+or an OS-assigned free port) and bridges each accepted connection through the Kubernetes
+portforward WebSocket. A Service target resolves its selector and service port (including
+named `targetPort`s) to a backing pod, caches the resolution for five seconds and
+re-resolves after the cache expires so rolling updates move the forward to the replacement
+pod. The Port Forwarding page is the list of
+forwards for the active context with search, status, resizable columns, an actions menu
+(Open, Copy, Edit, Start/Retry, Stop, Delete) and a right-hand details panel when a row is
+selected. Stop keeps the rule saved in a stopped state (`auto_start=false`) so it does not
+restart automatically when the context opens again; Start resumes it and re-enables
+auto-start; Delete removes it from the saved list. Edit reopens the port-forward dialog and
+preserves the rule’s running/stopped state.
+The Ports sections of the Service and Pod details drawers show a Forward… button per
+declared TCP port that opens a port-forward dialog pre-filled with the target and port
+(and still allows typing another port); when a forward already exists for that target and
+port in the active context the button becomes Remove and deletes the matching forward.
+Desired forwards are stored in `<config>/portforwards.json` with owner-only permissions on
+Unix and atomic replace writes (bounded to 64 entries, validated on load and save). A
+corrupt or unreadable store is reported to the user and refuses further saves rather than
+overwriting the file. Auto-assigned local ports are ephemeral and may change on each start/restart; pick a
+fixed local port if the address must stay stable.
+Rules with auto-start enabled reconnect when their context is
+opened; they are queued and at most four start concurrently, with queued rows visibly
+marked and stoppable before they start. Tasks are stopped on context switch and app exit.
+Service resolution requires
+`get` services and `list` pods in the target namespace in addition to `pods/portforward`
+and pod read access; RBAC denials explain the required verbs and namespace in the error.
+Deletion asks for confirmation through a dedicated port-forward confirmation dialog in the
+app's action dialogs, rules from other or removed contexts are listed separately for
+removal, Open is offered for declared HTTP(S)-named ports or common web port numbers
+(https:// is assumed for 443/8443) while other raw TCP forwards expose Copy address, and
+declared non-TCP ports remain visible read-only in Service/Pod details, and Pods without
+a declared TCP port keep a manual custom TCP port action.
+
 ## Live watch, terminal and metrics
 
 `kubecraft-core::watch` lists a resource, keeps a map keyed by namespace/name, consumes

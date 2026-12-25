@@ -7,6 +7,15 @@ use kube::api::{Api, ListParams};
 
 use crate::error::CoreError;
 
+/// A port declared by a container of a pod.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodPort {
+    pub container: String,
+    pub name: Option<String>,
+    pub port: u16,
+    pub protocol: String,
+}
+
 /// The columns Kubecraft shows for a pod.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PodRow {
@@ -19,6 +28,8 @@ pub struct PodRow {
     pub node: String,
     /// Compact age since creation, in kubectl style (`12s`, `4m`, `3h`, `8d`).
     pub age: String,
+    /// Declared container ports, for port-forwarding suggestions.
+    pub ports: Vec<PodPort>,
 }
 
 impl PodRow {
@@ -58,6 +69,33 @@ impl PodRow {
             .iter()
             .map(|container| container.restart_count)
             .sum();
+        let ports = pod
+            .spec
+            .as_ref()
+            .map(|spec| {
+                spec.containers
+                    .iter()
+                    .chain(
+                        spec.init_containers.iter().flatten().filter(|container| {
+                            container.restart_policy.as_deref() == Some("Always")
+                        }),
+                    )
+                    .flat_map(|container| {
+                        container.ports.iter().flatten().filter_map(|port| {
+                            let number = u16::try_from(port.container_port)
+                                .ok()
+                                .filter(|port| *port > 0)?;
+                            Some(PodPort {
+                                container: container.name.clone(),
+                                name: port.name.clone().filter(|name| !name.is_empty()),
+                                port: number,
+                                protocol: port.protocol.clone().unwrap_or_else(|| "TCP".to_owned()),
+                            })
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             name,
             namespace,
@@ -66,6 +104,7 @@ impl PodRow {
             restarts,
             node,
             age,
+            ports,
         }
     }
 }
@@ -136,6 +175,75 @@ mod tests {
         assert_eq!(row.ready, "0/1");
         assert_eq!(row.restarts, 0);
         assert_eq!(row.node, "");
+    }
+
+    #[test]
+    fn declared_container_ports_are_collected_for_forwarding_suggestions() {
+        let row = PodRow::from_pod(pod(serde_json::json!({
+            "metadata": { "name": "web-1", "namespace": "shop" },
+            "spec": {
+                "containers": [
+                    {
+                        "name": "web",
+                        "ports": [
+                            { "name": "http", "containerPort": 8080 },
+                            { "containerPort": 8443, "protocol": "TCP" },
+                            { "containerPort": 0 }
+                        ]
+                    },
+                    {
+                        "name": "sidecar",
+                        "ports": [{ "name": "metrics", "containerPort": 9090, "protocol": "HTTP" }]
+                    }
+                ],
+                "initContainers": [
+                    {
+                        "name": "setup",
+                        "ports": [{ "name": "init-only", "containerPort": 9091 }]
+                    },
+                    {
+                        "name": "init-sidecar",
+                        "restartPolicy": "Always",
+                        "ports": [{ "name": "init-tail", "containerPort": 9092 }]
+                    }
+                ]
+            }
+        })));
+        assert_eq!(
+            row.ports.len(),
+            4,
+            "one-shot init containers must not expose ports: {:?}",
+            row.ports
+        );
+        assert_eq!(
+            row.ports,
+            vec![
+                PodPort {
+                    container: "web".to_owned(),
+                    name: Some("http".to_owned()),
+                    port: 8080,
+                    protocol: "TCP".to_owned(),
+                },
+                PodPort {
+                    container: "web".to_owned(),
+                    name: None,
+                    port: 8443,
+                    protocol: "TCP".to_owned(),
+                },
+                PodPort {
+                    container: "sidecar".to_owned(),
+                    name: Some("metrics".to_owned()),
+                    port: 9090,
+                    protocol: "HTTP".to_owned(),
+                },
+                PodPort {
+                    container: "init-sidecar".to_owned(),
+                    name: Some("init-tail".to_owned()),
+                    port: 9092,
+                    protocol: "TCP".to_owned(),
+                },
+            ]
+        );
     }
 
     #[test]

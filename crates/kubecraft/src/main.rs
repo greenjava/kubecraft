@@ -22,7 +22,7 @@ Usage: kubecraft [options]
 Options:
   --kubeconfig <file>    Use this kubeconfig instead of $KUBECONFIG or ~/.kube/config
   --language <code>      Interface language (English: en)
-  --page <view>          Start on overview, pods, welcome, add-cluster, extensions or mcp
+  --page <view>          Start on overview, pods, welcome, add-cluster, extensions, mcp or portforwarding
   --light                Start with the light theme
   --help, -h             Show this help
 
@@ -61,7 +61,13 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| String::from("--page needs a view name"))?;
                 if !matches!(
                     page.as_str(),
-                    "overview" | "pods" | "welcome" | "add-cluster" | "extensions" | "mcp"
+                    "overview"
+                        | "pods"
+                        | "welcome"
+                        | "add-cluster"
+                        | "extensions"
+                        | "mcp"
+                        | "portforwarding"
                 ) {
                     return Err(format!("Unknown page {page}. Try --help."));
                 }

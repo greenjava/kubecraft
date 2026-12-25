@@ -97,6 +97,25 @@ pub fn text(id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
+/// Looks up `id` with Fluent placeable arguments and numeric arguments (for plural selectors).
+pub fn text_with_args_and_numbers(
+    id: &str,
+    args: &[(&str, String)],
+    numbers: &[(&str, i64)],
+) -> String {
+    let mut fluent_args = FluentArgs::new();
+    for (name, value) in args {
+        fluent_args.set(*name, value.as_str());
+    }
+    for (name, value) in numbers {
+        fluent_args.set(*name, *value);
+    }
+    let current = current_language();
+    format_in_with_args(&current, id, Some(&fluent_args))
+        .or_else(|| format_in_with_args(FALLBACK, id, Some(&fluent_args)))
+        .unwrap_or_else(|| id.to_owned())
+}
+
 /// Looks up `id` with Fluent placeable arguments, falling back to English then the id.
 pub fn text_with_args(id: &str, args: &[(&str, String)]) -> String {
     let mut fluent_args = FluentArgs::new();
@@ -140,6 +159,19 @@ mod tests {
             ],
         );
         assert_eq!(value, "Usage: 1.50 cores");
+    }
+
+    #[test]
+    fn numeric_arguments_drive_plural_selectors() {
+        assert!(set_language("en"));
+        assert_eq!(
+            text_with_args_and_numbers("portforward-items-count", &[], &[("count", 1)]),
+            "1 item"
+        );
+        assert_eq!(
+            text_with_args_and_numbers("portforward-items-count", &[], &[("count", 2)]),
+            "2 items"
+        );
     }
 
     #[test]

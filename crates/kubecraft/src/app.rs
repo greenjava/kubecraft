@@ -21,9 +21,12 @@ use egui::{
 };
 use egui_phosphor::regular as ph;
 use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy};
+use kubecraft_core::portforward::{
+    MAX_PORT_FORWARDS, PortForwardEvent, PortForwardSpec, PortForwardTarget,
+};
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::{
-    ContextInfo, KubeconfigStore, MetricSample, MetricsSnapshot, NodeMetricSample, PodRow,
+    ContextInfo, KubeconfigStore, MetricSample, MetricsSnapshot, NodeMetricSample, PodPort, PodRow,
     ResourceList, ResourceRow, Tone, resource_def,
 };
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
@@ -38,6 +41,18 @@ use crate::theme::{self, Palette};
 
 fn t(key: &str) -> String {
     kubecraft_l10n::text(key)
+}
+
+fn text_with_args(key: &str, args: &[(&str, String)]) -> String {
+    kubecraft_l10n::text_with_args(key, args)
+}
+
+fn text_with_args_and_numbers(
+    key: &str,
+    args: &[(&str, String)],
+    numbers: &[(&str, i64)],
+) -> String {
+    kubecraft_l10n::text_with_args_and_numbers(key, args, numbers)
 }
 
 fn runtime_warning_detail(warning: &kubecraft_core::session::RuntimeWarning) -> String {
@@ -147,6 +162,34 @@ enum WorkerEvent {
     ActionFinished {
         refresh: ActionRefresh,
         result: Result<(), String>,
+    },
+    PortForwardStarted {
+        id: u64,
+        run_id: u64,
+        local_port: u16,
+        pod: String,
+        pod_port: u16,
+    },
+    PortForwardFailed {
+        id: u64,
+        run_id: u64,
+        message: String,
+    },
+    PortForwardConnectionFailed {
+        id: u64,
+        run_id: u64,
+        message: String,
+    },
+    PortForwardConnectionSucceeded {
+        id: u64,
+        run_id: u64,
+        pod: String,
+        pod_port: u16,
+    },
+    PortForwardStopped {
+        id: u64,
+        run_id: u64,
+        message: String,
     },
     TerminalOutput {
         terminal_id: u64,
@@ -904,6 +947,70 @@ enum ActionRefresh {
     Resource(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortForwardStatus {
+    Idle,
+    Queued,
+    Starting,
+    Active,
+    Failed,
+}
+
+struct PortForwardEntry {
+    id: u64,
+    run_id: u64,
+    spec: PortForwardSpec,
+    status: PortForwardStatus,
+    stop: Option<tokio::sync::watch::Sender<bool>>,
+    local_port: Option<u16>,
+    resolved_pod: Option<String>,
+    resolved_port: Option<u16>,
+    error: Option<String>,
+    connection_error: Option<String>,
+    stop_unsaved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PortForwardPortOption {
+    port: u16,
+    label: String,
+    http_hint: bool,
+    https_hint: bool,
+    tcp: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PortForwardDraft {
+    edit_id: Option<u64>,
+    namespace: String,
+    target: PortForwardTarget,
+    remote_port: String,
+    local_port: String,
+    http_port_hint: Option<u16>,
+    https_port_hint: Option<u16>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum PortForwardDeleteTarget {
+    Id(u64),
+    Matching {
+        namespace: String,
+        target: PortForwardTarget,
+        port: Option<u16>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortForwardPortsAction {
+    Forward(Option<u16>),
+    RemovePort(u16),
+    RemoveAll,
+}
+
+/// Default widths of the fixed port-forward table columns (everything except Name).
+const PORT_FORWARD_COLUMN_WIDTHS: [f32; 8] = [100.0, 72.0, 72.0, 75.0, 68.0, 145.0, 75.0, 96.0];
+
 /// Where a context came from: the user's kubeconfig (`--kubeconfig` or `$KUBECONFIG`
 /// and `~/.kube/config`) or one of the custom kubeconfigs stored by the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -917,6 +1024,30 @@ enum ContextSource {
 struct ActiveContext {
     name: String,
     source: ContextSource,
+}
+
+fn context_source_path(source: &ContextSource) -> Option<PathBuf> {
+    match source {
+        ContextSource::Default => None,
+        ContextSource::File(path) => Some(path.clone()),
+    }
+}
+
+fn port_forward_spec_matches(spec: &PortForwardSpec, active: &ActiveContext) -> bool {
+    spec.context == active.name && spec.kubeconfig == context_source_path(&active.source)
+}
+
+fn stop_port_forward_entry(entry: &mut PortForwardEntry) {
+    if let Some(stop) = entry.stop.take() {
+        let _ = stop.send(true);
+    }
+    entry.run_id = entry.run_id.wrapping_add(1);
+    entry.status = PortForwardStatus::Idle;
+    entry.local_port = None;
+    entry.resolved_pod = None;
+    entry.resolved_port = None;
+    entry.error = None;
+    entry.connection_error = None;
 }
 
 fn extension_event_current(
@@ -1034,6 +1165,16 @@ pub struct KubecraftApp {
     scale_value: i32,
     action_error: Option<String>,
     action_refresh: Option<ActionRefresh>,
+    port_forwards: Vec<PortForwardEntry>,
+    next_port_forward_id: u64,
+    port_forward_store_loaded: bool,
+    port_forward_store_error: Option<String>,
+    port_forward_filter: String,
+    port_forward_column_widths: [f32; 8],
+    selected_port_forward: Option<u64>,
+    port_forward_draft: Option<PortForwardDraft>,
+    port_forward_delete: Option<PortForwardDeleteTarget>,
+    port_forward_start_queue: VecDeque<u64>,
     show_yaml: bool,
     yaml_buffer: String,
     yaml_key: Option<ResourceKey>,
@@ -1280,6 +1421,33 @@ impl KubecraftApp {
         };
         let mcp_error = mcp_worker_error;
         let mcp_load_failed = mcp_error.is_some();
+        let mut next_port_forward_id = 1_u64;
+        let (loaded_port_forwards, port_forward_store_error) =
+            match kubecraft_core::portforward::load_port_forwards() {
+                Ok(specs) => (specs, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+        let port_forward_store_loaded = port_forward_store_error.is_none();
+        let port_forwards = loaded_port_forwards
+            .into_iter()
+            .map(|spec| {
+                let id = next_port_forward_id;
+                next_port_forward_id += 1;
+                PortForwardEntry {
+                    id,
+                    run_id: 0,
+                    spec,
+                    status: PortForwardStatus::Idle,
+                    stop: None,
+                    local_port: None,
+                    resolved_pod: None,
+                    resolved_port: None,
+                    error: None,
+                    connection_error: None,
+                    stop_unsaved: false,
+                }
+            })
+            .collect();
         let mut app = Self {
             runtime,
             runtime_error,
@@ -1319,6 +1487,16 @@ impl KubecraftApp {
             scale_value: 1,
             action_error: None,
             action_refresh: None,
+            port_forwards,
+            next_port_forward_id,
+            port_forward_store_loaded,
+            port_forward_store_error,
+            port_forward_filter: String::new(),
+            port_forward_column_widths: PORT_FORWARD_COLUMN_WIDTHS,
+            selected_port_forward: None,
+            port_forward_draft: None,
+            port_forward_delete: None,
+            port_forward_start_queue: VecDeque::new(),
             show_yaml: false,
             yaml_buffer: String::new(),
             yaml_key: None,
@@ -1373,6 +1551,9 @@ impl KubecraftApp {
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
         };
+        if let Some(error) = app.port_forward_store_error.clone() {
+            app.action_error = Some(error);
+        }
         app.reload_inventory();
         let has_context = app.selected.is_some();
         app.page = match options.page.as_deref() {
@@ -1380,6 +1561,7 @@ impl KubecraftApp {
             Some("add-cluster") => Page::AddCluster,
             Some("extensions") => Page::Resource("nav-extensions"),
             Some("mcp") => Page::Mcp,
+            Some("portforwarding") if has_context => Page::Resource("nav-portforwarding"),
             Some("pods") if has_context => Page::Resource("nav-pods"),
             Some("overview") if has_context => Page::Overview,
             _ if has_context => Page::Overview,
@@ -1387,6 +1569,7 @@ impl KubecraftApp {
         };
         if app.selected.is_some() {
             app.start_load(&cc.egui_ctx);
+            app.start_context_port_forwards(&cc.egui_ctx);
         }
         app
     }
@@ -1527,6 +1710,8 @@ impl KubecraftApp {
             self.invalidate_extension_run();
             self.stop_watch();
             self.close_all_terminals();
+            self.stop_all_port_forward_tasks();
+            self.reset_port_forward_context_state();
             self.reset_metrics();
             self.runtime_warning = None;
             kubecraft_core::session::clear_runtime_warnings();
@@ -1540,6 +1725,7 @@ impl KubecraftApp {
             self.namespace_filter = None;
             if self.selected.is_some() {
                 self.start_load(ctx);
+                self.start_context_port_forwards(ctx);
             } else if !matches!(self.page, Page::Welcome | Page::AddCluster | Page::Mcp) {
                 self.page = Page::Welcome;
             }
@@ -1621,6 +1807,8 @@ impl KubecraftApp {
         self.invalidate_extension_run();
         self.stop_watch();
         self.close_all_terminals();
+        self.stop_all_port_forward_tasks();
+        self.reset_port_forward_context_state();
         self.reset_metrics();
         self.runtime_warning = None;
         kubecraft_core::session::clear_runtime_warnings();
@@ -1635,6 +1823,7 @@ impl KubecraftApp {
         self.pod_filter.clear();
         self.page = Page::Overview;
         self.start_load(ctx);
+        self.start_context_port_forwards(ctx);
     }
 
     fn start_load(&mut self, ctx: &egui::Context) {
@@ -1679,12 +1868,14 @@ impl KubecraftApp {
         let mut terminal_bytes = 0usize;
         while drained < MAX_WORKER_EVENTS_PER_FRAME {
             let Ok(event) = self.rx.try_recv() else {
+                self.pump_port_forward_start_queue(ctx);
                 return;
             };
             if matches!(event, WorkerEvent::TerminalOutput { .. })
                 && terminal_bytes >= MAX_TERMINAL_BYTES_PER_FRAME
             {
                 let _ = self.tx.send(event);
+                self.pump_port_forward_start_queue(ctx);
                 ctx.request_repaint();
                 return;
             }
@@ -1757,6 +1948,88 @@ impl KubecraftApp {
                     }
                     Err(message) => self.action_error = Some(message),
                 },
+                WorkerEvent::PortForwardStarted {
+                    id,
+                    run_id,
+                    local_port,
+                    pod,
+                    pod_port,
+                } => {
+                    if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == id)
+                        && entry.run_id == run_id
+                        && entry.status == PortForwardStatus::Starting
+                    {
+                        entry.status = PortForwardStatus::Active;
+                        entry.local_port = Some(local_port);
+                        entry.resolved_pod = Some(pod);
+                        entry.resolved_port = Some(pod_port);
+                        entry.error = None;
+                        entry.connection_error = None;
+                    }
+                }
+                WorkerEvent::PortForwardFailed {
+                    id,
+                    run_id,
+                    message,
+                } => {
+                    if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == id)
+                        && entry.run_id == run_id
+                        && entry.status == PortForwardStatus::Starting
+                    {
+                        entry.status = PortForwardStatus::Failed;
+                        entry.stop = None;
+                        entry.local_port = None;
+                        entry.error = Some(message);
+                    }
+                }
+                WorkerEvent::PortForwardConnectionFailed {
+                    id,
+                    run_id,
+                    message,
+                } => {
+                    if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == id)
+                        && entry.run_id == run_id
+                        && entry.status == PortForwardStatus::Active
+                    {
+                        entry.connection_error = Some(message);
+                    }
+                }
+                WorkerEvent::PortForwardConnectionSucceeded {
+                    id,
+                    run_id,
+                    pod,
+                    pod_port,
+                } => {
+                    if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == id)
+                        && entry.run_id == run_id
+                        && entry.status == PortForwardStatus::Active
+                    {
+                        entry.resolved_pod = Some(pod);
+                        entry.resolved_port = Some(pod_port);
+                        entry.connection_error = None;
+                    }
+                }
+                WorkerEvent::PortForwardStopped {
+                    id,
+                    run_id,
+                    message,
+                } => {
+                    if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == id)
+                        && entry.run_id == run_id
+                        && matches!(
+                            entry.status,
+                            PortForwardStatus::Active | PortForwardStatus::Starting
+                        )
+                    {
+                        entry.status = PortForwardStatus::Failed;
+                        entry.stop = None;
+                        entry.local_port = None;
+                        entry.resolved_pod = None;
+                        entry.resolved_port = None;
+                        entry.error = Some(message);
+                        entry.connection_error = None;
+                    }
+                }
                 WorkerEvent::TerminalOutput { terminal_id } => {
                     let budget = MAX_TERMINAL_BYTES_PER_FRAME.saturating_sub(terminal_bytes);
                     let (chunks, has_more) = self
@@ -1770,6 +2043,7 @@ impl KubecraftApp {
                     }
                     if has_more {
                         let _ = self.tx.send(WorkerEvent::TerminalOutput { terminal_id });
+                        self.pump_port_forward_start_queue(ctx);
                         ctx.request_repaint();
                         return;
                     }
@@ -1997,6 +2271,7 @@ impl KubecraftApp {
                 }
             }
         }
+        self.pump_port_forward_start_queue(ctx);
         ctx.request_repaint();
     }
 
@@ -2328,6 +2603,437 @@ impl KubecraftApp {
             })
             .await;
         });
+    }
+
+    fn current_port_forward_specs(&self) -> Vec<PortForwardSpec> {
+        self.port_forwards
+            .iter()
+            .map(|entry| entry.spec.clone())
+            .collect()
+    }
+
+    fn save_port_forward_specs(&mut self, specs: &[PortForwardSpec]) -> Result<(), String> {
+        if !self.port_forward_store_loaded {
+            let message = self
+                .port_forward_store_error
+                .clone()
+                .unwrap_or_else(|| t("portforward-store-refused"));
+            self.port_forward_store_error = Some(message.clone());
+            return Err(message);
+        }
+        match kubecraft_core::portforward::save_port_forwards(specs) {
+            Ok(()) => {
+                self.port_forward_store_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.port_forward_store_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    fn persist_port_forwards(&mut self) -> Result<(), String> {
+        let specs = self.current_port_forward_specs();
+        self.save_port_forward_specs(&specs)
+    }
+
+    fn stop_all_port_forward_tasks(&mut self) {
+        self.port_forward_start_queue.clear();
+        for entry in &mut self.port_forwards {
+            stop_port_forward_entry(entry);
+        }
+    }
+
+    fn reset_port_forward_context_state(&mut self) {
+        self.port_forward_filter.clear();
+        self.selected_port_forward = None;
+        self.port_forward_draft = None;
+        self.port_forward_delete = None;
+        self.port_forward_start_queue.clear();
+    }
+
+    fn reload_port_forward_store(&mut self) -> Result<(), String> {
+        match kubecraft_core::portforward::load_port_forwards() {
+            Ok(specs) => {
+                self.stop_all_port_forward_tasks();
+                let mut next_id = self.next_port_forward_id.max(1);
+                self.port_forwards = specs
+                    .into_iter()
+                    .map(|spec| {
+                        let id = next_id;
+                        next_id += 1;
+                        PortForwardEntry {
+                            id,
+                            run_id: 0,
+                            spec,
+                            status: PortForwardStatus::Idle,
+                            stop: None,
+                            local_port: None,
+                            resolved_pod: None,
+                            resolved_port: None,
+                            error: None,
+                            connection_error: None,
+                            stop_unsaved: false,
+                        }
+                    })
+                    .collect();
+                self.next_port_forward_id = next_id;
+                self.port_forward_store_loaded = true;
+                self.port_forward_store_error = None;
+                self.selected_port_forward = None;
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.port_forward_store_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    fn start_context_port_forwards(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        let ids: Vec<u64> = self
+            .port_forwards
+            .iter()
+            .filter(|entry| {
+                entry.status == PortForwardStatus::Idle
+                    && entry.spec.auto_start
+                    && !entry.stop_unsaved
+                    && port_forward_spec_matches(&entry.spec, &active)
+            })
+            .map(|entry| entry.id)
+            .collect();
+        for id in &ids {
+            if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == *id) {
+                entry.status = PortForwardStatus::Queued;
+            }
+        }
+        self.port_forward_start_queue.clear();
+        self.port_forward_start_queue.extend(ids);
+        self.pump_port_forward_start_queue(ctx);
+    }
+
+    fn pump_port_forward_start_queue(&mut self, ctx: &egui::Context) {
+        const MAX_CONCURRENT_STARTS: usize = 4;
+        loop {
+            let starting = self
+                .port_forwards
+                .iter()
+                .filter(|entry| entry.status == PortForwardStatus::Starting)
+                .count();
+            if starting >= MAX_CONCURRENT_STARTS {
+                break;
+            }
+            let Some(id) = self.port_forward_start_queue.pop_front() else {
+                break;
+            };
+            let should_start = self.port_forwards.iter().any(|entry| {
+                entry.id == id
+                    && entry.status == PortForwardStatus::Queued
+                    && entry.spec.auto_start
+                    && !entry.stop_unsaved
+                    && self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|active| port_forward_spec_matches(&entry.spec, active))
+            });
+            if should_start {
+                self.start_port_forward_task(ctx, id);
+            } else if let Some(entry) = self.port_forwards.iter_mut().find(|entry| entry.id == id)
+                && entry.status == PortForwardStatus::Queued
+            {
+                entry.status = PortForwardStatus::Idle;
+            }
+        }
+    }
+
+    fn start_port_forward_task(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(index) = self.port_forwards.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        if matches!(
+            self.port_forwards[index].status,
+            PortForwardStatus::Starting | PortForwardStatus::Active
+        ) {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            let message = text_with_args(
+                "portforward-error-runtime",
+                &[(
+                    "message",
+                    self.runtime_error.clone().unwrap_or_else(|| t("no-value")),
+                )],
+            );
+            let entry = &mut self.port_forwards[index];
+            entry.status = PortForwardStatus::Failed;
+            entry.error = Some(message);
+            return;
+        };
+        let spec = self.port_forwards[index].spec.clone();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let run_id = {
+            let entry = &mut self.port_forwards[index];
+            entry.run_id = entry.run_id.wrapping_add(1);
+            let run_id = entry.run_id;
+            entry.status = PortForwardStatus::Starting;
+            entry.stop_unsaved = false;
+            entry.stop = Some(stop_tx);
+            entry.local_port = None;
+            entry.resolved_pod = None;
+            entry.resolved_port = None;
+            entry.error = None;
+            entry.connection_error = None;
+            run_id
+        };
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(async move {
+            kubecraft_core::portforward::run_port_forward(spec, stop_rx, move |event| {
+                let event = match event {
+                    PortForwardEvent::Started {
+                        local_port,
+                        pod,
+                        pod_port,
+                    } => WorkerEvent::PortForwardStarted {
+                        id,
+                        run_id,
+                        local_port,
+                        pod,
+                        pod_port,
+                    },
+                    PortForwardEvent::Failed(message) => WorkerEvent::PortForwardFailed {
+                        id,
+                        run_id,
+                        message,
+                    },
+                    PortForwardEvent::ConnectionFailed(message) => {
+                        WorkerEvent::PortForwardConnectionFailed {
+                            id,
+                            run_id,
+                            message,
+                        }
+                    }
+                    PortForwardEvent::ConnectionSucceeded { pod, pod_port } => {
+                        WorkerEvent::PortForwardConnectionSucceeded {
+                            id,
+                            run_id,
+                            pod,
+                            pod_port,
+                        }
+                    }
+                    PortForwardEvent::Stopped(message) => WorkerEvent::PortForwardStopped {
+                        id,
+                        run_id,
+                        message,
+                    },
+                };
+                let _ = tx.send(event);
+                repaint.request_repaint();
+            })
+            .await;
+        });
+    }
+
+    fn create_port_forward(
+        &mut self,
+        ctx: &egui::Context,
+        mut spec: PortForwardSpec,
+    ) -> Result<(), String> {
+        spec.auto_start = true;
+        spec.validate().map_err(|error| error.to_string())?;
+        if self.port_forwards.len() >= MAX_PORT_FORWARDS {
+            return Err(text_with_args(
+                "portforward-error-max",
+                &[("count", MAX_PORT_FORWARDS.to_string())],
+            ));
+        }
+        if self
+            .port_forwards
+            .iter()
+            .any(|entry| entry.spec.same_rule(&spec))
+        {
+            return Err(t("portforward-error-duplicate"));
+        }
+        if let Some(port) = spec.local_port
+            && self.port_forwards.iter().any(|entry| {
+                entry.spec.local_port == Some(port)
+                    && entry.spec.context == spec.context
+                    && entry.spec.kubeconfig == spec.kubeconfig
+            })
+        {
+            return Err(text_with_args(
+                "portforward-error-local-port-used",
+                &[("port", port.to_string())],
+            ));
+        }
+        let id = self.next_port_forward_id;
+        self.next_port_forward_id += 1;
+        self.port_forwards.push(PortForwardEntry {
+            id,
+            run_id: 0,
+            spec: spec.clone(),
+            status: PortForwardStatus::Idle,
+            stop: None,
+            local_port: None,
+            resolved_pod: None,
+            resolved_port: None,
+            error: None,
+            connection_error: None,
+            stop_unsaved: false,
+        });
+        if let Err(error) = self.persist_port_forwards() {
+            self.port_forwards.retain(|entry| entry.id != id);
+            return Err(error);
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|active| port_forward_spec_matches(&spec, active))
+        {
+            self.start_port_forward_task(ctx, id);
+        }
+        Ok(())
+    }
+
+    fn remove_port_forward(&mut self, id: u64) -> Result<(), String> {
+        self.port_forward_start_queue.retain(|queued| *queued != id);
+        let Some(index) = self.port_forwards.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let mut specs = self.current_port_forward_specs();
+        specs.remove(index);
+        self.save_port_forward_specs(&specs)?;
+        stop_port_forward_entry(&mut self.port_forwards[index]);
+        self.port_forwards.remove(index);
+        if self.selected_port_forward == Some(id) {
+            self.selected_port_forward = None;
+        }
+        Ok(())
+    }
+
+    fn stop_port_forward(&mut self, id: u64) -> Result<(), String> {
+        self.port_forward_start_queue.retain(|queued| *queued != id);
+        let Some(index) = self.port_forwards.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let mut save_error = None;
+        if self.port_forwards[index].spec.auto_start {
+            let mut specs = self.current_port_forward_specs();
+            specs[index].auto_start = false;
+            match self.save_port_forward_specs(&specs) {
+                Ok(()) => {
+                    self.port_forwards[index].spec.auto_start = false;
+                    self.port_forwards[index].stop_unsaved = false;
+                }
+                Err(error) => {
+                    // Persisted and in-memory auto_start stay true (matching disk), while
+                    // stop_unsaved prevents a same-session restart until Start is used.
+                    self.port_forwards[index].stop_unsaved = true;
+                    save_error = Some(text_with_args(
+                        "portforward-stop-not-saved",
+                        &[("message", error)],
+                    ));
+                }
+            }
+        }
+        stop_port_forward_entry(&mut self.port_forwards[index]);
+        match save_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn resume_port_forward(&mut self, ctx: &egui::Context, id: u64) -> Result<(), String> {
+        let Some(index) = self.port_forwards.iter().position(|entry| entry.id == id) else {
+            return Err(t("portforward-error-missing"));
+        };
+        if !self.port_forwards[index].spec.auto_start {
+            let mut specs = self.current_port_forward_specs();
+            specs[index].auto_start = true;
+            self.save_port_forward_specs(&specs)?;
+            self.port_forwards[index].spec.auto_start = true;
+        }
+        self.port_forwards[index].stop_unsaved = false;
+        self.start_port_forward_task(ctx, id);
+        Ok(())
+    }
+
+    fn remove_port_forwards_for_target(
+        &mut self,
+        namespace: &str,
+        target: &PortForwardTarget,
+        port: Option<u16>,
+    ) -> Result<(), String> {
+        let Some(active) = self.selected.clone() else {
+            return Ok(());
+        };
+        let matches = |entry: &PortForwardEntry| {
+            port_forward_entry_matches(entry, &active, namespace, target, port)
+        };
+        if !self.port_forwards.iter().any(matches) {
+            return Ok(());
+        }
+        let specs: Vec<PortForwardSpec> = self
+            .port_forwards
+            .iter()
+            .filter(|entry| !matches(entry))
+            .map(|entry| entry.spec.clone())
+            .collect();
+        self.save_port_forward_specs(&specs)?;
+        self.port_forwards.retain_mut(|entry| {
+            if matches(entry) {
+                stop_port_forward_entry(entry);
+                false
+            } else {
+                true
+            }
+        });
+        self.port_forward_start_queue
+            .retain(|id| self.port_forwards.iter().any(|entry| entry.id == *id));
+        if self
+            .selected_port_forward
+            .is_some_and(|id| !self.port_forwards.iter().any(|entry| entry.id == id))
+        {
+            self.selected_port_forward = None;
+        }
+        Ok(())
+    }
+
+    fn handle_port_forward_ports_action(
+        &mut self,
+        namespace: String,
+        target: PortForwardTarget,
+        action: PortForwardPortsAction,
+        port_options: Vec<PortForwardPortOption>,
+    ) -> Result<(), String> {
+        match action {
+            PortForwardPortsAction::Forward(selected_port) => {
+                self.open_port_forward_dialog(namespace, target, port_options, selected_port);
+                Ok(())
+            }
+            PortForwardPortsAction::RemovePort(port) => {
+                self.port_forward_delete = Some(PortForwardDeleteTarget::Matching {
+                    namespace,
+                    target,
+                    port: Some(port),
+                });
+                Ok(())
+            }
+            PortForwardPortsAction::RemoveAll => {
+                self.port_forward_delete = Some(PortForwardDeleteTarget::Matching {
+                    namespace,
+                    target,
+                    port: None,
+                });
+                Ok(())
+            }
+        }
     }
 
     fn ensure_watch(&mut self, ctx: &egui::Context) {
@@ -2955,6 +3661,129 @@ impl KubecraftApp {
             }
         }
 
+        if let Some(target) = self.port_forward_delete.clone() {
+            let mut prompt = t("portforward-delete-confirm");
+            let label = match &target {
+                PortForwardDeleteTarget::Id(id) => self
+                    .port_forwards
+                    .iter()
+                    .find(|entry| entry.id == *id)
+                    .map(|entry| {
+                        let (name, kind) = match &entry.spec.target {
+                            PortForwardTarget::Pod { name } => {
+                                (name.as_str(), "portforward-kind-pod")
+                            }
+                            PortForwardTarget::Service { name } => {
+                                (name.as_str(), "portforward-kind-service")
+                            }
+                        };
+                        text_with_args(
+                            "portforward-delete-target",
+                            &[
+                                ("kind", t(kind)),
+                                ("namespace", entry.spec.namespace.clone()),
+                                ("name", name.to_owned()),
+                                ("port", entry.spec.remote_port.to_string()),
+                            ],
+                        )
+                    }),
+                PortForwardDeleteTarget::Matching {
+                    namespace,
+                    target,
+                    port,
+                } => {
+                    let count = self
+                        .selected
+                        .as_ref()
+                        .map(|active| {
+                            self.port_forwards
+                                .iter()
+                                .filter(|entry| {
+                                    port_forward_entry_matches(
+                                        entry, active, namespace, target, *port,
+                                    )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if count > 1 {
+                        prompt = text_with_args_and_numbers(
+                            "portforward-delete-confirm-multiple",
+                            &[],
+                            &[("count", count as i64)],
+                        );
+                    }
+                    let (name, kind) = match target {
+                        PortForwardTarget::Pod { name } => (name.as_str(), "portforward-kind-pod"),
+                        PortForwardTarget::Service { name } => {
+                            (name.as_str(), "portforward-kind-service")
+                        }
+                    };
+                    Some(text_with_args(
+                        "portforward-delete-target",
+                        &[
+                            ("kind", t(kind)),
+                            ("namespace", namespace.clone()),
+                            ("name", name.to_owned()),
+                            (
+                                "port",
+                                port.map(|port| port.to_string())
+                                    .unwrap_or_else(|| "*".to_owned()),
+                            ),
+                        ],
+                    ))
+                }
+            };
+            if let Some(label) = label {
+                let mut confirm = false;
+                let mut cancel = false;
+                egui::Window::new(t("portforward-delete-title"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(prompt.as_str()).color(p.text_accent));
+                        ui.label(RichText::new(label.as_str()).color(p.text_primary));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t("portforward-delete"))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.color_error),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button(t("cancel")).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if confirm {
+                    self.port_forward_delete = None;
+                    let result = match target {
+                        PortForwardDeleteTarget::Id(id) => self.remove_port_forward(id),
+                        PortForwardDeleteTarget::Matching {
+                            namespace,
+                            target,
+                            port,
+                        } => self.remove_port_forwards_for_target(&namespace, &target, port),
+                    };
+                    if let Err(error) = result {
+                        self.action_error = Some(error);
+                    }
+                } else if cancel {
+                    self.port_forward_delete = None;
+                }
+            } else {
+                self.port_forward_delete = None;
+            }
+        }
+
         if let Some(message) = &self.action_error {
             let mut close = false;
             egui::Window::new(t("action-error-title"))
@@ -2972,6 +3801,7 @@ impl KubecraftApp {
                 self.action_error = None;
             }
         }
+        self.port_forward_dialog(ctx, p);
     }
 
     fn start_resource_load(&mut self, ctx: &egui::Context, title_key: &'static str) {
@@ -3437,6 +4267,7 @@ impl KubecraftApp {
             Page::AddCluster => self.add_cluster_ui(ui, p),
             Page::Mcp => self.mcp_ui(ui, p),
             Page::Resource("nav-pods") => self.pods_page_ui(ui, p),
+            Page::Resource("nav-portforwarding") => self.port_forwards_page_ui(ui, p),
             Page::Resource("nav-workloads-overview") => self.workloads_overview_ui(ui, p),
             Page::Resource("nav-favorites") => self.favorites_ui(ui, p),
             Page::Resource("nav-extensions") => self.extensions_ui(ui, p),
@@ -5462,7 +6293,23 @@ impl KubecraftApp {
         let mut close = false;
         let mut ask_delete = false;
         let mut ask_scale = false;
+        let mut ports_action: Option<PortForwardPortsAction> = None;
         let mut save_yaml = false;
+        let forward_target = PortForwardTarget::Service {
+            name: selected.1.clone(),
+        };
+        let existing_ports = selected
+            .0
+            .as_deref()
+            .map(|namespace| {
+                existing_forward_ports(
+                    &self.port_forwards,
+                    self.selected.as_ref(),
+                    namespace,
+                    &forward_target,
+                )
+            })
+            .unwrap_or_default();
         let scale_allowed =
             kubecraft_core::actions::supports_scale(title_key) && selected.0.is_some();
         Frame::new()
@@ -5592,21 +6439,32 @@ impl KubecraftApp {
                             }
                             detail_section(ui, p, &t("pod-details-metadata"), &metadata);
                             ui.add_space(16.0);
-                            if !columns.is_empty() {
-                                let labels: Vec<String> =
-                                    columns.iter().map(|key| t(key)).collect();
-                                let cells: Vec<(&str, String, Option<Color32>)> = labels
-                                    .iter()
-                                    .zip(&row.cells)
-                                    .map(|(label, cell)| {
-                                        (
-                                            label.as_str(),
-                                            cell.text.clone(),
-                                            Some(tone_color(p, cell.tone)),
-                                        )
-                                    })
-                                    .collect();
+                            let hide_service_ports = title_key == "nav-services";
+                            let filtered: Vec<(String, String, Option<Color32>)> = columns
+                                .iter()
+                                .zip(&row.cells)
+                                .filter(|(key, _)| !(hide_service_ports && **key == "col-ports"))
+                                .map(|(key, cell)| {
+                                    (t(key), cell.text.clone(), Some(tone_color(p, cell.tone)))
+                                })
+                                .collect();
+                            let cells: Vec<(&str, String, Option<Color32>)> = filtered
+                                .iter()
+                                .map(|(label, text, color)| (label.as_str(), text.clone(), *color))
+                                .collect();
+                            if !cells.is_empty() {
                                 detail_section(ui, p, &t("pod-details"), &cells);
+                            }
+                            if hide_service_ports {
+                                ui.add_space(16.0);
+                                let options = service_port_options(&row.raw);
+                                ports_action = port_forward_ports_section(
+                                    ui,
+                                    p,
+                                    &options,
+                                    &existing_ports,
+                                    false,
+                                );
                             }
                         });
                     });
@@ -5615,6 +6473,24 @@ impl KubecraftApp {
         if close {
             self.selected_resource = None;
             self.show_yaml = false;
+        }
+        if let Some(action) = ports_action
+            && let Some(namespace) = selected.0.clone()
+        {
+            let port_options = row
+                .as_ref()
+                .map(|row| service_port_options(&row.raw))
+                .unwrap_or_default();
+            if let Err(error) = self.handle_port_forward_ports_action(
+                namespace,
+                PortForwardTarget::Service {
+                    name: selected.1.clone(),
+                },
+                action,
+                port_options,
+            ) {
+                self.action_error = Some(error);
+            }
         }
         if ask_delete {
             self.delete_target = Some(DeleteTarget::Resource {
@@ -5653,6 +6529,733 @@ impl KubecraftApp {
                 selected.1.clone(),
                 self.yaml_buffer.clone(),
             );
+        }
+    }
+
+    fn port_forward_details_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(id) = self.selected_port_forward else {
+            return;
+        };
+        let Some(entry) = self.port_forwards.iter().find(|entry| entry.id == id) else {
+            self.selected_port_forward = None;
+            return;
+        };
+        let spec = entry.spec.clone();
+        let status = entry.status;
+        let runtime_local_port = entry.local_port;
+        let local_port = entry.local_port.or(entry.spec.local_port);
+        let pod_port = port_forward_pod_port(entry);
+        let error = entry
+            .error
+            .clone()
+            .or_else(|| entry.connection_error.clone());
+        let store_error = self.port_forward_store_error.clone();
+        let resolved_pod = entry.resolved_pod.clone();
+        let (status_text, status_color) = port_forward_status(entry, p);
+        let (name, kind_key) = match &spec.target {
+            PortForwardTarget::Pod { name } => (name.clone(), "portforward-kind-pod"),
+            PortForwardTarget::Service { name } => (name.clone(), "portforward-kind-service"),
+        };
+        let address = (status == PortForwardStatus::Active)
+            .then_some(runtime_local_port)
+            .flatten()
+            .map(|port| format!("127.0.0.1:{port}"));
+        let scheme = port_forward_scheme(entry);
+        let title_target = match (&address, scheme) {
+            (Some(address), Some(scheme)) => format!("{scheme}://{address}"),
+            (Some(address), None) => address.clone(),
+            (None, _) => format!("{name}:{}", spec.remote_port),
+        };
+        let title = text_with_args("portforward-details-title", &[("target", title_target)]);
+        let mut close = false;
+        let mut open_url = None;
+        let mut edit = false;
+        let mut start = false;
+        let mut stop = false;
+        let mut delete = false;
+        Frame::new()
+            .fill(p.content_bg)
+            .inner_margin(Margin::same(0))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let actions_width = 5.0 * 28.0 + 16.0;
+                            ui.allocate_ui_with_layout(
+                                vec2((ui.available_width() - actions_width).max(80.0), 36.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new(ph::PLUG).size(18.0).color(p.primary));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title.clone())
+                                                .strong()
+                                                .color(p.text_accent),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(ph::X).size(16.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text(t("close-details"))
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                                if icon_button(
+                                    ui,
+                                    p,
+                                    ph::TRASH,
+                                    &t("portforward-delete"),
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    delete = true;
+                                }
+                                match status {
+                                    PortForwardStatus::Active
+                                    | PortForwardStatus::Starting
+                                    | PortForwardStatus::Queued => {
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            ph::STOP,
+                                            &t("portforward-stop"),
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            stop = true;
+                                        }
+                                    }
+                                    PortForwardStatus::Failed => {
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            ph::ARROW_CLOCKWISE,
+                                            &t("portforward-retry"),
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            start = true;
+                                        }
+                                    }
+                                    PortForwardStatus::Idle => {
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            ph::PLAY,
+                                            &t("portforward-start"),
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            start = true;
+                                        }
+                                    }
+                                }
+                                if icon_button(
+                                    ui,
+                                    p,
+                                    ph::PENCIL,
+                                    &t("portforward-edit"),
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    edit = true;
+                                }
+                                if let Some(address) = &address
+                                    && let Some(scheme) = scheme
+                                    && icon_button(
+                                        ui,
+                                        p,
+                                        ph::ARROW_SQUARE_OUT,
+                                        &t("portforward-open"),
+                                        true,
+                                        false,
+                                    )
+                                    .clicked()
+                                {
+                                    open_url = Some(format!("{scheme}://{address}"));
+                                }
+                            });
+                        });
+                    });
+                Frame::new()
+                    .fill(p.layout_tabs_bg)
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t("pod-details"))
+                                .size(13.0)
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                    });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+                        let none = t("no-value");
+                        let rows = [
+                            (t("portforward-details-resource-name"), name.clone(), None),
+                            (t("col-namespace"), spec.namespace.clone(), None),
+                            (t("portforward-col-kind"), t(kind_key), None),
+                            (
+                                t("portforward-col-pod-port"),
+                                pod_port
+                                    .map(|port| port.to_string())
+                                    .unwrap_or_else(|| none.clone()),
+                                None,
+                            ),
+                            (
+                                t("portforward-col-local-port"),
+                                local_port
+                                    .map(|port| port.to_string())
+                                    .unwrap_or_else(|| none.clone()),
+                                None,
+                            ),
+                            (t("portforward-col-protocol"), "TCP".to_owned(), None),
+                            (
+                                t("portforward-col-address"),
+                                address.clone().unwrap_or_else(|| none.clone()),
+                                None,
+                            ),
+                            (t("col-status"), status_text.clone(), Some(status_color)),
+                        ];
+                        let row_refs: Vec<(&str, String, Option<Color32>)> = rows
+                            .iter()
+                            .map(|(label, value, color)| (label.as_str(), value.clone(), *color))
+                            .collect();
+                        detail_section(ui, p, &t("pod-details"), &row_refs);
+                        if let Some(message) = &error {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(message.as_str())
+                                    .size(12.0)
+                                    .color(p.color_soft_error),
+                            );
+                        }
+                        if let Some(pod) = &resolved_pod {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(text_with_args(
+                                    "portforward-detail-pod",
+                                    &[("pod", pod.clone())],
+                                ))
+                                .size(12.0)
+                                .color(p.text_primary),
+                            );
+                        }
+                        if let Some(message) = &store_error {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(text_with_args(
+                                    "portforward-store-error",
+                                    &[("message", message.clone())],
+                                ))
+                                .size(12.0)
+                                .color(p.color_soft_error),
+                            );
+                        }
+                    });
+                });
+            });
+        if close {
+            self.selected_port_forward = None;
+        }
+        if let Some(url) = open_url {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        if edit {
+            self.open_port_forward_edit_dialog(id, spec);
+        }
+        if start && let Err(error) = self.resume_port_forward(ui.ctx(), id) {
+            self.action_error = Some(error);
+        }
+        if stop && let Err(error) = self.stop_port_forward(id) {
+            self.action_error = Some(error);
+        }
+        if delete {
+            self.port_forward_delete = Some(PortForwardDeleteTarget::Id(id));
+        }
+    }
+
+    fn port_forwards_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let active = self.selected.clone();
+        let query = self.port_forward_filter.trim().to_lowercase();
+        let count = self
+            .port_forwards
+            .iter()
+            .filter(|entry| {
+                active
+                    .as_ref()
+                    .is_some_and(|active| port_forward_spec_matches(&entry.spec, active))
+                    && port_forward_matches_filter(entry, &query)
+            })
+            .count();
+        let orphan_entries: Vec<(u64, String)> = self
+            .port_forwards
+            .iter()
+            .filter(|entry| {
+                !active
+                    .as_ref()
+                    .is_some_and(|active| port_forward_spec_matches(&entry.spec, active))
+            })
+            .map(|entry| {
+                let (name, kind) = match &entry.spec.target {
+                    PortForwardTarget::Pod { name } => (name.as_str(), "portforward-kind-pod"),
+                    PortForwardTarget::Service { name } => {
+                        (name.as_str(), "portforward-kind-service")
+                    }
+                };
+                (
+                    entry.id,
+                    text_with_args(
+                        "portforward-orphan-label",
+                        &[
+                            ("kind", t(kind)),
+                            ("namespace", entry.spec.namespace.clone()),
+                            ("name", name.to_owned()),
+                            ("port", entry.spec.remote_port.to_string()),
+                            ("context", entry.spec.context.clone()),
+                        ],
+                    ),
+                )
+            })
+            .collect();
+        let mut action = PortForwardTableAction::default();
+        let mut column_widths = self.port_forward_column_widths;
+        let mut reload_store = false;
+        let mut orphan_delete = None;
+        Frame::new()
+            .fill(p.main_bg)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(p.content_bg)
+                    .corner_radius(3.0)
+                    .inner_margin(Margin::same(0))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t("portforward-title"))
+                                            .size(20.0)
+                                            .strong()
+                                            .color(p.text_accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(kubecraft_l10n::text_with_args_and_numbers(
+                                            "portforward-items-count",
+                                            &[],
+                                            &[("count", count as i64)],
+                                        ))
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        Frame::new()
+                                            .fill(p.input_bg)
+                                            .stroke(Stroke::new(1.0, p.input_border))
+                                            .corner_radius(3.0)
+                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(ph::MAGNIFYING_GLASS)
+                                                            .size(14.0)
+                                                            .color(p.text_primary),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.port_forward_filter,
+                                                        )
+                                                        .frame(Frame::NONE)
+                                                        .desired_width(220.0)
+                                                        .hint_text(
+                                                            t("search-resource-placeholder"),
+                                                        ),
+                                                    );
+                                                });
+                                            });
+                                    });
+                                });
+                            });
+                        if let Some(message) = &self.port_forward_store_error {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(16, 0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(text_with_args(
+                                                "portforward-store-error",
+                                                &[("message", message.clone())],
+                                            ))
+                                            .size(12.0)
+                                            .color(p.color_soft_error),
+                                        );
+                                        if !self.port_forward_store_loaded
+                                            && ui.button(t("portforward-store-reload")).clicked()
+                                        {
+                                            reload_store = true;
+                                        }
+                                    });
+                                });
+                        }
+                        ui.separator();
+                        let query = self.port_forward_filter.trim().to_lowercase();
+                        let entries: Vec<&PortForwardEntry> = self
+                            .port_forwards
+                            .iter()
+                            .filter(|entry| {
+                                active.as_ref().is_some_and(|active| {
+                                    port_forward_spec_matches(&entry.spec, active)
+                                }) && port_forward_matches_filter(entry, &query)
+                            })
+                            .collect();
+                        action = port_forwards_table(
+                            ui,
+                            p,
+                            &entries,
+                            &mut column_widths,
+                            self.selected_port_forward,
+                        );
+                        if !orphan_entries.is_empty() {
+                            ui.add_space(12.0);
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(16, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(t("portforward-other-contexts"))
+                                            .strong()
+                                            .color(p.text_accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(t("portforward-other-contexts-help"))
+                                            .size(11.0)
+                                            .color(p.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    for (id, label) in &orphan_entries {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(label.as_str())
+                                                    .size(12.0)
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let button = egui::Button::new(
+                                                        RichText::new(t("portforward-delete"))
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(p.color_error);
+                                                    if ui.add(button).clicked() {
+                                                        orphan_delete = Some(*id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        }
+                    });
+            });
+        self.port_forward_column_widths = column_widths;
+        if reload_store {
+            match self.reload_port_forward_store() {
+                Ok(()) => {
+                    self.action_error = None;
+                    self.start_context_port_forwards(ui.ctx());
+                }
+                Err(error) => self.action_error = Some(error),
+            }
+        }
+        if let Some(id) = orphan_delete {
+            self.port_forward_delete = Some(PortForwardDeleteTarget::Id(id));
+        }
+        if let Some(id) = action.selected_id {
+            self.selected_port_forward = Some(id);
+        }
+        if let Some(url) = action.open_url {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        if let Some(address) = action.copy_address {
+            ui.ctx().copy_text(address);
+        }
+        if let Some(id) = action.edit_id {
+            let spec = self
+                .port_forwards
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.spec.clone());
+            if let Some(spec) = spec {
+                self.open_port_forward_edit_dialog(id, spec);
+            }
+        }
+        if let Some(id) = action.start_id
+            && let Err(error) = self.resume_port_forward(ui.ctx(), id)
+        {
+            self.action_error = Some(error);
+        }
+        if let Some(id) = action.stop_id
+            && let Err(error) = self.stop_port_forward(id)
+        {
+            self.action_error = Some(error);
+        }
+        if let Some(id) = action.delete_id {
+            self.port_forward_delete = Some(PortForwardDeleteTarget::Id(id));
+        }
+    }
+
+    fn spec_from_draft(&self, draft: &PortForwardDraft) -> Result<PortForwardSpec, String> {
+        let active = self
+            .selected
+            .as_ref()
+            .ok_or_else(|| t("portforward-error-context"))?;
+        let namespace = draft.namespace.trim();
+        if namespace.is_empty() {
+            return Err(t("portforward-error-namespace"));
+        }
+        let remote_port = parse_remote_port(&draft.remote_port)?;
+        let local_port = parse_local_port(&draft.local_port)?;
+        let spec = PortForwardSpec {
+            context: active.name.clone(),
+            kubeconfig: context_source_path(&active.source),
+            namespace: namespace.to_owned(),
+            target: draft.target.clone(),
+            remote_port,
+            local_port,
+            auto_start: true,
+            http_port_hint: draft.http_port_hint.filter(|port| *port == remote_port),
+            https_port_hint: draft.https_port_hint.filter(|port| *port == remote_port),
+        };
+        spec.validate().map_err(|error| error.to_string())?;
+        Ok(spec)
+    }
+
+    fn open_port_forward_dialog(
+        &mut self,
+        namespace: String,
+        target: PortForwardTarget,
+        port_options: Vec<PortForwardPortOption>,
+        selected_port: Option<u16>,
+    ) {
+        let port_options: Vec<PortForwardPortOption> = port_options
+            .into_iter()
+            .filter(|option| option.tcp)
+            .collect();
+        let remote_port = selected_port
+            .or_else(|| port_options.first().map(|option| option.port))
+            .unwrap_or(80);
+        let http_port_hint = port_options
+            .iter()
+            .find(|option| option.port == remote_port && option.http_hint)
+            .map(|option| option.port);
+        let https_port_hint = port_options
+            .iter()
+            .find(|option| option.port == remote_port && option.https_hint)
+            .map(|option| option.port);
+        self.port_forward_draft = Some(PortForwardDraft {
+            edit_id: None,
+            namespace,
+            target,
+            remote_port: remote_port.to_string(),
+            local_port: String::new(),
+            http_port_hint,
+            https_port_hint,
+            error: None,
+        });
+    }
+
+    fn open_port_forward_edit_dialog(&mut self, id: u64, spec: PortForwardSpec) {
+        let http_port_hint = spec.http_port_hint;
+        let https_port_hint = spec.https_port_hint;
+        self.port_forward_draft = Some(PortForwardDraft {
+            edit_id: Some(id),
+            namespace: spec.namespace,
+            target: spec.target,
+            remote_port: spec.remote_port.to_string(),
+            local_port: spec
+                .local_port
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            http_port_hint,
+            https_port_hint,
+            error: None,
+        });
+    }
+
+    fn update_port_forward(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        mut spec: PortForwardSpec,
+    ) -> Result<(), String> {
+        let Some(index) = self.port_forwards.iter().position(|entry| entry.id == id) else {
+            return Err(t("portforward-error-missing"));
+        };
+        let stop_unsaved = self.port_forwards[index].stop_unsaved;
+        spec.auto_start = self.port_forwards[index].spec.auto_start && !stop_unsaved;
+        let should_start = spec.auto_start;
+        spec.validate().map_err(|error| error.to_string())?;
+        if self
+            .port_forwards
+            .iter()
+            .enumerate()
+            .any(|(other, entry)| other != index && entry.spec.same_rule(&spec))
+        {
+            return Err(t("portforward-error-duplicate"));
+        }
+        if let Some(port) = spec.local_port
+            && self.port_forwards.iter().enumerate().any(|(other, entry)| {
+                other != index
+                    && entry.spec.local_port == Some(port)
+                    && entry.spec.context == spec.context
+                    && entry.spec.kubeconfig == spec.kubeconfig
+            })
+        {
+            return Err(text_with_args(
+                "portforward-error-local-port-used",
+                &[("port", port.to_string())],
+            ));
+        }
+        let mut specs = self.current_port_forward_specs();
+        specs[index] = spec.clone();
+        self.save_port_forward_specs(&specs)?;
+        stop_port_forward_entry(&mut self.port_forwards[index]);
+        self.port_forwards[index].spec = spec.clone();
+        if !should_start {
+            self.port_forwards[index].stop_unsaved = false;
+        }
+        if should_start
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|active| port_forward_spec_matches(&spec, active))
+        {
+            self.start_port_forward_task(ctx, id);
+        }
+        Ok(())
+    }
+
+    fn port_forward_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut draft) = self.port_forward_draft.take() else {
+            return;
+        };
+        let target_name = match &draft.target {
+            PortForwardTarget::Pod { name } | PortForwardTarget::Service { name } => name.clone(),
+        };
+        let title_key = if draft.edit_id.is_some() {
+            "portforward-dialog-edit-title"
+        } else {
+            "portforward-dialog-title"
+        };
+        let title = text_with_args(title_key, &[("target", target_name)]);
+        let submit_key = if draft.edit_id.is_some() {
+            "portforward-save"
+        } else {
+            "portforward-start"
+        };
+        let mut start = false;
+        let mut cancel = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.add_space(4.0);
+                egui::Grid::new("pf-dialog-fields")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(t("portforward-remote-port")).color(p.text_primary));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.remote_port).desired_width(100.0),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new(t("portforward-local-port")).color(p.text_primary));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.local_port)
+                                .desired_width(100.0)
+                                .hint_text(t("portforward-local-port-hint")),
+                        );
+                        ui.end_row();
+                        ui.label(
+                            RichText::new(t("portforward-listen-address")).color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(t("portforward-listen-loopback")).color(p.text_accent),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t("portforward-local-port-help"))
+                        .size(11.0)
+                        .color(p.text_primary),
+                );
+                if let Some(error) = &draft.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error.as_str()).color(p.color_soft_error));
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 28.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let start_button =
+                            egui::Button::new(RichText::new(t(submit_key)).color(Color32::WHITE))
+                                .fill(p.primary);
+                        if ui.add(start_button).clicked() {
+                            start = true;
+                        }
+                        if ui.button(t("cancel")).clicked() {
+                            cancel = true;
+                        }
+                    },
+                );
+            });
+        if cancel {
+            return;
+        }
+        if start {
+            let result = self
+                .spec_from_draft(&draft)
+                .and_then(|spec| match draft.edit_id {
+                    Some(id) => self.update_port_forward(ctx, id, spec),
+                    None => self.create_port_forward(ctx, spec),
+                });
+            match result {
+                Ok(()) => {}
+                Err(error) => {
+                    draft.error = Some(error);
+                    self.port_forward_draft = Some(draft);
+                }
+            }
+        } else {
+            self.port_forward_draft = Some(draft);
         }
     }
 
@@ -5904,7 +7507,17 @@ impl KubecraftApp {
         let mut close = false;
         let mut open_logs = false;
         let mut open_terminal = false;
+        let mut ports_action: Option<PortForwardPortsAction> = None;
         let mut ask_delete = false;
+        let forward_target = PortForwardTarget::Pod {
+            name: selected.1.clone(),
+        };
+        let existing_ports = existing_forward_ports(
+            &self.port_forwards,
+            self.selected.as_ref(),
+            &selected.0,
+            &forward_target,
+        );
         Frame::new()
             .fill(p.content_bg)
             .inner_margin(Margin::same(0))
@@ -6016,6 +7629,10 @@ impl KubecraftApp {
                                     (&t("pod-restarts"), pod.restarts.to_string(), None),
                                 ],
                             );
+                            ui.add_space(16.0);
+                            let options = pod_port_options(&pod.ports);
+                            ports_action =
+                                port_forward_ports_section(ui, p, &options, &existing_ports, true);
                         } else {
                             ui.label(RichText::new(t("no-value")).color(p.text_primary));
                         }
@@ -6040,6 +7657,22 @@ impl KubecraftApp {
         }
         if open_terminal {
             self.open_terminal_for_pod(ui.ctx(), selected.0.clone(), selected.1.clone(), None);
+        }
+        if let Some(action) = ports_action {
+            let port_options = pod
+                .as_ref()
+                .map(|pod| pod_port_options(&pod.ports))
+                .unwrap_or_default();
+            if let Err(error) = self.handle_port_forward_ports_action(
+                selected.0.clone(),
+                PortForwardTarget::Pod {
+                    name: selected.1.clone(),
+                },
+                action,
+                port_options,
+            ) {
+                self.action_error = Some(error);
+            }
         }
         if ask_delete {
             self.delete_target = Some(DeleteTarget::Pod {
@@ -6581,7 +8214,17 @@ impl eframe::App for KubecraftApp {
         };
         let pods_details = self.page == Page::Resource("nav-pods") && self.selected_pod.is_some();
         let generic_details = generic_key.is_some() && self.selected_resource.is_some();
-        if pods_details || generic_details {
+        let port_forward_details = self.page == Page::Resource("nav-portforwarding")
+            && self.selected_port_forward.is_some_and(|id| {
+                self.port_forwards.iter().any(|entry| {
+                    entry.id == id
+                        && self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|active| port_forward_spec_matches(&entry.spec, active))
+                })
+            });
+        if pods_details || generic_details || port_forward_details {
             egui::Panel::right("details")
                 .resizable(true)
                 .default_size(380.0)
@@ -6597,6 +8240,8 @@ impl eframe::App for KubecraftApp {
                         self.details(ui, &p);
                     } else if let Some(key) = generic_key {
                         self.resource_details(ui, &p, key);
+                    } else if port_forward_details {
+                        self.port_forward_details_ui(ui, &p);
                     }
                 });
         }
@@ -6610,6 +8255,11 @@ impl eframe::App for KubecraftApp {
 
 impl Drop for KubecraftApp {
     fn drop(&mut self) {
+        for entry in &mut self.port_forwards {
+            if let Some(stop) = entry.stop.take() {
+                let _ = stop.send(true);
+            }
+        }
         self.mcp_save_tx = None;
         let finished = self
             .mcp_save_done_rx
@@ -7655,6 +9305,576 @@ fn metric_bars(
     }
 }
 
+fn parse_remote_port(input: &str) -> Result<u16, String> {
+    let port: u16 = input
+        .trim()
+        .parse()
+        .map_err(|_| t("portforward-error-remote-port"))?;
+    if port == 0 {
+        Err(t("portforward-error-remote-port"))
+    } else {
+        Ok(port)
+    }
+}
+
+fn parse_local_port(input: &str) -> Result<Option<u16>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let port: u16 = trimmed
+        .parse()
+        .map_err(|_| t("portforward-error-local-port"))?;
+    if port == 0 {
+        Err(t("portforward-error-local-port"))
+    } else {
+        Ok(Some(port))
+    }
+}
+
+fn port_forward_display_local_port(entry: &PortForwardEntry) -> Option<u16> {
+    entry.local_port.or(entry.spec.local_port)
+}
+
+fn port_forward_pod_port(entry: &PortForwardEntry) -> Option<u16> {
+    match &entry.spec.target {
+        PortForwardTarget::Pod { .. } => {
+            Some(entry.resolved_port.unwrap_or(entry.spec.remote_port))
+        }
+        PortForwardTarget::Service { .. } => entry.resolved_port,
+    }
+}
+
+fn looks_http_port(port: u16) -> bool {
+    matches!(port, 80 | 443 | 3000 | 5000 | 8000 | 8080 | 8443)
+}
+
+fn name_looks_http(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("http") && !name.contains("https")
+}
+
+fn name_looks_https(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("https")
+}
+
+fn port_forward_scheme(entry: &PortForwardEntry) -> Option<&'static str> {
+    let port = entry.spec.remote_port;
+    if entry.spec.https_port_hint == Some(port) || matches!(port, 443 | 8443) {
+        Some("https")
+    } else if entry.spec.http_port_hint == Some(port) || looks_http_port(port) {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+fn pod_port_options(ports: &[PodPort]) -> Vec<PortForwardPortOption> {
+    let mut options: Vec<PortForwardPortOption> = Vec::new();
+    let mut seen: HashSet<(u16, String)> = HashSet::new();
+    for item in ports {
+        let seen_key = (item.port, item.protocol.to_ascii_uppercase());
+        if !seen.insert(seen_key) {
+            continue;
+        }
+        let tcp = item.protocol.eq_ignore_ascii_case("TCP");
+        let http_hint = tcp
+            && (item.name.as_deref().is_some_and(name_looks_http) || looks_http_port(item.port));
+        let https_hint = tcp && item.name.as_deref().is_some_and(name_looks_https);
+        let label = match &item.name {
+            Some(name) => format!(
+                "{} · {name} · {}/{}",
+                item.container, item.port, item.protocol
+            ),
+            None => format!("{} · {}/{}", item.container, item.port, item.protocol),
+        };
+        let option = PortForwardPortOption {
+            port: item.port,
+            label,
+            http_hint,
+            https_hint,
+            tcp,
+        };
+        options.push(option);
+    }
+    options
+}
+
+fn service_port_options(raw: &serde_json::Value) -> Vec<PortForwardPortOption> {
+    let Some(ports) = raw
+        .pointer("/spec/ports")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut options: Vec<PortForwardPortOption> = Vec::new();
+    let mut seen: HashSet<(u16, String)> = HashSet::new();
+    for entry in ports {
+        let Some(port) = entry
+            .get("port")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+        else {
+            continue;
+        };
+        let protocol = entry
+            .get("protocol")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("TCP");
+        if !seen.insert((port, protocol.to_ascii_uppercase())) {
+            continue;
+        }
+        let tcp = protocol.eq_ignore_ascii_case("TCP");
+        let target_port = entry
+            .get("targetPort")
+            .and_then(|target| match target {
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| port.to_string());
+        let base = format!("{port} -> {target_port}/{protocol}");
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty());
+        let label = match name {
+            Some(name) => format!("{name} · {base}"),
+            None => base,
+        };
+        let http_hint = tcp && (name.is_some_and(name_looks_http) || looks_http_port(port));
+        let https_hint = tcp && name.is_some_and(name_looks_https);
+        let option = PortForwardPortOption {
+            port,
+            label,
+            http_hint,
+            https_hint,
+            tcp,
+        };
+        options.push(option);
+    }
+    options
+}
+
+fn port_forward_matches_filter(entry: &PortForwardEntry, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let (name, kind) = match &entry.spec.target {
+        PortForwardTarget::Pod { name } => (name.as_str(), "portforward-kind-pod"),
+        PortForwardTarget::Service { name } => (name.as_str(), "portforward-kind-service"),
+    };
+    let status = match entry.status {
+        PortForwardStatus::Idle => "portforward-status-inactive",
+        PortForwardStatus::Queued => "portforward-status-queued",
+        PortForwardStatus::Starting => "portforward-status-starting",
+        PortForwardStatus::Active => "portforward-status-active",
+        PortForwardStatus::Failed => "portforward-status-failed",
+    };
+    let haystack = format!(
+        "{} {} {} {} {} {} {} {} {}",
+        name,
+        entry.spec.namespace,
+        t(kind),
+        entry.spec.context,
+        entry.spec.remote_port,
+        port_forward_pod_port(entry).unwrap_or_default(),
+        port_forward_display_local_port(entry)
+            .map(|port| port.to_string())
+            .unwrap_or_default(),
+        entry.resolved_pod.clone().unwrap_or_default(),
+        t(status),
+    )
+    .to_lowercase();
+    haystack.contains(query)
+}
+
+#[derive(Default)]
+struct PortForwardTableAction {
+    selected_id: Option<u64>,
+    open_url: Option<String>,
+    copy_address: Option<String>,
+    edit_id: Option<u64>,
+    start_id: Option<u64>,
+    stop_id: Option<u64>,
+    delete_id: Option<u64>,
+}
+
+fn port_forwards_table(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    entries: &[&PortForwardEntry],
+    fixed_widths: &mut [f32; 8],
+    selected_id: Option<u64>,
+) -> PortForwardTableAction {
+    const PAD: f32 = 16.0;
+    const CELL_PAD: f32 = 10.0;
+    const ROW_HEIGHT: f32 = 32.0;
+    const NAME_MIN: f32 = 150.0;
+    const MIN_WIDTHS: [f32; 8] = [60.0, 48.0, 56.0, 56.0, 60.0, 80.0, 56.0, 96.0];
+    let fixed = fixed_widths.iter().sum::<f32>();
+    let table_width = ui.available_width().max(PAD * 2.0 + NAME_MIN + fixed);
+    let name_width = (table_width - PAD * 2.0 - fixed).max(NAME_MIN);
+    let widths = [
+        name_width,
+        fixed_widths[0],
+        fixed_widths[1],
+        fixed_widths[2],
+        fixed_widths[3],
+        fixed_widths[4],
+        fixed_widths[5],
+        fixed_widths[6],
+        fixed_widths[7],
+    ];
+    let headings = [
+        t("col-name"),
+        t("col-namespace"),
+        t("portforward-col-kind"),
+        t("portforward-col-pod-port"),
+        t("portforward-col-local-port"),
+        t("portforward-col-protocol"),
+        t("portforward-col-address"),
+        t("col-status"),
+        t("portforward-col-actions"),
+    ];
+    let mut action = PortForwardTableAction::default();
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(table_width);
+            ui.set_max_width(table_width);
+            let (header_rect, _) =
+                ui.allocate_exact_size(vec2(table_width, ROW_HEIGHT), Sense::hover());
+            ui.painter()
+                .rect_filled(header_rect, 0.0, p.table_header_bg);
+            let header_left = header_rect.left() + PAD;
+            let mut x = header_left;
+            for (column, (heading, width)) in headings.iter().zip(widths).enumerate() {
+                let left_pad = if column == 0 { 0.0 } else { CELL_PAD };
+                let cell = Rect::from_min_size(
+                    pos2(x + left_pad, header_rect.top()),
+                    vec2((width - left_pad).max(0.0), ROW_HEIGHT),
+                );
+                draw_cell(
+                    ui,
+                    header_rect,
+                    cell,
+                    heading,
+                    p.table_header_color,
+                    13.0,
+                    Align2::LEFT_CENTER,
+                );
+                x += width;
+            }
+            let mut boundary_x = header_left + widths[0];
+            for boundary in 0..8 {
+                let handle_rect = Rect::from_center_size(
+                    pos2(boundary_x, header_rect.center().y),
+                    vec2(8.0, header_rect.height()),
+                );
+                let response = ui
+                    .interact(
+                        handle_rect,
+                        ui.make_persistent_id(("pf-resize", boundary)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(CursorIcon::ResizeHorizontal);
+                let active = response.hovered() || response.dragged();
+                ui.painter().vline(
+                    boundary_x,
+                    header_rect.y_range(),
+                    Stroke::new(
+                        if active { 2.0 } else { 1.0 },
+                        if active { p.primary } else { p.input_border },
+                    ),
+                );
+                if response.dragged() {
+                    let delta = ui.input(|input| input.pointer.delta().x);
+                    if boundary == 0 {
+                        let min_delta = NAME_MIN - name_width;
+                        let max_delta = fixed_widths[0] - MIN_WIDTHS[0];
+                        let delta = delta.clamp(min_delta, max_delta);
+                        fixed_widths[0] -= delta;
+                    } else {
+                        let left = boundary - 1;
+                        let right = boundary;
+                        let min_delta = MIN_WIDTHS[left] - fixed_widths[left];
+                        let max_delta = fixed_widths[right] - MIN_WIDTHS[right];
+                        let delta = delta.clamp(min_delta, max_delta);
+                        fixed_widths[left] += delta;
+                        fixed_widths[right] -= delta;
+                    }
+                }
+                boundary_x += widths[boundary + 1];
+            }
+            if entries.is_empty() {
+                let (empty_rect, _) =
+                    ui.allocate_exact_size(vec2(table_width, 160.0), Sense::hover());
+                ui.painter().text(
+                    empty_rect.center(),
+                    Align2::CENTER_CENTER,
+                    t("portforward-empty"),
+                    FontId::new(13.0, FontFamily::Proportional),
+                    p.text_primary,
+                );
+                return;
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                let is_selected = selected_id == Some(entry.id);
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(table_width, ROW_HEIGHT), Sense::click());
+                let bg = if is_selected || response.hovered() {
+                    p.table_selected
+                } else if index % 2 == 1 {
+                    p.table_stripe
+                } else {
+                    p.content_bg
+                };
+                ui.painter().rect_filled(rect, 0.0, bg);
+                if is_selected {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.left_top(), vec2(4.0, rect.height())),
+                        0.0,
+                        p.primary,
+                    );
+                }
+                let (name, kind) = match &entry.spec.target {
+                    PortForwardTarget::Pod { name } => (name.as_str(), "portforward-kind-pod"),
+                    PortForwardTarget::Service { name } => {
+                        (name.as_str(), "portforward-kind-service")
+                    }
+                };
+                let mut x = rect.left() + PAD;
+                {
+                    let mut column = 0;
+                    let mut draw = |text: &str, color: Color32, width: f32| {
+                        let left_pad = if column == 0 { 0.0 } else { CELL_PAD };
+                        let cell = Rect::from_min_size(
+                            pos2(x + left_pad, rect.top()),
+                            vec2((width - left_pad).max(0.0), ROW_HEIGHT),
+                        );
+                        draw_cell(ui, rect, cell, text, color, 13.0, Align2::LEFT_CENTER);
+                        x += width;
+                        column += 1;
+                    };
+                    draw(name, p.text_accent, widths[0]);
+                    draw(&entry.spec.namespace, p.text_primary, widths[1]);
+                    draw(&t(kind), p.text_primary, widths[2]);
+                    draw(
+                        &port_forward_pod_port(entry)
+                            .map(|port| port.to_string())
+                            .unwrap_or_else(|| t("no-value")),
+                        p.text_primary,
+                        widths[3],
+                    );
+                    draw(
+                        &port_forward_display_local_port(entry)
+                            .map(|port| port.to_string())
+                            .unwrap_or_else(|| t("no-value")),
+                        p.text_primary,
+                        widths[4],
+                    );
+                    draw("TCP", p.text_primary, widths[5]);
+                }
+
+                let address_cell = Rect::from_min_size(
+                    pos2(x + CELL_PAD, rect.top()),
+                    vec2((widths[6] - CELL_PAD).max(0.0), ROW_HEIGHT),
+                );
+                if entry.status == PortForwardStatus::Active
+                    && let Some(port) = entry.local_port
+                {
+                    let address = format!("127.0.0.1:{port}");
+                    if let Some(scheme) = port_forward_scheme(entry) {
+                        let address_id = ui.make_persistent_id(("pf-address", entry.id));
+                        let address_response = ui
+                            .interact(address_cell, address_id, Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        draw_cell(
+                            ui,
+                            rect,
+                            address_cell,
+                            &address,
+                            p.text_accent,
+                            13.0,
+                            Align2::LEFT_CENTER,
+                        );
+                        if address_response.clicked() {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(format!("{scheme}://{address}")));
+                        }
+                    } else {
+                        draw_cell(
+                            ui,
+                            rect,
+                            address_cell,
+                            &address,
+                            p.text_primary,
+                            13.0,
+                            Align2::LEFT_CENTER,
+                        );
+                    }
+                } else {
+                    draw_cell(
+                        ui,
+                        rect,
+                        address_cell,
+                        &t("no-value"),
+                        p.text_primary,
+                        13.0,
+                        Align2::LEFT_CENTER,
+                    );
+                }
+                x += widths[6];
+
+                let status_cell = Rect::from_min_size(
+                    pos2(x + CELL_PAD, rect.top()),
+                    vec2((widths[7] - CELL_PAD).max(0.0), ROW_HEIGHT),
+                );
+                let (status, color) = port_forward_status(entry, p);
+                let status_id = ui.make_persistent_id(("pf-status", entry.id));
+                let status_response = ui.interact(status_cell, status_id, Sense::hover());
+                draw_cell(
+                    ui,
+                    rect,
+                    status_cell,
+                    &status,
+                    color,
+                    13.0,
+                    Align2::LEFT_CENTER,
+                );
+                let hover_text = entry
+                    .error
+                    .clone()
+                    .or_else(|| entry.connection_error.clone())
+                    .or_else(|| {
+                        entry.resolved_pod.as_ref().map(|pod| {
+                            text_with_args("portforward-detail-pod", &[("pod", pod.clone())])
+                        })
+                    });
+                if let Some(message) = hover_text {
+                    status_response.on_hover_text(message);
+                }
+                x += widths[7];
+
+                let actions_cell = Rect::from_min_size(
+                    pos2(x + CELL_PAD, rect.top()),
+                    vec2((widths[8] - CELL_PAD).max(0.0), ROW_HEIGHT),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(actions_cell)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        port_forward_actions_menu(ui, entry, &mut action);
+                    },
+                );
+                if response.clicked() {
+                    action.selected_id = Some(entry.id);
+                }
+            }
+        });
+    action
+}
+
+fn port_forward_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(format!("{icon}  {label}")).size(13.0)).frame(false),
+    )
+    .clicked()
+}
+
+fn port_forward_actions_menu(
+    ui: &mut egui::Ui,
+    entry: &PortForwardEntry,
+    action: &mut PortForwardTableAction,
+) {
+    ui.push_id(entry.id, |ui| {
+        let response = ui.menu_button(RichText::new(ph::DOTS_THREE_VERTICAL).size(16.0), |ui| {
+            ui.set_min_width(170.0);
+            let address = (entry.status == PortForwardStatus::Active)
+                .then_some(entry.local_port)
+                .flatten()
+                .map(|port| format!("127.0.0.1:{port}"));
+            let scheme = port_forward_scheme(entry);
+            if port_forward_menu_item(
+                ui,
+                ph::ARROW_SQUARE_OUT,
+                &t("portforward-open"),
+                address.is_some() && scheme.is_some(),
+            ) {
+                if let (Some(address), Some(scheme)) = (address.clone(), scheme) {
+                    action.open_url = Some(format!("{scheme}://{address}"));
+                }
+                ui.close();
+            }
+            if port_forward_menu_item(ui, ph::COPY, &t("portforward-copy"), address.is_some()) {
+                if let Some(address) = address.clone() {
+                    action.copy_address = Some(address);
+                }
+                ui.close();
+            }
+            if port_forward_menu_item(ui, ph::PENCIL, &t("portforward-edit"), true) {
+                action.edit_id = Some(entry.id);
+                ui.close();
+            }
+            ui.separator();
+            match entry.status {
+                PortForwardStatus::Idle => {
+                    if port_forward_menu_item(ui, ph::PLAY, &t("portforward-start"), true) {
+                        action.start_id = Some(entry.id);
+                        ui.close();
+                    }
+                }
+                PortForwardStatus::Failed => {
+                    if port_forward_menu_item(
+                        ui,
+                        ph::ARROW_CLOCKWISE,
+                        &t("portforward-retry"),
+                        true,
+                    ) {
+                        action.start_id = Some(entry.id);
+                        ui.close();
+                    }
+                }
+                PortForwardStatus::Active
+                | PortForwardStatus::Starting
+                | PortForwardStatus::Queued => {
+                    if port_forward_menu_item(ui, ph::STOP, &t("portforward-stop"), true) {
+                        action.stop_id = Some(entry.id);
+                        ui.close();
+                    }
+                }
+            }
+            if port_forward_menu_item(ui, ph::TRASH, &t("portforward-delete"), true) {
+                action.delete_id = Some(entry.id);
+                ui.close();
+            }
+        });
+        let _ = response
+            .response
+            .on_hover_text(t("portforward-col-actions"));
+    });
+}
+
+fn port_forward_status(entry: &PortForwardEntry, p: &Palette) -> (String, Color32) {
+    match entry.status {
+        PortForwardStatus::Idle if entry.stop_unsaved => {
+            (t("portforward-status-stopped-unsaved"), p.color_warning)
+        }
+        PortForwardStatus::Idle => (t("portforward-status-inactive"), p.text_primary),
+        PortForwardStatus::Queued => (t("portforward-status-queued"), p.text_primary),
+        PortForwardStatus::Starting => (t("portforward-status-starting"), p.color_warning),
+        PortForwardStatus::Active if entry.connection_error.is_some() => {
+            (t("portforward-status-active"), p.color_warning)
+        }
+        PortForwardStatus::Active => (t("portforward-status-active"), p.color_success),
+        PortForwardStatus::Failed => (t("portforward-status-failed"), p.color_soft_error),
+    }
+}
+
 fn tone_color(p: &Palette, tone: Tone) -> Color32 {
     match tone {
         Tone::Normal => p.text_accent,
@@ -8018,6 +10238,158 @@ fn draw_cell(
     );
 }
 
+fn port_forward_ports_section(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    entries: &[PortForwardPortOption],
+    existing_ports: &HashSet<u16>,
+    allow_manual_tcp: bool,
+) -> Option<PortForwardPortsAction> {
+    ui.label(
+        RichText::new(t("portforward-ports"))
+            .size(12.0)
+            .strong()
+            .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+    let mut clicked = None;
+    let has_tcp_option = entries.iter().any(|option| option.tcp);
+    if entries.is_empty() {
+        let existing = !existing_ports.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t("no-value"))
+                    .size(13.0)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if existing {
+                    t("portforward-remove-button")
+                } else {
+                    t("portforward-forward-button")
+                };
+                let fill = if existing { p.color_error } else { p.primary };
+                let button =
+                    egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
+                if ui.add(button).clicked() {
+                    clicked = Some(if existing {
+                        PortForwardPortsAction::RemoveAll
+                    } else {
+                        PortForwardPortsAction::Forward(None)
+                    });
+                }
+            });
+        });
+    } else {
+        for option in entries {
+            let existing = existing_ports.contains(&option.port);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(option.label.as_str())
+                        .size(13.0)
+                        .color(if option.tcp {
+                            p.text_accent
+                        } else {
+                            p.text_primary
+                        }),
+                );
+                if !option.tcp {
+                    return;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if existing {
+                        t("portforward-remove-button")
+                    } else {
+                        t("portforward-forward-button")
+                    };
+                    let fill = if existing { p.color_error } else { p.primary };
+                    let button =
+                        egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
+                    let response = ui.add(button);
+                    let response = if existing {
+                        response.on_hover_text(t("portforward-delete"))
+                    } else {
+                        response
+                    };
+                    if response.clicked() {
+                        clicked = Some(if existing {
+                            PortForwardPortsAction::RemovePort(option.port)
+                        } else {
+                            PortForwardPortsAction::Forward(Some(option.port))
+                        });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
+    }
+    if allow_manual_tcp && !entries.is_empty() && !has_tcp_option {
+        let existing = !existing_ports.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t("portforward-manual-tcp"))
+                    .size(13.0)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if existing {
+                    t("portforward-remove-button")
+                } else {
+                    t("portforward-forward-button")
+                };
+                let fill = if existing { p.color_error } else { p.primary };
+                let button =
+                    egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
+                let response = ui.add(button);
+                let response = if existing {
+                    response.on_hover_text(t("portforward-delete"))
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    clicked = Some(if existing {
+                        PortForwardPortsAction::RemoveAll
+                    } else {
+                        PortForwardPortsAction::Forward(None)
+                    });
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    ui.separator();
+    clicked
+}
+
+fn port_forward_entry_matches(
+    entry: &PortForwardEntry,
+    active: &ActiveContext,
+    namespace: &str,
+    target: &PortForwardTarget,
+    port: Option<u16>,
+) -> bool {
+    port_forward_spec_matches(&entry.spec, active)
+        && entry.spec.namespace == namespace
+        && &entry.spec.target == target
+        && port.is_none_or(|port| entry.spec.remote_port == port)
+}
+
+fn existing_forward_ports(
+    entries: &[PortForwardEntry],
+    active: Option<&ActiveContext>,
+    namespace: &str,
+    target: &PortForwardTarget,
+) -> HashSet<u16> {
+    let Some(active) = active else {
+        return HashSet::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| port_forward_entry_matches(entry, active, namespace, target, None))
+        .map(|entry| entry.spec.remote_port)
+        .collect()
+}
+
 fn detail_section(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -8114,6 +10486,7 @@ mod tests {
             restarts: 0,
             node: "node-a".to_owned(),
             age: "3d".to_owned(),
+            ports: Vec::new(),
         }
     }
 
@@ -9041,5 +11414,431 @@ mod tests {
             terminal_tab_title("prod", "api", Some("app")),
             format!("{prefix} · prod/api (app)")
         );
+    }
+
+    #[test]
+    fn port_forward_port_inputs_validate_blank_random_and_ranges() {
+        assert_eq!(parse_local_port(""), Ok(None));
+        assert_eq!(parse_local_port("   "), Ok(None));
+        assert_eq!(parse_local_port("8080"), Ok(Some(8080)));
+        assert!(parse_local_port("0").is_err());
+        assert!(parse_local_port("65536").is_err());
+        assert!(parse_local_port("http").is_err());
+        assert_eq!(parse_remote_port("80"), Ok(80));
+        assert!(parse_remote_port("0").is_err());
+        assert!(parse_remote_port("70000").is_err());
+        assert!(parse_remote_port("").is_err());
+    }
+
+    #[test]
+    fn service_port_options_include_names_protocols_and_target_ports() {
+        let raw = serde_json::json!({
+            "spec": {
+                "ports": [
+                    { "name": "http", "port": 80, "targetPort": "http", "protocol": "TCP" },
+                    { "port": 443, "targetPort": 8443 },
+                    { "port": 0 },
+                    { "port": 80, "protocol": "UDP", "targetPort": 9000 },
+                    { "port": 53, "protocol": "UDP", "targetPort": 5353 },
+                    { "name": "https-alt", "port": 9443, "targetPort": 9443, "protocol": "TCP" },
+                    { "port": 80, "name": "duplicate" }
+                ]
+            }
+        });
+        let options = service_port_options(&raw);
+        assert_eq!(
+            options,
+            vec![
+                PortForwardPortOption {
+                    port: 80,
+                    label: "http · 80 -> http/TCP".to_owned(),
+                    http_hint: true,
+                    https_hint: false,
+                    tcp: true,
+                },
+                PortForwardPortOption {
+                    port: 443,
+                    label: "443 -> 8443/TCP".to_owned(),
+                    http_hint: true,
+                    https_hint: false,
+                    tcp: true,
+                },
+                PortForwardPortOption {
+                    port: 80,
+                    label: "80 -> 9000/UDP".to_owned(),
+                    http_hint: false,
+                    https_hint: false,
+                    tcp: false,
+                },
+                PortForwardPortOption {
+                    port: 53,
+                    label: "53 -> 5353/UDP".to_owned(),
+                    http_hint: false,
+                    https_hint: false,
+                    tcp: false,
+                },
+                PortForwardPortOption {
+                    port: 9443,
+                    label: "https-alt · 9443 -> 9443/TCP".to_owned(),
+                    http_hint: false,
+                    https_hint: true,
+                    tcp: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_tcp_protocols_stay_distinct_in_port_options() {
+        let pod_options = pod_port_options(&[
+            PodPort {
+                container: "web".to_owned(),
+                name: Some("dns".to_owned()),
+                port: 53,
+                protocol: "UDP".to_owned(),
+            },
+            PodPort {
+                container: "sidecar".to_owned(),
+                name: Some("sctp".to_owned()),
+                port: 53,
+                protocol: "SCTP".to_owned(),
+            },
+        ]);
+        assert_eq!(pod_options.len(), 2);
+        assert!(
+            pod_options
+                .iter()
+                .all(|option| !option.tcp && option.port == 53)
+        );
+        let service_options = service_port_options(&serde_json::json!({
+            "spec": {
+                "ports": [
+                    { "port": 54, "protocol": "SCTP", "targetPort": 5401 },
+                    { "port": 54, "protocol": "UDP", "targetPort": 5402 }
+                ]
+            }
+        }));
+        assert_eq!(service_options.len(), 2);
+        assert!(
+            service_options
+                .iter()
+                .all(|option| !option.tcp && option.port == 54)
+        );
+    }
+
+    #[test]
+    fn port_forward_filter_matches_target_ports_and_status() {
+        let entry = PortForwardEntry {
+            id: 1,
+            run_id: 0,
+            spec: PortForwardSpec {
+                context: "dev".to_owned(),
+                kubeconfig: None,
+                namespace: "shop".to_owned(),
+                target: PortForwardTarget::Service {
+                    name: "web".to_owned(),
+                },
+                remote_port: 80,
+                local_port: Some(8080),
+                auto_start: true,
+                http_port_hint: None,
+                https_port_hint: None,
+            },
+            status: PortForwardStatus::Active,
+            stop: None,
+            local_port: Some(8080),
+            resolved_pod: Some("web-1".to_owned()),
+            resolved_port: Some(8080),
+            error: None,
+            connection_error: None,
+            stop_unsaved: false,
+        };
+        assert!(port_forward_matches_filter(&entry, ""));
+        assert!(port_forward_matches_filter(&entry, "web"));
+        assert!(port_forward_matches_filter(&entry, "shop"));
+        assert!(port_forward_matches_filter(&entry, "service"));
+        assert!(port_forward_matches_filter(&entry, "8080"));
+        assert!(port_forward_matches_filter(&entry, "web-1"));
+        assert!(port_forward_matches_filter(&entry, "active"));
+        assert!(!port_forward_matches_filter(&entry, "mysql"));
+        let mut stopped = entry;
+        stopped.status = PortForwardStatus::Idle;
+        stopped.local_port = None;
+        assert!(port_forward_matches_filter(&stopped, "8080"));
+    }
+
+    #[test]
+    fn pod_port_options_label_containers_and_deduplicate_ports() {
+        let options = pod_port_options(&[
+            PodPort {
+                container: "web".to_owned(),
+                name: Some("http".to_owned()),
+                port: 8080,
+                protocol: "TCP".to_owned(),
+            },
+            PodPort {
+                container: "web".to_owned(),
+                name: None,
+                port: 8443,
+                protocol: "TCP".to_owned(),
+            },
+            PodPort {
+                container: "sidecar".to_owned(),
+                name: Some("dup".to_owned()),
+                port: 8080,
+                protocol: "TCP".to_owned(),
+            },
+            PodPort {
+                container: "dns".to_owned(),
+                name: Some("dns".to_owned()),
+                port: 53,
+                protocol: "UDP".to_owned(),
+            },
+            PodPort {
+                container: "web".to_owned(),
+                name: Some("metrics".to_owned()),
+                port: 8080,
+                protocol: "UDP".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            options,
+            vec![
+                PortForwardPortOption {
+                    port: 8080,
+                    label: "web · http · 8080/TCP".to_owned(),
+                    http_hint: true,
+                    https_hint: false,
+                    tcp: true,
+                },
+                PortForwardPortOption {
+                    port: 8443,
+                    label: "web · 8443/TCP".to_owned(),
+                    http_hint: true,
+                    https_hint: false,
+                    tcp: true,
+                },
+                PortForwardPortOption {
+                    port: 53,
+                    label: "dns · dns · 53/UDP".to_owned(),
+                    http_hint: false,
+                    https_hint: false,
+                    tcp: false,
+                },
+                PortForwardPortOption {
+                    port: 8080,
+                    label: "web · metrics · 8080/UDP".to_owned(),
+                    http_hint: false,
+                    https_hint: false,
+                    tcp: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn https_named_and_standard_ports_use_https_scheme() {
+        let mut entry = PortForwardEntry {
+            id: 1,
+            run_id: 0,
+            spec: PortForwardSpec {
+                context: "dev".to_owned(),
+                kubeconfig: None,
+                namespace: "shop".to_owned(),
+                target: PortForwardTarget::Pod {
+                    name: "web".to_owned(),
+                },
+                remote_port: 9443,
+                local_port: None,
+                auto_start: true,
+                http_port_hint: None,
+                https_port_hint: Some(9443),
+            },
+            status: PortForwardStatus::Active,
+            stop: None,
+            local_port: None,
+            resolved_pod: None,
+            resolved_port: None,
+            error: None,
+            connection_error: None,
+            stop_unsaved: false,
+        };
+        assert_eq!(port_forward_scheme(&entry), Some("https"));
+        entry.spec.remote_port = 443;
+        entry.spec.https_port_hint = None;
+        assert_eq!(port_forward_scheme(&entry), Some("https"));
+        entry.spec.remote_port = 8080;
+        assert_eq!(port_forward_scheme(&entry), Some("http"));
+        entry.spec.remote_port = 5432;
+        assert_eq!(port_forward_scheme(&entry), None);
+    }
+
+    #[test]
+    fn pod_port_display_requires_resolution_for_service_targets() {
+        let service = PortForwardEntry {
+            id: 1,
+            run_id: 0,
+            spec: PortForwardSpec {
+                context: "dev".to_owned(),
+                kubeconfig: None,
+                namespace: "shop".to_owned(),
+                target: PortForwardTarget::Service {
+                    name: "web".to_owned(),
+                },
+                remote_port: 80,
+                local_port: None,
+                auto_start: true,
+                http_port_hint: None,
+                https_port_hint: None,
+            },
+            status: PortForwardStatus::Starting,
+            stop: None,
+            local_port: None,
+            resolved_pod: None,
+            resolved_port: None,
+            error: None,
+            connection_error: None,
+            stop_unsaved: false,
+        };
+        assert_eq!(port_forward_pod_port(&service), None);
+        let mut resolved = service;
+        resolved.resolved_port = Some(8080);
+        assert_eq!(port_forward_pod_port(&resolved), Some(8080));
+
+        let pod = PortForwardEntry {
+            id: 2,
+            run_id: 0,
+            spec: PortForwardSpec {
+                context: "dev".to_owned(),
+                kubeconfig: None,
+                namespace: "shop".to_owned(),
+                target: PortForwardTarget::Pod {
+                    name: "api".to_owned(),
+                },
+                remote_port: 9000,
+                local_port: None,
+                auto_start: true,
+                http_port_hint: None,
+                https_port_hint: None,
+            },
+            status: PortForwardStatus::Starting,
+            stop: None,
+            local_port: None,
+            resolved_pod: None,
+            resolved_port: None,
+            error: None,
+            connection_error: None,
+            stop_unsaved: false,
+        };
+        assert_eq!(port_forward_pod_port(&pod), Some(9000));
+    }
+
+    #[test]
+    fn existing_forward_ports_match_active_context_target_and_port() {
+        let active = ActiveContext {
+            name: "dev".to_owned(),
+            source: ContextSource::Default,
+        };
+        let target = PortForwardTarget::Service {
+            name: "web".to_owned(),
+        };
+        let entries = vec![PortForwardEntry {
+            id: 1,
+            run_id: 0,
+            spec: PortForwardSpec {
+                context: "dev".to_owned(),
+                kubeconfig: None,
+                namespace: "shop".to_owned(),
+                target: target.clone(),
+                remote_port: 80,
+                local_port: Some(8080),
+                auto_start: true,
+                http_port_hint: None,
+                https_port_hint: None,
+            },
+            status: PortForwardStatus::Active,
+            stop: None,
+            local_port: Some(8080),
+            resolved_pod: Some("web-1".to_owned()),
+            resolved_port: Some(8080),
+            error: None,
+            connection_error: None,
+            stop_unsaved: false,
+        }];
+        assert_eq!(
+            existing_forward_ports(&entries, Some(&active), "shop", &target),
+            HashSet::from([80])
+        );
+        assert!(port_forward_entry_matches(
+            &entries[0],
+            &active,
+            "shop",
+            &target,
+            Some(80)
+        ));
+        assert!(!port_forward_entry_matches(
+            &entries[0],
+            &active,
+            "shop",
+            &target,
+            Some(5432)
+        ));
+        assert!(!port_forward_entry_matches(
+            &entries[0],
+            &active,
+            "other",
+            &target,
+            None
+        ));
+        let pod_target = PortForwardTarget::Pod {
+            name: "web".to_owned(),
+        };
+        assert!(!port_forward_entry_matches(
+            &entries[0],
+            &active,
+            "shop",
+            &pod_target,
+            None
+        ));
+        let other_active = ActiveContext {
+            name: "prod".to_owned(),
+            source: ContextSource::Default,
+        };
+        assert!(!port_forward_entry_matches(
+            &entries[0],
+            &other_active,
+            "shop",
+            &target,
+            None
+        ));
+    }
+
+    #[test]
+    fn port_forward_spec_matches_context_and_explicit_kubeconfig() {
+        let active = ActiveContext {
+            name: "dev".to_owned(),
+            source: ContextSource::File(PathBuf::from("/tmp/dev.yaml")),
+        };
+        let mut spec = PortForwardSpec {
+            context: "dev".to_owned(),
+            kubeconfig: Some(PathBuf::from("/tmp/dev.yaml")),
+            namespace: "default".to_owned(),
+            target: PortForwardTarget::Pod {
+                name: "api".to_owned(),
+            },
+            remote_port: 80,
+            local_port: None,
+            auto_start: true,
+            http_port_hint: None,
+            https_port_hint: None,
+        };
+        assert!(port_forward_spec_matches(&spec, &active));
+        spec.kubeconfig = Some(PathBuf::from("/tmp/other.yaml"));
+        assert!(!port_forward_spec_matches(&spec, &active));
+        spec.kubeconfig = None;
+        assert!(!port_forward_spec_matches(&spec, &active));
+        spec.kubeconfig = Some(PathBuf::from("/tmp/dev.yaml"));
+        spec.context = "prod".to_owned();
+        assert!(!port_forward_spec_matches(&spec, &active));
     }
 }

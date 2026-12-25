@@ -13,6 +13,7 @@ pub mod logs;
 pub mod mcp;
 pub mod metrics;
 pub mod pods;
+pub mod portforward;
 pub mod resources;
 pub mod session;
 pub mod store;
@@ -28,7 +29,7 @@ pub use metrics::{
     MetricSample, MetricsSnapshot, NodeMetricSample, NodeResources, PodResources,
     fetch_metrics_snapshot, fetch_metrics_snapshot_from, fetch_pod_metrics, fetch_pod_metrics_from,
 };
-pub use pods::{PodRow, list_pods};
+pub use pods::{PodPort, PodRow, list_pods};
 pub use resources::{
     RawListQuery, RawResourcePage, ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone,
     all_resource_definitions, fetch_host_resources, fetch_resources, fetch_resources_from,
