@@ -120,18 +120,60 @@ fn run_mcp_command(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(unix)]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let output = match std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut descendants = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        if let Some(kids) = children.get(&parent) {
+            for kid in kids {
+                descendants.push(*kid);
+                stack.push(*kid);
+            }
+        }
+    }
+    descendants
+}
+
 fn terminate_process_tree(child: &mut std::process::Child) {
     let pid = child.id();
     #[cfg(unix)]
     {
-        // The plugin was started in its own process group (process_group(0)), so a
-        // negative pid reaches the plugin and any helpers that inherited its stdio pipes.
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Keep the plugin in the foreground terminal process group so interactive
+        // exec-auth prompts and SIGINT still work, and terminate descendants explicitly.
+        for descendant in descendant_pids(pid).into_iter().rev() {
+            // SAFETY: plain libc::kill syscall with a positive pid and SIGKILL.
+            unsafe {
+                libc::kill(descendant as i32, libc::SIGKILL);
+            }
+        }
+        if pid <= i32::MAX as u32 {
+            // SAFETY: plain libc::kill syscall for the direct child.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
     }
     #[cfg(windows)]
     {
@@ -161,11 +203,6 @@ fn run_exec_auth_wrapper(args: &[String]) -> i32 {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -269,15 +306,26 @@ mod tests {
     fn exec_auth_wrapper_stops_hung_plugin_process_tree() {
         #[cfg(unix)]
         {
+            let marker = std::env::temp_dir()
+                .join(format!("kubecraft-exec-auth-tree-{}", std::process::id()));
+            let _ = std::fs::remove_file(&marker);
             let started = Instant::now();
             let status = run_exec_auth_wrapper(&[
                 "1".to_owned(),
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "sleep 5 & wait".to_owned(),
+                "(sleep 2; touch \"$1\") & wait".to_owned(),
+                "sh".to_owned(),
+                marker.to_string_lossy().into_owned(),
             ]);
             assert_ne!(status, 0);
             assert!(started.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(1800));
+            assert!(
+                !marker.exists(),
+                "a descendant survived the exec-auth timeout"
+            );
+            let _ = std::fs::remove_file(&marker);
         }
     }
 }

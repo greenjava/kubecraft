@@ -1,7 +1,7 @@
 //! Client sessions built from kubeconfig contexts.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use kube::Client;
@@ -98,26 +98,35 @@ fn bound_exec_auth(kubeconfig: &mut Kubeconfig, context: &str) {
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(error) => {
-            eprintln!(
-                "kubecraft: exec-auth timeout wrapper disabled (cannot resolve current executable: {error})"
-            );
+            warn_wrapper_unavailable(format_args!("cannot resolve current executable: {error}"));
             return;
         }
     };
-    if executable.file_stem().and_then(|stem| stem.to_str()) != Some("kubecraft") {
-        eprintln!(
-            "kubecraft: exec-auth timeout wrapper disabled for binary `{}`; plugins run without a timeout",
+    if !executable
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("kubecraft"))
+    {
+        warn_wrapper_unavailable(format_args!(
+            "current binary `{}` is not named kubecraft",
             executable.display()
-        );
+        ));
         return;
     }
     let Some(wrapper) = executable.to_str() else {
-        eprintln!(
-            "kubecraft: exec-auth timeout wrapper disabled (non-UTF-8 executable path); plugins run without a timeout"
-        );
+        warn_wrapper_unavailable(format_args!("executable path is not valid UTF-8"));
         return;
     };
     wrap_exec_auth_with(kubeconfig, context, wrapper, EXEC_AUTH_TIMEOUT_SECS);
+}
+
+fn warn_wrapper_unavailable(reason: std::fmt::Arguments<'_>) {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        eprintln!(
+            "kubecraft: exec-auth timeout wrapper disabled ({reason}); plugins run without a timeout"
+        );
+    }
 }
 
 fn wrap_exec_auth_with(
