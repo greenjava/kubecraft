@@ -4002,19 +4002,42 @@ impl KubecraftApp {
             self.reload_mcp_policy();
             return;
         }
-        if !pending_apply.is_empty() {
-            let mut updates = BTreeMap::new();
+        let had_pending_apply = !pending_apply.is_empty();
+        if had_pending_apply {
+            let mut updates = if retry_clicked {
+                std::mem::take(&mut self.mcp_retry_updates)
+            } else {
+                BTreeMap::new()
+            };
             for (name, context_policy) in pending_apply {
                 updates.insert(name, context_policy);
             }
             self.save_mcp_policy(updates);
         }
+        let timed_out = self.mcp_timed_out_generation.is_some();
+        let mut reset_updates = BTreeMap::new();
         for name in pending_reset {
             self.mcp_namespace_drafts.remove(&name);
             self.mcp_mode_drafts.remove(&name);
             self.mcp_mode_edited.remove(&name);
             self.mcp_namespace_edited.remove(&name);
             self.mcp_retry_updates.remove(&name);
+            if timed_out {
+                let saved = self
+                    .mcp_policy
+                    .contexts
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| kubecraft_core::mcp::ContextPolicy {
+                        mode: McpMode::Disabled,
+                        namespaces: Vec::new(),
+                        server: None,
+                    });
+                reset_updates.insert(name, saved);
+            }
+        }
+        if !reset_updates.is_empty() {
+            self.save_mcp_policy(reset_updates);
         }
         if !self.mcp_saving && self.mcp_retry_updates.is_empty() && self.mcp_save_failed {
             self.mcp_save_failed = false;
@@ -4022,7 +4045,7 @@ impl KubecraftApp {
                 self.mcp_error = None;
             }
         }
-        if retry_clicked && !self.mcp_retry_updates.is_empty() {
+        if !had_pending_apply && retry_clicked && !self.mcp_retry_updates.is_empty() {
             let updates = self.mcp_retry_updates.clone();
             self.save_mcp_policy(updates);
         }

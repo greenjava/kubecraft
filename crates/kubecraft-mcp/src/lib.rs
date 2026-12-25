@@ -236,29 +236,7 @@ impl KubecraftMcp {
             continue_token: params.continue_token.clone(),
             ..RawListQuery::default()
         };
-        if let Some(namespace) = params.namespace.as_deref() {
-            validate_identifier("namespace", namespace)?;
-            require_namespace(&policy, &params.context, namespace)?;
-        }
-        if def.namespaced {
-            match params.namespace.as_deref() {
-                None if !policy.namespaces.is_empty() => {
-                    return Err(format!(
-                        "namespace is required for context `{}` because it has a namespace allowlist (allowed: {})",
-                        params.context,
-                        policy.namespaces.join(", ")
-                    )
-                    .into());
-                }
-                _ => {}
-            }
-        } else if params.namespace.is_some() {
-            return Err(format!(
-                "{} is cluster-scoped and does not take a namespace",
-                def.plural
-            )
-            .into());
-        }
+        validate_list_namespace(&policy, &params.context, def, params.namespace.as_deref())?;
         let found = self.resolve_context(&params.context).await?;
         validate_context_binding(&policy, &found)?;
         let client = kubecraft_core::session::connect_verified(
@@ -632,6 +610,32 @@ async fn readable_policy(context: &str) -> Result<ContextPolicy, String> {
     ensure_context_readable(&policy, context)
 }
 
+fn validate_list_namespace(
+    policy: &ContextPolicy,
+    context: &str,
+    def: kubecraft_core::ResourceDef,
+    namespace: Option<&str>,
+) -> Result<(), String> {
+    if let Some(namespace) = namespace {
+        validate_identifier("namespace", namespace)?;
+        require_namespace(policy, context, namespace)?;
+    }
+    if def.namespaced {
+        if namespace.is_none() && !policy.namespaces.is_empty() {
+            return Err(format!(
+                "namespace is required for context `{context}` because it has a namespace allowlist (allowed: {})",
+                policy.namespaces.join(", ")
+            ));
+        }
+    } else if namespace.is_some() {
+        return Err(format!(
+            "{} is cluster-scoped and does not take a namespace",
+            def.plural
+        ));
+    }
+    Ok(())
+}
+
 fn require_namespace(policy: &ContextPolicy, context: &str, namespace: &str) -> Result<(), String> {
     if policy.allows_namespace(namespace) {
         Ok(())
@@ -885,6 +889,14 @@ mod tests {
         assert!(require_namespace(&restricted, "prod", "payments").is_ok());
         assert!(require_namespace(&restricted, "prod", "default").is_err());
         assert!(require_namespace(&bound, "prod", "default").is_ok());
+
+        let pods = kubecraft_core::resource_def("nav-pods").expect("pods def");
+        let nodes = kubecraft_core::resource_def("nav-nodes").expect("nodes def");
+        assert!(validate_list_namespace(&restricted, "prod", pods, Some("payments")).is_ok());
+        assert!(validate_list_namespace(&restricted, "prod", pods, Some("default")).is_err());
+        assert!(validate_list_namespace(&restricted, "prod", pods, None).is_err());
+        assert!(validate_list_namespace(&restricted, "prod", nodes, None).is_ok());
+        assert!(validate_list_namespace(&restricted, "prod", nodes, Some("payments")).is_err());
     }
 
     #[tokio::test]
