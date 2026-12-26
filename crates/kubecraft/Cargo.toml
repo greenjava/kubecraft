@@ -17,7 +17,7 @@ kubecraft-l10n = { path = "../kubecraft-l10n" }
 kubecraft-ext = { path = "../kubecraft-ext" }
 kubecraft-mcp = { path = "../kubecraft-mcp" }
 serde_json = "1"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "links", "x11", "wayland"] }
 egui = "0.37"
 egui-pop-phosphor = "0.15"
 alacritty_terminal = "0.26"

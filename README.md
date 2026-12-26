@@ -89,6 +89,25 @@ The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primar
   `kubectl auth can-i create pods --subresource=exec -n <namespace>`.
 - **Live watch**: while viewing pods, the overview, or a built-in resource page, Kubernetes
   watch streams keep the table updated in real time and reconnect automatically.
+- **Port forwarding**: the Port Forwarding page (Network section) lists saved local TCP
+  forwards to pods and services with name, namespace, kind, pod port, local port, protocol,
+  address, status, search, resizable columns, an actions menu (Open, Copy, Edit,
+  Start/Retry, Stop, Delete) and a details panel on row selection. Start a forward directly from the Ports
+  section of a Service or Pod details panel with its Forward… button (or Remove when a
+  forward already exists for that port), choosing a specific local port or leaving it
+  empty for an OS-assigned free port. Auto-assigned local ports are ephemeral per start or
+  restart; set a fixed local port if you need a stable copied address. Service ports resolve to a backing pod (with a five-second resolution cache, so rolling updates are picked up shortly after). Ports are bound on loopback only. Saved forwards
+  reconnect automatically when their cluster context is opened again. **Stop** stops the
+  listener while keeping the rule saved in a stopped state (no automatic restart); **Start**
+  resumes it; **Delete** removes the saved rule. Port forwarding needs `get` and `create`
+  on `pods/portforward` and read access to the target pod; Service targets also need `get`
+  on services and `list` on pods in the target namespace to resolve the selector. RBAC
+  denials include the required verbs and namespace. Deleting a rule asks for confirmation;
+  stopped rules from other/removed contexts remain listed in a separate section so they
+  can be removed. Open is offered for ports whose declared name looks HTTP(S) or whose
+  number is a common web port (HTTPS is assumed for 443/8443); other raw TCP targets keep
+  Copy address. Declared non-TCP ports stay visible read-only in Service/Pod details, and
+  Pods without a declared TCP port keep a manual TCP port action.
 - **Metrics**: the cluster overview and open node/pod detail graphs query metrics-server
   (`metrics.k8s.io/v1beta1`) every five seconds and draw Freelens-style CPU, memory and pod
   graphs over 5 minutes, 15 minutes or 1 hour, with usage, requests, limits, allocatable

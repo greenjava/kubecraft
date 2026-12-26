@@ -134,7 +134,7 @@ Kubernetes `continue_token` for that namespace.
 
 ## Limitations
 
-- Read-only tools only; no apply/delete/scale, `exec`, Helm or port-forwarding yet.
+- Read-only tools only; the MCP server exposes no apply/delete/scale, `exec`, Helm or port-forwarding controls yet.
 - Stdio transport only; there is no HTTP listener.
 - Context names are deduplicated across kubeconfigs, with the main kubeconfig taking
   precedence over kubeconfigs added in the app. Unreadable kubeconfig files are reported
