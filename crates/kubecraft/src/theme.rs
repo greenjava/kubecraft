@@ -18,6 +18,7 @@ const fn rgb(hex: u32) -> Color32 {
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub primary: Color32,
+    pub slider_track: Color32,
     pub main_bg: Color32,
     pub content_bg: Color32,
     pub layout_bg: Color32,
@@ -56,6 +57,7 @@ impl Palette {
         if dark {
             Self {
                 primary: rgb(0x00a7a0),
+                slider_track: rgb(0x6f7a82),
                 main_bg: rgb(0x1e2124),
                 content_bg: rgb(0x262b2f),
                 layout_bg: rgb(0x2e3136),
@@ -91,6 +93,7 @@ impl Palette {
         } else {
             Self {
                 primary: rgb(0x00807b),
+                slider_track: rgb(0x8a949b),
                 main_bg: rgb(0xf1f1f1),
                 content_bg: rgb(0xffffff),
                 layout_bg: rgb(0xe8e8e8),
@@ -436,6 +439,11 @@ mod tests {
                     );
                 }
             }
+            let track_ratio = contrast_ratio(p.slider_track, p.content_bg);
+            assert!(
+                track_ratio >= MIN_NON_TEXT_CONTRAST,
+                "slider track/content contrast {track_ratio:.2} is too low (dark={dark})"
+            );
             for color in AVATAR_COLORS {
                 let ratio = contrast_ratio(rgb(color), Color32::WHITE);
                 assert!(

@@ -9,7 +9,7 @@ feature can be tested and automated without a window.
 | --- | --- |
 | `kubecraft-core` | Kubeconfig inventory, client sessions, resource queries, later watches and actions. No egui dependency. |
 | `kubecraft` | egui/eframe application: window, theme, context browser, resource views, worker bridge. |
-| `kubecraft-l10n` | Fluent message catalogs and lookup. English in `locales/en` is the source language. |
+| `kubecraft-l10n` | Fluent message catalogs and lookup. English in `locales/en` is the source language; French is in `locales/fr`. |
 | `kubecraft-ext` | Extension manifest types and validation, and the component-model WIT contract for extensions. |
 | `kubecraft-mcp` | Read-only Model Context Protocol server over stdio, gated by the shared MCP policy. |
 
@@ -21,14 +21,32 @@ dock and teal status bar. Icons come from Phosphor; colours come from `theme::Pa
 which carries the Freelens dark and light theme tokens. The light theme darkens the
 primary teal to `#00807b` for readable text and icon contrast; the dark theme keeps the
 Freelens `#00a7a0` primary, where white text measures about 2.99:1 and is recorded as an
-explicit sub-AA brand-parity exception in the palette contrast tests. Preferences
-(currently the integrated title bar toggle) persist in `preferences.json` in the user
-configuration directory; enabling the integrated title bar removes the system
-decorations and adds edge resize handling, dragging and window controls to the top bar.
-On X11, Wayland, Windows and macOS the integrated title bar requests client-side
-decorations, drags and resizes through winit (Wayland relies on `xdg-decoration` or
-winit's fallback frame); when the window backend cannot report a supported window
-handle, the toggle is unavailable and the system title bar is kept.
+explicit sub-AA brand-parity exception in the palette contrast tests.
+
+Preferences persist in `preferences.json` in the user configuration directory and open
+from the top-bar gear in a tabbed Settings dialog (Application, Appearance, Kubernetes,
+Editor, Terminal and Extensions). The Application page selects the interface language
+(English/French, applied immediately; `--language` overrides it for one run), toggles the
+integrated title bar and maximized startup and sets the locale timezone used by the
+status-bar clock;
+enabling the integrated title bar removes the system decorations and adds edge resize
+handling, dragging and window controls to the top bar. On X11, Wayland, Windows and
+macOS the integrated title bar requests client-side decorations, drags and resizes
+through winit (Wayland relies on `xdg-decoration` or winit's fallback frame); when the
+window backend cannot report a supported window handle, the toggle is unavailable and
+the system title bar is kept. Appearance selects System (following the OS light/dark
+theme through winit's theme events), Dark or Light, and an interface zoom percentage
+(80–160%). The Kubernetes page points at an optional Helm binary (empty means `helm`
+from `PATH`); Kubecraft's cluster operations use kube-rs directly through the Kubernetes
+API and do not require kubectl. Helm pages run the configured Helm binary. Editor
+settings control YAML/kubeconfig editor font size and line numbers; terminal settings
+control the shell executable (default `/bin/sh`), font size and scrollback (shell and
+scrollback apply to new sessions, font size immediately).
+The Extensions page sets an optional custom extensions directory (reloading the
+extension host when it changes) and shows loaded command/error counts. Numeric fields
+are clamped on load and save; unreadable or malformed preference files disable editing
+until retry succeeds so they are not overwritten. There is no tray icon or login
+autostart option.
 
 ## Resource browser
 
@@ -59,10 +77,13 @@ channel at the start of the next frame.
 `kubecraft-core::actions` deletes pods and built-in resources, patches `spec.replicas`
 for workloads, and replaces resources from edited YAML through dynamic Kubernetes APIs.
 `kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
-the local `helm` binary (`list --all-namespaces --all -o json` and `repo list -o json`),
-parses the JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a
-clear error when helm is missing. Favorites are persisted as a JSON list of sidebar keys
-in the user configuration directory.
+the configured Helm binary, defaulting to `helm` from `PATH` (`list --all-namespaces --all
+-o json` and `repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
+bounded 4 MiB per-stream output capture and process-group/job-object tree termination on
+timeout, cancellation when a newer load replaces it, or lingering output pipes, parses the
+JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a clear error
+when helm is missing. Favorites are persisted as a JSON list of sidebar keys in the user
+configuration directory.
 
 ## Port forwarding
 

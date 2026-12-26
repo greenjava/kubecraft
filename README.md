@@ -45,6 +45,9 @@ kubecraft [--kubeconfig <path>] [--language <code>] [--page <view>] [--light] [-
 kubecraft mcp --stdio
 ```
 
+Interface languages: English (`en`) and French (`fr`); select the language in Settings
+or pass `--language <code>` for a one-run override.
+
 The MCP subcommand runs the read-only Model Context Protocol server over stdio; see
 `docs/MCP.md` and the MCP page in the sidebar for per-context permissions. Pass
 `--kubeconfig <path>` to the subcommand when the app uses a custom kubeconfig.
@@ -53,9 +56,11 @@ The MCP subcommand runs the read-only Model Context Protocol server over stdio; 
 
 The window follows the Freelens workspace layout in native egui:
 
-- top bar with home, back and forward navigation, a theme toggle, and a Settings dialog
-  with an optional integrated title bar (window dragging and controls in the top bar,
-  saved across launches);
+- top bar with home, back and forward navigation and a tabbed Settings dialog for
+  application (interface language, integrated title bar, maximized startup, locale
+  timezone), appearance (System/Dark/Light and zoom), Kubernetes (Helm binary path),
+  editor (font size and line numbers), terminal (shell path, font size and scrollback)
+  and extensions (folder, reload and loaded command counts);
 - cluster sidebar with the context avatar and dropdown, menu search, and the
   Cluster / Nodes / Workloads / Config / Network / Storage / Namespaces / Events /
   Helm / User Management / Custom Resources navigation tree;
@@ -83,14 +88,16 @@ bar is kept.
   Ingresses, Ingress Classes, Network Policies, Persistent Volumes, Persistent Volume
   Claims, Storage Classes, Volume Attachments, Events, Custom Resource Definitions,
   User Management (Service Accounts, Roles, Role Bindings, Cluster Roles, Cluster Role
-  Bindings), Helm Releases and Charts (through the `helm` CLI when installed).
+  Bindings), Helm Releases and Charts (through the configured Helm binary, defaulting to
+  `helm` from PATH when installed).
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with ANSI
   SGR color rendering and a refresh action.
-- **Terminal**: pod details open an interactive `/bin/sh` TTY in the bottom dock over the
-  Kubernetes exec WebSocket, rendered with a VT emulator (colors, cursor, resize,
-  clipboard copy/paste, scrollback, control keys and arrows). Pod exec needs `get` and
+- **Terminal**: pod details open an interactive shell TTY (default `/bin/sh`, configurable
+  in Settings) in the bottom dock over the Kubernetes exec WebSocket, rendered with a VT
+  emulator (colors, cursor, resize, clipboard copy/paste, configurable font size and
+  scrollback, control keys and arrows). Pod exec needs `get` and
   `create` on the `pods/exec` subresource in the pod namespace; Kubecraft reports the
   required RBAC verbs when the API returns Forbidden:
   `kubectl auth can-i get pods --subresource=exec -n <namespace>` and

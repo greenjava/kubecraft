@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -24,6 +25,7 @@ use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy};
 use kubecraft_core::portforward::{
     MAX_PORT_FORWARDS, PortForwardEvent, PortForwardSpec, PortForwardTarget,
 };
+use kubecraft_core::preferences::{Preferences, ThemeMode};
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::{
     ContextInfo, KubeconfigStore, MetricSample, MetricsSnapshot, NodeMetricSample, PodPort, PodRow,
@@ -123,38 +125,598 @@ pub fn integrated_titlebar_supported_from_handle(
 }
 
 fn apply_loaded_preferences(
-    preferences: kubecraft_core::preferences::Preferences,
+    preferences: Preferences,
     titlebar_supported: bool,
-) -> (kubecraft_core::preferences::Preferences, bool) {
+) -> (Preferences, bool) {
     let integrated_titlebar = preferences.integrated_titlebar && titlebar_supported;
     (preferences, integrated_titlebar)
 }
 
-fn should_save_titlebar_preferences(checkbox: bool, current: bool, load_failed: bool) -> bool {
-    checkbox != current && !load_failed
+fn theme_preference(mode: ThemeMode) -> egui::ThemePreference {
+    match mode {
+        ThemeMode::System => egui::ThemePreference::System,
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::Light => egui::ThemePreference::Light,
+    }
+}
+
+fn appearance_dark(mode: ThemeMode, ctx: &egui::Context) -> bool {
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => ctx
+            .system_theme()
+            .is_none_or(|theme| theme == egui::Theme::Dark),
+    }
+}
+
+fn resolved_extensions_dir(preferences: &Preferences) -> PathBuf {
+    preferences
+        .extensions_directory()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(ExtensionHost::default_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_editor_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id_salt: &'static str,
+    text: &mut String,
+    rows: usize,
+    font_pt: f32,
+    show_line_numbers: bool,
+    hint: Option<&str>,
+) -> egui::Response {
+    let font = FontId::monospace(font_pt);
+    let line_height =
+        ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing;
+    let max_height = (line_height * rows as f32 + 28.0).max(120.0);
+    let mut response = None;
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(max_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let mut gutter = None;
+                if show_line_numbers {
+                    let line_count = text.matches('\n').count().saturating_add(1);
+                    let digits = line_count.to_string().len() as f32;
+                    let glyph_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')).max(1.0);
+                    let gutter_width = glyph_width * digits + 12.0;
+                    let (rect, _) = ui.allocate_exact_size(vec2(gutter_width, 1.0), Sense::hover());
+                    gutter = Some((rect.left(), gutter_width));
+                    ui.add_space(4.0);
+                }
+                let mut edit = egui::TextEdit::multiline(text)
+                    .font(font.clone())
+                    .lock_focus(true)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows);
+                if let Some(hint) = hint {
+                    edit = edit.hint_text(hint);
+                }
+                let output = edit.show(ui);
+                if let Some((gutter_left, gutter_width)) = gutter {
+                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                    let clip = ui.clip_rect();
+                    let mut starts_line = true;
+                    let mut line_number = 1usize;
+                    for placed in &output.galley.rows {
+                        let row_top = output.galley_pos.y + placed.pos.y;
+                        let row_bottom = row_top + placed.row.size.y;
+                        if starts_line {
+                            if row_bottom >= clip.top() && row_top <= clip.bottom() {
+                                let galley = ui.fonts_mut(|fonts| {
+                                    fonts.layout_no_wrap(
+                                        line_number.to_string(),
+                                        font.clone(),
+                                        p.text_secondary,
+                                    )
+                                });
+                                let x = gutter_left + gutter_width - 4.0 - galley.size().x;
+                                painter.galley(pos2(x, row_top), galley, p.text_secondary);
+                            }
+                            line_number += 1;
+                        }
+                        starts_line = placed.ends_with_newline;
+                    }
+                }
+                response = Some(output.response.response);
+            });
+        });
+    response.unwrap_or_else(|| ui.label(""))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Application,
+    Appearance,
+    Kubernetes,
+    Editor,
+    Terminal,
+    Extensions,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 6] = [
+        Self::Application,
+        Self::Appearance,
+        Self::Kubernetes,
+        Self::Editor,
+        Self::Terminal,
+        Self::Extensions,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Application => "settings-section-application",
+            Self::Appearance => "settings-section-appearance",
+            Self::Kubernetes => "settings-section-kubernetes",
+            Self::Editor => "settings-section-editor",
+            Self::Terminal => "settings-section-terminal",
+            Self::Extensions => "settings-section-extensions",
+        }
+    }
+}
+
+#[derive(Default)]
+struct SettingsFlags {
+    dirty: bool,
+    immediate: bool,
+}
+
+impl SettingsFlags {
+    fn changed(&mut self, changed: bool) {
+        if changed {
+            self.dirty = true;
+            self.immediate = true;
+        }
+    }
+
+    fn control(&mut self, response: &egui::Response) {
+        self.changed(response.changed());
+    }
+
+    fn deferred(&mut self, response: &egui::Response) {
+        if response.changed() {
+            self.dirty = true;
+        }
+        let done = response.drag_stopped()
+            || response.lost_focus()
+            || (response.changed() && !response.dragged() && !response.has_focus());
+        if done {
+            self.immediate = true;
+        }
+    }
+
+    fn text(&mut self, response: &egui::Response) {
+        if response.changed() {
+            self.dirty = true;
+        }
+        if response.lost_focus() {
+            self.immediate = true;
+        }
+    }
+}
+
+fn settings_header(ui: &mut egui::Ui, p: &Palette, key: &str) {
+    ui.label(
+        RichText::new(t(key))
+            .size(20.0)
+            .strong()
+            .color(p.text_accent),
+    );
+    ui.add_space(8.0);
+}
+
+fn settings_field_label(ui: &mut egui::Ui, p: &Palette, key: &str) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(t(key))
+            .size(11.5)
+            .strong()
+            .color(p.text_accent),
+    );
+}
+
+fn settings_help(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(p.text_secondary));
+}
+
+fn settings_rule(ui: &mut egui::Ui) {
+    ui.add_space(12.0);
+    ui.separator();
+}
+
+fn settings_tab(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let bg = if active {
+        p.primary
+    } else if response.hovered() {
+        p.sidebar_item_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg.a() > 0 {
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+    let color = if active {
+        p.sidebar_active_text
+    } else if response.hovered() {
+        p.text_accent
+    } else {
+        p.text_primary
+    };
+    ui.painter().text(
+        pos2(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(13.5, FontFamily::Proportional),
+        color,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_slider(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    value: &mut u16,
+    range: std::ops::RangeInclusive<u16>,
+    step: f64,
+    suffix: &'static str,
+    reserve: f32,
+    flags: &mut SettingsFlags,
+) {
+    let slider_width = (ui.available_width() - reserve).max(160.0);
+    let slider_response = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_fill = p.slider_track;
+            visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, p.text_accent);
+            visuals.slider_trailing_fill = true;
+            ui.add(
+                egui::Slider::new(value, range.clone())
+                    .step_by(step)
+                    .show_value(false),
+            )
+        })
+        .inner;
+    let value_response = ui.add(
+        egui::DragValue::new(value)
+            .range(range)
+            .speed(step)
+            .suffix(suffix),
+    );
+    if slider_response.changed() || value_response.changed() {
+        flags.dirty = true;
+    }
+    let slider_done =
+        slider_response.drag_stopped() || (slider_response.changed() && !slider_response.dragged());
+    let value_done = value_response.drag_stopped()
+        || value_response.lost_focus()
+        || (value_response.changed() && !value_response.dragged() && !value_response.has_focus());
+    if slider_done || value_done {
+        flags.immediate = true;
+    }
+}
+
+fn settings_application_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    draft: &mut Preferences,
+    titlebar_supported: bool,
+    language_override: Option<&str>,
+    flags: &mut SettingsFlags,
+) -> bool {
+    let mut language_edited = false;
+    settings_header(ui, p, "settings-section-application");
+    settings_field_label(ui, p, "settings-language-label");
+    let mut shown_language = language_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| draft.language.clone());
+    egui::ComboBox::from_id_salt("settings-language")
+        .selected_text(kubecraft_l10n::language_name(&shown_language))
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            for code in kubecraft_l10n::offered_languages() {
+                let response = ui.selectable_value(
+                    &mut shown_language,
+                    code.to_owned(),
+                    kubecraft_l10n::language_name(code),
+                );
+                if response.clicked()
+                    && (draft.language != shown_language || language_override.is_some())
+                {
+                    draft.language = shown_language.clone();
+                    flags.changed(true);
+                    language_edited = true;
+                }
+            }
+        });
+    settings_help(ui, p, &t("settings-language-help"));
+    if language_override.is_some() {
+        settings_help(ui, p, &t("settings-language-override"));
+    }
+    settings_rule(ui);
+    ui.label(
+        RichText::new(t("settings-window-section"))
+            .strong()
+            .color(p.text_accent),
+    );
+    if titlebar_supported {
+        flags.control(&ui.checkbox(
+            &mut draft.integrated_titlebar,
+            t("settings-integrated-titlebar"),
+        ));
+        settings_help(ui, p, &t("settings-integrated-titlebar-help"));
+    } else {
+        settings_help(ui, p, &t("settings-integrated-titlebar-unavailable"));
+    }
+    settings_rule(ui);
+    ui.label(
+        RichText::new(t("settings-startup-section"))
+            .strong()
+            .color(p.text_accent),
+    );
+    flags.control(&ui.checkbox(&mut draft.start_maximized, t("settings-start-maximized")));
+    settings_help(ui, p, &t("settings-start-maximized-help"));
+    settings_rule(ui);
+    settings_field_label(ui, p, "settings-timezone-label");
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft.timezone)
+            .hint_text(t("settings-timezone-system"))
+            .desired_width(f32::INFINITY),
+    );
+    flags.text(&response);
+    settings_help(ui, p, &t("settings-timezone-help"));
+    language_edited
+}
+
+fn settings_appearance_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    draft: &mut Preferences,
+    theme_override: Option<ThemeMode>,
+    flags: &mut SettingsFlags,
+) -> bool {
+    let mut theme_edited = false;
+    settings_header(ui, p, "settings-section-appearance");
+    settings_field_label(ui, p, "settings-theme-label");
+    let mut shown_theme = theme_override.unwrap_or(draft.theme);
+    ui.horizontal(|ui| {
+        for (mode, key) in [
+            (ThemeMode::System, "settings-theme-system"),
+            (ThemeMode::Dark, "settings-theme-dark"),
+            (ThemeMode::Light, "settings-theme-light"),
+        ] {
+            let response = ui.selectable_value(&mut shown_theme, mode, t(key));
+            if response.changed() || (response.clicked() && theme_override.is_some()) {
+                draft.theme = shown_theme;
+                flags.changed(true);
+                theme_edited = true;
+            }
+        }
+    });
+    settings_help(ui, p, &t("settings-theme-help"));
+    if theme_override.is_some() {
+        settings_help(ui, p, &t("settings-theme-override"));
+    }
+    settings_rule(ui);
+    settings_field_label(ui, p, "settings-zoom-label");
+    ui.horizontal(|ui| {
+        settings_slider(
+            ui,
+            p,
+            &mut draft.zoom_percent,
+            kubecraft_core::preferences::MIN_ZOOM_PERCENT
+                ..=kubecraft_core::preferences::MAX_ZOOM_PERCENT,
+            5.0,
+            "%",
+            150.0,
+            flags,
+        );
+        if ui
+            .add_enabled(
+                draft.zoom_percent != kubecraft_core::preferences::DEFAULT_ZOOM_PERCENT,
+                egui::Button::new(t("settings-zoom-reset")),
+            )
+            .clicked()
+        {
+            draft.zoom_percent = kubecraft_core::preferences::DEFAULT_ZOOM_PERCENT;
+            flags.dirty = true;
+            flags.immediate = true;
+        }
+    });
+    settings_help(ui, p, &t("settings-zoom-help"));
+    theme_edited
+}
+
+fn settings_kubernetes_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    draft: &mut Preferences,
+    flags: &mut SettingsFlags,
+) {
+    settings_header(ui, p, "settings-section-kubernetes");
+    settings_help(ui, p, &t("settings-kubernetes-note"));
+    settings_rule(ui);
+    ui.label(
+        RichText::new(t("settings-helm-section"))
+            .strong()
+            .color(p.text_accent),
+    );
+    settings_field_label(ui, p, "settings-helm-path");
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft.helm_path)
+            .hint_text("helm")
+            .desired_width(f32::INFINITY),
+    );
+    flags.text(&response);
+    settings_help(ui, p, &t("settings-helm-help"));
+}
+
+fn settings_editor_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    draft: &mut Preferences,
+    flags: &mut SettingsFlags,
+) {
+    settings_header(ui, p, "settings-section-editor");
+    settings_field_label(ui, p, "settings-editor-font-size");
+    ui.horizontal(|ui| {
+        settings_slider(
+            ui,
+            p,
+            &mut draft.editor_font_size,
+            kubecraft_core::preferences::MIN_EDITOR_FONT_SIZE
+                ..=kubecraft_core::preferences::MAX_EDITOR_FONT_SIZE,
+            1.0,
+            " pt",
+            90.0,
+            flags,
+        );
+    });
+    settings_field_label(ui, p, "settings-editor-line-numbers");
+    flags.control(&ui.checkbox(
+        &mut draft.editor_line_numbers,
+        t("settings-editor-line-numbers-label"),
+    ));
+    settings_help(ui, p, &t("settings-editor-help"));
+}
+
+fn settings_terminal_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    draft: &mut Preferences,
+    flags: &mut SettingsFlags,
+) {
+    settings_header(ui, p, "settings-section-terminal");
+    settings_field_label(ui, p, "settings-terminal-shell");
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft.terminal_shell)
+            .hint_text(kubecraft_core::preferences::DEFAULT_TERMINAL_SHELL)
+            .desired_width(f32::INFINITY),
+    );
+    flags.text(&response);
+    settings_help(ui, p, &t("settings-terminal-shell-help"));
+    settings_rule(ui);
+    settings_field_label(ui, p, "settings-terminal-font-size");
+    ui.horizontal(|ui| {
+        settings_slider(
+            ui,
+            p,
+            &mut draft.terminal_font_size,
+            kubecraft_core::preferences::MIN_TERMINAL_FONT_SIZE
+                ..=kubecraft_core::preferences::MAX_TERMINAL_FONT_SIZE,
+            1.0,
+            " pt",
+            90.0,
+            flags,
+        );
+    });
+    settings_field_label(ui, p, "settings-terminal-scrollback");
+    let scrollback = ui.add(
+        egui::DragValue::new(&mut draft.terminal_scrollback)
+            .range(
+                kubecraft_core::preferences::MIN_TERMINAL_SCROLLBACK
+                    ..=kubecraft_core::preferences::MAX_TERMINAL_SCROLLBACK,
+            )
+            .speed(50.0),
+    );
+    flags.deferred(&scrollback);
+    settings_help(ui, p, &t("settings-terminal-help"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_extensions_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    draft: &mut Preferences,
+    flags: &mut SettingsFlags,
+    default_dir: &str,
+    active_dir: &str,
+    loaded_commands: usize,
+    error_count: usize,
+    loading: bool,
+) -> bool {
+    let mut reload_clicked = false;
+    settings_header(ui, p, "settings-section-extensions");
+    settings_field_label(ui, p, "settings-extensions-folder");
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft.extensions_dir)
+            .hint_text(default_dir)
+            .desired_width(f32::INFINITY),
+    );
+    flags.text(&response);
+    settings_help(ui, p, &t("settings-extensions-folder-help"));
+    ui.label(
+        RichText::new(text_with_args(
+            "settings-extensions-active",
+            &[("path", active_dir.to_owned())],
+        ))
+        .size(12.0)
+        .color(p.text_primary),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!loading, egui::Button::new(t("settings-extensions-reload")))
+            .clicked()
+        {
+            reload_clicked = true;
+        }
+        if ui
+            .add_enabled(
+                !loading && draft.extensions_directory().is_some(),
+                egui::Button::new(t("settings-extensions-reset")),
+            )
+            .clicked()
+        {
+            draft.extensions_dir.clear();
+            flags.dirty = true;
+            flags.immediate = true;
+            reload_clicked = true;
+        }
+        if loading {
+            ui.spinner();
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(text_with_args(
+            "settings-extensions-loaded",
+            &[("count", loaded_commands.to_string())],
+        ))
+        .size(12.0)
+        .color(p.text_primary),
+    );
+    if error_count > 0 {
+        ui.label(
+            RichText::new(text_with_args(
+                "settings-extensions-errors",
+                &[("count", error_count.to_string())],
+            ))
+            .size(12.0)
+            .color(p.color_soft_error),
+        );
+    }
+    reload_clicked
 }
 
 /// Options passed from the command line.
+#[derive(Default)]
 pub struct StartOptions {
     pub kubeconfig_path: Option<PathBuf>,
     pub language: Option<String>,
     pub page: Option<String>,
-    pub dark: bool,
-    pub preferences: kubecraft_core::preferences::Preferences,
+    /// CLI override (for example `--light`) that is not persisted to preferences.
+    pub theme_override: Option<ThemeMode>,
+    pub preferences: Preferences,
     pub preferences_error: Option<String>,
-}
-
-impl Default for StartOptions {
-    fn default() -> Self {
-        Self {
-            kubeconfig_path: None,
-            language: None,
-            page: None,
-            dark: true,
-            preferences: kubecraft_core::preferences::Preferences::default(),
-            preferences_error: None,
-        }
-    }
 }
 
 enum McpWorkerCommand {
@@ -178,11 +740,13 @@ enum WorkerEvent {
     ResourcesLoaded {
         context: ActiveContext,
         title_key: &'static str,
+        request: u64,
         list: ResourceList,
     },
     ResourcesFailed {
         context: ActiveContext,
         title_key: &'static str,
+        request: u64,
         message: String,
     },
     LogsLoaded {
@@ -242,6 +806,10 @@ enum WorkerEvent {
         result: Result<McpPolicy, String>,
     },
     McpPolicyReloaded(Result<McpPolicy, String>),
+    ExtensionHostLoaded {
+        generation: u64,
+        host: ExtensionHost,
+    },
     ResourceWatched {
         context: ActiveContext,
         title_key: &'static str,
@@ -1179,15 +1747,25 @@ pub struct KubecraftApp {
     namespace_filter: Option<String>,
     selected_pod: Option<PodKey>,
     dark: bool,
+    theme_override: Option<ThemeMode>,
+    language_override: Option<String>,
     integrated_titlebar: bool,
     titlebar_supported: bool,
     /// Applies the actual window backend's decoration state once on the first frame,
     /// reconciling the startup environment heuristic with the real window handle.
     decorations_synced: bool,
+    startup_maximize_applied: bool,
     settings_open: bool,
-    preferences: kubecraft_core::preferences::Preferences,
+    settings_section: SettingsSection,
+    preferences: Preferences,
+    preferences_saved: Preferences,
+    preferences_applied: Preferences,
+    preferences_dirty: bool,
     preferences_error: Option<String>,
     preferences_load_failed: bool,
+    clock_text: String,
+    clock_timezone: String,
+    last_clock_update: Instant,
     maximized_fallback: bool,
     cluster_menu_open: bool,
     dock: DockState,
@@ -1197,6 +1775,8 @@ pub struct KubecraftApp {
     add_contexts: Vec<String>,
     add_error: Option<String>,
     resource_key: Option<&'static str>,
+    resource_request: u64,
+    resource_load_cancel: Option<Arc<AtomicBool>>,
     resource_load: ResourceLoad,
     selected_resource: Option<ResourceKey>,
     favorites: Vec<String>,
@@ -1246,6 +1826,9 @@ pub struct KubecraftApp {
     pod_tab: ResourceMetric,
     pod_range: TimeRange,
     extension_host: ExtensionHost,
+    extension_host_request: u64,
+    extension_host_loading: bool,
+    extension_host_pending: Option<PathBuf>,
     extension_selection: Option<(String, String)>,
     extension_view: Option<Result<RenderOutput, String>>,
     extension_loading: bool,
@@ -1345,10 +1928,27 @@ fn load_mcp_policy_snapshot(
 
 impl KubecraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>, options: StartOptions) -> Self {
+        let mut options = options;
+        if !kubecraft_l10n::offered_languages().contains(&options.preferences.language.as_str()) {
+            options.preferences.language = "en".to_owned();
+        }
+        let effective_language = options
+            .language
+            .as_deref()
+            .unwrap_or(&options.preferences.language);
+        if !kubecraft_l10n::set_language(effective_language) {
+            let _ = kubecraft_l10n::set_language("en");
+        }
+        let language_override = options.language.clone();
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
-        theme::apply(&cc.egui_ctx, options.dark);
+        let initial_theme = options.theme_override.unwrap_or(options.preferences.theme);
+        cc.egui_ctx.set_theme(theme_preference(initial_theme));
+        cc.egui_ctx
+            .set_zoom_factor(options.preferences.zoom_factor());
+        let initial_dark = appearance_dark(initial_theme, &cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, initial_dark);
 
         let (tx, rx) = mpsc::channel();
         let (runtime, runtime_error) = match tokio::runtime::Builder::new_multi_thread()
@@ -1496,6 +2096,11 @@ impl KubecraftApp {
             cc.window_handle().map(|handle| handle.as_raw()),
         );
         let preferences_load_failed = options.preferences_error.is_some();
+        let extensions_dir = resolved_extensions_dir(&options.preferences);
+        let saved_preferences = options.preferences.clone();
+        let applied_preferences = saved_preferences.clone();
+        let clock_timezone = options.preferences.timezone.clone();
+        let clock_text = kubecraft_core::preferences::current_clock(&clock_timezone);
         let mut app = Self {
             runtime,
             runtime_error,
@@ -1514,14 +2119,24 @@ impl KubecraftApp {
             pod_filter: String::new(),
             namespace_filter: None,
             selected_pod: None,
-            dark: options.dark,
+            dark: initial_dark,
+            theme_override: options.theme_override,
+            language_override,
             integrated_titlebar: options.preferences.integrated_titlebar && titlebar_supported,
             titlebar_supported,
             decorations_synced: false,
+            startup_maximize_applied: false,
             settings_open: false,
+            settings_section: SettingsSection::Application,
             preferences: options.preferences,
+            preferences_saved: saved_preferences,
+            preferences_applied: applied_preferences,
+            preferences_dirty: false,
             preferences_error: options.preferences_error,
             preferences_load_failed,
+            clock_text,
+            clock_timezone,
+            last_clock_update: Instant::now(),
             maximized_fallback: false,
             cluster_menu_open: false,
             dock: DockState::default(),
@@ -1531,6 +2146,8 @@ impl KubecraftApp {
             add_contexts: Vec::new(),
             add_error: None,
             resource_key: None,
+            resource_request: 0,
+            resource_load_cancel: None,
             resource_load: ResourceLoad::Idle,
             selected_resource: None,
             favorites: kubecraft_core::favorites::load_favorites(),
@@ -1579,7 +2196,10 @@ impl KubecraftApp {
             node_range: TimeRange::OneHour,
             pod_tab: ResourceMetric::Cpu,
             pod_range: TimeRange::OneHour,
-            extension_host: ExtensionHost::load(ExtensionHost::default_dir()),
+            extension_host: ExtensionHost::load(extensions_dir),
+            extension_host_request: 0,
+            extension_host_loading: false,
+            extension_host_pending: None,
             extension_selection: None,
             extension_view: None,
             extension_loading: false,
@@ -1642,6 +2262,149 @@ impl KubecraftApp {
         self.begin_extension_run();
         self.extension_selection = None;
         self.extension_view = None;
+    }
+
+    fn reload_extension_host(&mut self, ctx: &egui::Context) {
+        self.invalidate_extension_run();
+        let dir = resolved_extensions_dir(&self.preferences);
+        if self.extension_host_loading {
+            self.extension_host_pending = Some(dir);
+            return;
+        }
+        self.start_extension_host_load(ctx, dir);
+    }
+
+    fn start_extension_host_load(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.extension_host_request = self.extension_host_request.wrapping_add(1);
+        let generation = self.extension_host_request;
+        self.extension_host_pending = None;
+        if let Some(runtime) = self.runtime.as_ref() {
+            self.extension_host_loading = true;
+            let tx = self.tx.clone();
+            let repaint = ctx.clone();
+            runtime.spawn_blocking(move || {
+                let host = ExtensionHost::load(dir);
+                let _ = tx.send(WorkerEvent::ExtensionHostLoaded { generation, host });
+                repaint.request_repaint();
+            });
+        } else {
+            self.extension_host = ExtensionHost::load(dir);
+            self.extension_host_loading = false;
+        }
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let mode = self.theme_override.unwrap_or(self.preferences.theme);
+        let dark = appearance_dark(mode, ctx);
+        if dark != self.dark {
+            self.dark = dark;
+            theme::apply(ctx, dark);
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        ctx.set_theme(theme_preference(mode));
+        self.dark = appearance_dark(mode, ctx);
+        theme::apply(ctx, self.dark);
+        ctx.request_repaint();
+    }
+
+    fn refresh_clock(&mut self, force: bool) {
+        let now = Instant::now();
+        if force
+            || self.clock_timezone != self.preferences.timezone
+            || now.duration_since(self.last_clock_update) >= Duration::from_secs(15)
+        {
+            self.clock_text =
+                kubecraft_core::preferences::current_clock(&self.preferences.timezone);
+            self.clock_timezone = self.preferences.timezone.clone();
+            self.last_clock_update = now;
+        }
+    }
+
+    fn save_current_preferences(&mut self) -> bool {
+        if self.preferences_load_failed {
+            return false;
+        }
+        let preferences = self.preferences.clone().sanitized();
+        self.preferences = preferences.clone();
+        match kubecraft_core::preferences::save_preferences(&preferences) {
+            Ok(()) => {
+                self.preferences_error = None;
+                self.preferences_saved = preferences;
+                self.preferences_dirty = false;
+                true
+            }
+            Err(error) => {
+                self.preferences_error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn flush_preferences_on_close(&mut self, ctx: &egui::Context) -> bool {
+        if self.preferences_load_failed {
+            return true;
+        }
+        if self.preferences_applied != self.preferences {
+            self.apply_preferences_change(ctx);
+        }
+        if self.preferences == self.preferences_saved {
+            self.preferences_dirty = false;
+            self.preferences_error = None;
+            return true;
+        }
+        if self.save_current_preferences() {
+            true
+        } else {
+            self.settings_open = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            false
+        }
+    }
+
+    fn apply_preferences_change(&mut self, ctx: &egui::Context) -> bool {
+        let previous = self.preferences_applied.clone();
+        let mut reloaded_extensions = false;
+        if previous.language != self.preferences.language {
+            let effective_language = self
+                .language_override
+                .as_deref()
+                .unwrap_or(&self.preferences.language);
+            if !kubecraft_l10n::set_language(effective_language) {
+                let _ = kubecraft_l10n::set_language("en");
+            }
+        }
+        if previous.theme != self.preferences.theme {
+            let effective_theme = self.theme_override.unwrap_or(self.preferences.theme);
+            self.apply_theme_mode(ctx, effective_theme);
+        }
+        if previous.zoom_percent != self.preferences.zoom_percent {
+            ctx.set_zoom_factor(self.preferences.zoom_factor());
+        }
+        let integrated = self.preferences.integrated_titlebar && self.titlebar_supported;
+        if integrated != self.integrated_titlebar {
+            self.integrated_titlebar = integrated;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!integrated));
+        }
+        if previous.extensions_dir != self.preferences.extensions_dir {
+            self.reload_extension_host(ctx);
+            reloaded_extensions = true;
+        }
+        if previous.helm_path != self.preferences.helm_path
+            && matches!(self.page, Page::Resource("nav-releases" | "nav-charts"))
+        {
+            self.cancel_resource_load();
+            self.resource_load = ResourceLoad::Idle;
+        }
+        if previous.timezone != self.preferences.timezone {
+            self.refresh_clock(true);
+        }
+        self.preferences_applied = self.preferences.clone();
+        self.refresh_clock(false);
+        ctx.request_repaint();
+        reloaded_extensions
     }
 
     fn extension_event_current(&self, run_id: u64, context: &ActiveContext) -> bool {
@@ -1776,6 +2539,7 @@ impl KubecraftApp {
             self.connection = LoadState::Idle;
             self.selected_pod = None;
             self.selected_resource = None;
+            self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
             self.namespace_filter = None;
@@ -1873,6 +2637,7 @@ impl KubecraftApp {
         self.connection = LoadState::Idle;
         self.selected_pod = None;
         self.selected_resource = None;
+        self.cancel_resource_load();
         self.resource_key = None;
         self.resource_load = ResourceLoad::Idle;
         self.namespace_filter = None;
@@ -1957,11 +2722,14 @@ impl KubecraftApp {
                 WorkerEvent::ResourcesLoaded {
                     context,
                     title_key,
+                    request,
                     list,
                 } => {
-                    if self.selected.as_ref() == Some(&context)
+                    if self.resource_request == request
+                        && self.selected.as_ref() == Some(&context)
                         && self.resource_key == Some(title_key)
                     {
+                        self.resource_load_cancel = None;
                         if let Some((namespace, name)) = &self.selected_resource
                             && !list
                                 .rows
@@ -1976,11 +2744,14 @@ impl KubecraftApp {
                 WorkerEvent::ResourcesFailed {
                     context,
                     title_key,
+                    request,
                     message,
                 } => {
-                    if self.selected.as_ref() == Some(&context)
+                    if self.resource_request == request
+                        && self.selected.as_ref() == Some(&context)
                         && self.resource_key == Some(title_key)
                     {
+                        self.resource_load_cancel = None;
                         self.resource_load = ResourceLoad::Failed(message);
                         self.selected_resource = None;
                     }
@@ -2302,6 +3073,17 @@ impl KubecraftApp {
                         self.mcp_error = Some(message);
                     }
                 },
+                WorkerEvent::ExtensionHostLoaded { generation, host } => {
+                    if generation == self.extension_host_request {
+                        self.extension_host_loading = false;
+                        if let Some(dir) = self.extension_host_pending.take() {
+                            self.start_extension_host_load(ctx, dir);
+                        } else {
+                            self.extension_host = host;
+                            self.invalidate_extension_run();
+                        }
+                    }
+                }
                 WorkerEvent::ExtensionHostResults {
                     context,
                     run_id,
@@ -2597,7 +3379,7 @@ impl KubecraftApp {
         let listener = TerminalListener::default();
         let term = Term::new(
             TermConfig {
-                scrolling_history: 2_000,
+                scrolling_history: self.preferences.terminal_scrollback_lines(),
                 ..TermConfig::default()
             },
             &TermDimensions { cols: 80, rows: 24 },
@@ -2633,6 +3415,7 @@ impl KubecraftApp {
             namespace,
             pod: name,
             container,
+            shell: self.preferences.terminal_shell_path().to_owned(),
         };
         let tx = self.tx.clone();
         let repaint = ctx.clone();
@@ -3860,44 +4643,85 @@ impl KubecraftApp {
         self.port_forward_dialog(ctx, p);
     }
 
+    fn cancel_resource_load(&mut self) {
+        if let Some(cancel) = self.resource_load_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.resource_request = self.resource_request.wrapping_add(1);
+    }
+
     fn start_resource_load(&mut self, ctx: &egui::Context, title_key: &'static str) {
         let Some(active) = self.selected.clone() else {
             return;
         };
+        self.cancel_resource_load();
+        let request = self.resource_request;
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let helm_binary = self.preferences.helm_binary().to_owned();
         self.resource_key = Some(title_key);
         self.resource_load = ResourceLoad::Loading;
         self.selected_resource = None;
+        if matches!(title_key, "nav-releases" | "nav-charts") {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.resource_load_cancel = Some(Arc::clone(&cancel));
+            runtime.spawn_blocking(move || {
+                let path = match &active.source {
+                    ContextSource::Default => None,
+                    ContextSource::File(path) => Some(path.clone()),
+                };
+                let result = if title_key == "nav-releases" {
+                    kubecraft_core::helm::releases_with_cancel(
+                        path.as_deref(),
+                        &active.name,
+                        &helm_binary,
+                        &cancel,
+                    )
+                } else {
+                    kubecraft_core::helm::charts_with_cancel(path.as_deref(), &helm_binary, &cancel)
+                };
+                let event = match result {
+                    Ok(list) => WorkerEvent::ResourcesLoaded {
+                        context: active,
+                        title_key,
+                        request,
+                        list,
+                    },
+                    Err(error) => WorkerEvent::ResourcesFailed {
+                        context: active,
+                        title_key,
+                        request,
+                        message: error.to_string(),
+                    },
+                };
+                let _ = tx.send(event);
+                repaint.request_repaint();
+            });
+            return;
+        }
         runtime.spawn(async move {
-            let path = match &active.source {
-                ContextSource::Default => None,
-                ContextSource::File(path) => Some(path.clone()),
-            };
-            let result = match title_key {
-                "nav-releases" => kubecraft_core::helm::releases(path.as_deref(), &active.name),
-                "nav-charts" => kubecraft_core::helm::charts(path.as_deref()),
-                _ => match &active.source {
-                    ContextSource::Default => {
-                        kubecraft_core::fetch_resources(&active.name, title_key).await
-                    }
-                    ContextSource::File(path) => {
-                        kubecraft_core::fetch_resources_from(path, &active.name, title_key).await
-                    }
-                },
+            let result = match &active.source {
+                ContextSource::Default => {
+                    kubecraft_core::fetch_resources(&active.name, title_key).await
+                }
+                ContextSource::File(path) => {
+                    kubecraft_core::fetch_resources_from(path, &active.name, title_key).await
+                }
             };
             let event = match result {
                 Ok(list) => WorkerEvent::ResourcesLoaded {
                     context: active,
                     title_key,
+                    request,
                     list,
                 },
                 Err(error) => WorkerEvent::ResourcesFailed {
                     context: active,
                     title_key,
+                    request,
                     message: error.to_string(),
                 },
             };
@@ -3923,6 +4747,7 @@ impl KubecraftApp {
         if self.page != page {
             self.selected_pod = None;
             self.selected_resource = None;
+            self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
             self.pod_filter.clear();
@@ -3984,10 +4809,9 @@ impl KubecraftApp {
         let mut navigate = None;
         let mut go_back = false;
         let mut go_forward = false;
-        let mut toggle_theme = false;
         let mut open_settings = false;
         let mut toggle_maximize = false;
-        let mut defer_close = false;
+        let mut close_requested = false;
         let integrated_titlebar = self.integrated_titlebar;
         let window_maximized = self.window_maximized(ui.ctx());
         if integrated_titlebar {
@@ -4057,11 +4881,7 @@ impl KubecraftApp {
                     if window_control_button(ui, p, ph::X, &t("window-close-tooltip"), true)
                         .clicked()
                     {
-                        if self.mcp_saving {
-                            defer_close = true;
-                        } else {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                        close_requested = true;
                     }
                     let (icon, label) = if window_maximized {
                         (ph::CORNERS_IN, t("window-restore-tooltip"))
@@ -4091,22 +4911,17 @@ impl KubecraftApp {
                 {
                     open_settings = true;
                 }
-                let icon = if self.dark { ph::SUN } else { ph::MOON };
-                let label = if self.dark {
-                    t("theme-light")
-                } else {
-                    t("theme-dark")
-                };
-                if icon_button(ui, p, icon, &label, true, false).clicked() {
-                    toggle_theme = true;
-                }
             });
         });
         if open_settings {
             self.settings_open = true;
         }
-        if defer_close {
-            self.close_after_mcp_save = true;
+        if close_requested {
+            if self.mcp_saving {
+                self.close_after_mcp_save = true;
+            } else if self.flush_preferences_on_close(ui.ctx()) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         if toggle_maximize {
             self.set_window_maximized(ui.ctx(), !window_maximized);
@@ -4118,68 +4933,153 @@ impl KubecraftApp {
         } else if go_forward {
             self.go_forward();
         }
-        if toggle_theme {
-            self.dark = !self.dark;
-            theme::apply(ui.ctx(), self.dark);
-        }
     }
 
     fn settings_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.settings_open {
             return;
         }
+        let titlebar_supported = self.titlebar_supported;
+        let load_failed = self.preferences_load_failed;
+        let default_extensions_dir = ExtensionHost::default_dir().display().to_string();
+        let active_extensions_dir = self.extension_host.dir().display().to_string();
+        let loaded_commands = self.extension_host.commands().len();
+        let extension_error_count = self.extension_host.errors().len();
+        let extension_host_loading = self.extension_host_loading;
+        let preferences_error = self.preferences_error.clone();
         let mut open = true;
         let mut close_clicked = false;
         let mut retry_load = false;
-        let mut integrated_titlebar = self.integrated_titlebar;
+        let mut flags = SettingsFlags::default();
+        let mut reload_extensions = false;
+        let mut theme_edited = false;
+        let mut language_edited = false;
+        let mut discard_changes = false;
+        let discard_available = preferences_error.is_some()
+            && (self.preferences_dirty || self.preferences != self.preferences_saved);
+        let theme_override = self.theme_override;
+        let language_override = self.language_override.clone();
+
+        let available = ctx.content_rect().size();
+        let dialog_width = 740.0_f32.min((available.x - 16.0).max(320.0));
+        let dialog_height = 540.0_f32.min((available.y - 16.0).max(240.0));
+        let sidebar_width = if dialog_width < 620.0 { 128.0 } else { 150.0 };
+        let content_width = (dialog_width - sidebar_width - 48.0).max(180.0);
         egui::Window::new(t("settings-title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .fixed_size([dialog_width, dialog_height])
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_min_width(380.0);
-                ui.label(
-                    RichText::new(t("settings-window-section"))
-                        .strong()
-                        .color(p.text_accent),
-                );
-                ui.add_space(4.0);
-                if self.titlebar_supported {
-                    ui.add_enabled(
-                        !self.preferences_load_failed,
-                        egui::Checkbox::new(
-                            &mut integrated_titlebar,
-                            t("settings-integrated-titlebar"),
-                        ),
+                let footer_reserve = if load_failed { 90.0 } else { 56.0 };
+                let content_height = (ui.available_height() - footer_reserve).max(120.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(sidebar_width, content_height),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(sidebar_width);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add_space(4.0);
+                            for section in SettingsSection::ALL {
+                                let selected = self.settings_section == section;
+                                if settings_tab(ui, p, &t(section.label_key()), selected).clicked()
+                                {
+                                    self.settings_section = section;
+                                    flags.immediate = true;
+                                }
+                            }
+                        },
                     );
-                    ui.label(
-                        RichText::new(t("settings-integrated-titlebar-help"))
-                            .size(12.0)
-                            .color(p.text_secondary),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(t("settings-integrated-titlebar-unavailable"))
-                            .size(12.0)
-                            .color(p.text_secondary),
-                    );
+                    let (separator, _) =
+                        ui.allocate_exact_size(vec2(1.0, content_height), Sense::hover());
+                    ui.painter().rect_filled(separator, 0.0, p.border);
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings-content-scroll")
+                        .max_height(content_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(content_width);
+                            ui.vertical(|ui| {
+                                ui.add_space(4.0);
+                                ui.add_enabled_ui(!load_failed, |ui| match self.settings_section {
+                                    SettingsSection::Application => {
+                                        language_edited = settings_application_ui(
+                                            ui,
+                                            p,
+                                            &mut self.preferences,
+                                            titlebar_supported,
+                                            language_override.as_deref(),
+                                            &mut flags,
+                                        );
+                                    }
+                                    SettingsSection::Appearance => {
+                                        theme_edited = settings_appearance_ui(
+                                            ui,
+                                            p,
+                                            &mut self.preferences,
+                                            theme_override,
+                                            &mut flags,
+                                        );
+                                    }
+                                    SettingsSection::Kubernetes => settings_kubernetes_ui(
+                                        ui,
+                                        p,
+                                        &mut self.preferences,
+                                        &mut flags,
+                                    ),
+                                    SettingsSection::Editor => {
+                                        settings_editor_ui(ui, p, &mut self.preferences, &mut flags)
+                                    }
+                                    SettingsSection::Terminal => settings_terminal_ui(
+                                        ui,
+                                        p,
+                                        &mut self.preferences,
+                                        &mut flags,
+                                    ),
+                                    SettingsSection::Extensions => {
+                                        reload_extensions = settings_extensions_ui(
+                                            ui,
+                                            p,
+                                            &mut self.preferences,
+                                            &mut flags,
+                                            &default_extensions_dir,
+                                            &active_extensions_dir,
+                                            loaded_commands,
+                                            extension_error_count,
+                                            extension_host_loading,
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                });
+                ui.add_space(6.0);
+                if load_failed {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t("preferences-load-failed"))
+                                .size(12.0)
+                                .color(p.color_soft_error),
+                        );
+                        retry_load = ui.button(t("settings-retry")).clicked();
+                    });
                 }
-                if self.preferences_load_failed {
-                    ui.add_space(6.0);
-                    retry_load = ui.button(t("settings-retry")).clicked();
-                }
-                if let Some(error) = &self.preferences_error {
-                    ui.add_space(6.0);
+                if let Some(error) = &preferences_error {
                     ui.label(RichText::new(error).size(12.0).color(p.color_error));
                 }
-                ui.add_space(10.0);
+                ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(t("close")).clicked() {
                         close_clicked = true;
                     }
+                    if discard_available && ui.button(t("settings-discard-changes")).clicked() {
+                        discard_changes = true;
+                    }
                 });
             });
+
         if retry_load {
             match kubecraft_core::preferences::load_preferences() {
                 Ok(preferences) => {
@@ -4188,34 +5088,76 @@ impl KubecraftApp {
                     self.preferences = preferences;
                     self.preferences_load_failed = false;
                     self.preferences_error = None;
+                    let effective_language = self
+                        .language_override
+                        .as_deref()
+                        .unwrap_or(&self.preferences.language);
+                    if !kubecraft_l10n::set_language(effective_language) {
+                        let _ = kubecraft_l10n::set_language("en");
+                    }
+                    let effective_theme = self.theme_override.unwrap_or(self.preferences.theme);
+                    self.apply_theme_mode(ctx, effective_theme);
                     self.integrated_titlebar = recovered_integrated;
-                    integrated_titlebar = recovered_integrated;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
                         !recovered_integrated,
                     ));
+                    self.apply_preferences_change(ctx);
+                    self.preferences_saved = self.preferences.clone();
+                    self.preferences_applied = self.preferences.clone();
+                    self.preferences_dirty = false;
+                    self.refresh_clock(true);
                 }
                 Err(error) => {
                     self.preferences_error = Some(error.to_string());
                 }
             }
-        }
-        if should_save_titlebar_preferences(
-            integrated_titlebar,
-            self.integrated_titlebar,
-            self.preferences_load_failed,
-        ) {
-            let mut preferences = self.preferences.clone();
-            preferences.integrated_titlebar = integrated_titlebar;
-            match kubecraft_core::preferences::save_preferences(&preferences) {
-                Ok(()) => {
-                    self.preferences = preferences;
-                    self.integrated_titlebar = integrated_titlebar;
+        } else if discard_changes {
+            if self.preferences != self.preferences_saved {
+                self.preferences = self.preferences_saved.clone();
+                self.apply_preferences_change(ctx);
+            }
+            self.preferences_dirty = false;
+            self.preferences_error = None;
+            self.refresh_clock(true);
+        } else {
+            if flags.dirty {
+                self.preferences_dirty = true;
+            }
+            if reload_extensions {
+                self.preferences_dirty = true;
+                flags.immediate = true;
+            }
+            let closing = !open || close_clicked;
+            let mut reloaded_extensions = false;
+            if self.preferences_dirty
+                && (flags.immediate || closing)
+                && !self.preferences_load_failed
+            {
+                if language_edited {
+                    self.language_override = None;
+                    if !kubecraft_l10n::set_language(&self.preferences.language) {
+                        let _ = kubecraft_l10n::set_language("en");
+                    }
+                }
+                if theme_edited {
+                    self.theme_override = None;
+                    self.apply_theme_mode(ctx, self.preferences.theme);
+                }
+                reloaded_extensions = self.apply_preferences_change(ctx);
+                let saved = if self.preferences == self.preferences_saved {
+                    self.preferences_dirty = false;
                     self.preferences_error = None;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!integrated_titlebar));
+                    true
+                } else {
+                    self.save_current_preferences()
+                };
+                if !saved && closing {
+                    open = true;
+                    close_clicked = false;
                 }
-                Err(error) => {
-                    self.preferences_error = Some(error.to_string());
-                }
+            }
+            if reload_extensions && !reloaded_extensions {
+                self.reload_extension_host(ctx);
             }
         }
         if close_clicked {
@@ -4235,6 +5177,8 @@ impl KubecraftApp {
         };
         let mut dismiss_warning = false;
         let mut open_settings = false;
+        let clock_text = self.clock_text.clone();
+        let clock_tooltip = t("status-clock-tooltip");
         ui.horizontal_centered(|ui| {
             ui.label(
                 RichText::new(format!("{icon}  {}", t(status_key)))
@@ -4279,6 +5223,13 @@ impl KubecraftApp {
                     _ => t("app-version"),
                 };
                 ui.label(RichText::new(right).size(12.0).color(p.text_on_primary));
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(clock_text)
+                        .size(12.0)
+                        .color(p.text_on_primary),
+                )
+                .on_hover_text(clock_tooltip);
             });
         });
         if dismiss_warning {
@@ -5391,6 +6342,10 @@ impl KubecraftApp {
                 _ => 0,
             },
         };
+        let loading = match self.page {
+            Page::Resource("nav-pods") => matches!(self.connection, LoadState::Loading),
+            _ => matches!(self.resource_load, ResourceLoad::Loading),
+        };
         let mut refresh = false;
         Frame::new()
             .inner_margin(Margin::symmetric(16, 12))
@@ -5436,8 +6391,15 @@ impl KubecraftApp {
                                     );
                                 });
                             });
-                        if icon_button(ui, p, ph::ARROW_CLOCKWISE, &t("refresh-pods"), true, false)
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            p,
+                            ph::ARROW_CLOCKWISE,
+                            &t("refresh-pods"),
+                            !loading,
+                            false,
+                        )
+                        .clicked()
                         {
                             refresh = true;
                         }
@@ -5619,6 +6581,7 @@ impl KubecraftApp {
         let commands = self.extension_host.commands().to_vec();
         let errors: Vec<String> = self.extension_host.errors().to_vec();
         let folder = self.extension_host.dir().display().to_string();
+        let reloading = self.extension_host_loading;
         let mut reload = false;
         let mut run_command: Option<(String, String)> = None;
         let mut action: Option<String> = None;
@@ -5646,12 +6609,15 @@ impl KubecraftApp {
                                     p,
                                     ph::ARROW_CLOCKWISE,
                                     &t("extensions-refresh"),
-                                    true,
-                                    false,
+                                    !reloading,
+                                    reloading,
                                 )
                                 .clicked()
                                 {
                                     reload = true;
+                                }
+                                if reloading {
+                                    ui.spinner();
                                 }
                             });
                         });
@@ -5856,8 +6822,7 @@ impl KubecraftApp {
                     });
             });
         if reload {
-            self.extension_host = ExtensionHost::load(ExtensionHost::default_dir());
-            self.invalidate_extension_run();
+            self.reload_extension_host(ui.ctx());
         } else if let Some((ext, cmd)) = run_command {
             self.start_extension_command(ui.ctx(), ext, cmd, None);
         } else if let Some(action) = action
@@ -6653,6 +7618,8 @@ impl KubecraftApp {
                         });
                     });
                 if self.show_yaml {
+                    let editor_font_pt = self.preferences.editor_font_pt();
+                    let editor_line_numbers = self.preferences.editor_line_numbers;
                     Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
                         ui.set_min_size(vec2(ui.available_width(), 300.0));
                         Frame::new()
@@ -6661,11 +7628,15 @@ impl KubecraftApp {
                             .corner_radius(3.0)
                             .inner_margin(8)
                             .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut self.yaml_buffer)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(18),
+                                code_editor_ui(
+                                    ui,
+                                    p,
+                                    "yaml-editor",
+                                    &mut self.yaml_buffer,
+                                    18,
+                                    editor_font_pt,
+                                    editor_line_numbers,
+                                    None,
                                 );
                             });
                         ui.add_space(8.0);
@@ -7572,6 +8543,9 @@ impl KubecraftApp {
         let mut browse = false;
         let mut changed = false;
         let mut save = false;
+        let editor_font_pt = self.preferences.editor_font_pt();
+        let editor_line_numbers = self.preferences.editor_line_numbers;
+        let editor_hint = t("add-cluster-editor-hint");
         Frame::new()
             .fill(p.main_bg)
             .inner_margin(Margin::same(16))
@@ -7608,12 +8582,15 @@ impl KubecraftApp {
                                     .corner_radius(3.0)
                                     .inner_margin(8)
                                     .show(ui, |ui| {
-                                        let response = ui.add(
-                                            egui::TextEdit::multiline(&mut self.add_yaml)
-                                                .code_editor()
-                                                .desired_width(f32::INFINITY)
-                                                .desired_rows(18)
-                                                .hint_text(t("add-cluster-editor-hint")),
+                                        let response = code_editor_ui(
+                                            ui,
+                                            p,
+                                            "add-cluster-editor",
+                                            &mut self.add_yaml,
+                                            18,
+                                            editor_font_pt,
+                                            editor_line_numbers,
+                                            Some(&editor_hint),
                                         );
                                         changed = response.changed();
                                     });
@@ -7950,6 +8927,7 @@ impl KubecraftApp {
         p: &Palette,
         terminal_id: u64,
         session: &mut TerminalSession,
+        font_pt: f32,
     ) {
         Frame::new()
             .fill(p.dock_info_bg)
@@ -8009,9 +8987,9 @@ impl KubecraftApp {
                         )
                     });
                 }
-                let font = FontId::monospace(13.0);
+                let font = FontId::monospace(font_pt);
                 let cell_w = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
-                let cell_h = 17.0;
+                let cell_h = (font_pt * 1.3).round().max(1.0);
                 let cols = ((rect.width() / cell_w).floor() as usize).max(10);
                 let rows = ((rect.height() / cell_h).floor() as usize).max(3);
                 if session.cols != cols || session.rows != rows {
@@ -8096,8 +9074,8 @@ impl KubecraftApp {
                     }
                     let x0 = rect.left() + col as f32 * cell_w;
                     let y0 = rect.top() + line as f32 * cell_h;
-                    let mut fg = terminal_color(cell.fg, colors, true, p);
-                    let mut bg = terminal_color(cell.bg, colors, false, p);
+                    let mut fg = terminal_color(cell.fg, colors, true);
+                    let mut bg = terminal_color(cell.bg, colors, false);
                     if cell.flags.contains(Flags::INVERSE) {
                         std::mem::swap(&mut fg, &mut bg);
                     }
@@ -8145,6 +9123,7 @@ impl KubecraftApp {
     }
 
     fn dock_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let terminal_font_pt = self.preferences.terminal_font_pt();
         let mut add_kind = None;
         let mut select_tab = None;
         let mut close_tab = None;
@@ -8237,7 +9216,7 @@ impl KubecraftApp {
             match kind {
                 DockKind::Terminal => {
                     if let Some(session) = self.terminals.get_mut(&tab_id) {
-                        Self::terminal_view(ui, p, tab_id, session);
+                        Self::terminal_view(ui, p, tab_id, session, terminal_font_pt);
                     } else {
                         let message = t("terminal-hint");
                         Frame::new()
@@ -8387,17 +9366,33 @@ impl eframe::App for KubecraftApp {
                     !self.integrated_titlebar,
                 ));
         }
-        if ui.ctx().input(|input| input.viewport().close_requested()) && self.mcp_saving {
-            self.close_after_mcp_save = true;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if !self.startup_maximize_applied {
+            self.startup_maximize_applied = true;
+            if self.preferences.start_maximized {
+                self.set_window_maximized(ui.ctx(), true);
+            }
+        }
+        self.sync_theme(ui.ctx());
+        self.refresh_clock(false);
+        ui.ctx().request_repaint_after(Duration::from_secs(15));
+        if ui.ctx().input(|input| input.viewport().close_requested()) {
+            if self.mcp_saving {
+                self.close_after_mcp_save = true;
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                self.flush_preferences_on_close(ui.ctx());
+            }
         }
         self.poll_kubeconfig_changes(ui.ctx());
         self.check_mcp_save_timeout();
         self.drain_events(ui.ctx());
         if self.close_after_mcp_save && !self.mcp_saving {
             self.close_after_mcp_save = false;
-            if !self.mcp_save_failed && self.mcp_retry_updates.is_empty() {
+            if !self.mcp_save_failed
+                && self.mcp_retry_updates.is_empty()
+                && self.flush_preferences_on_close(ui.ctx())
+            {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
             // On failure keep the window open so the user sees the error and can
@@ -8570,6 +9565,9 @@ impl eframe::App for KubecraftApp {
 
 impl Drop for KubecraftApp {
     fn drop(&mut self) {
+        if let Some(cancel) = self.resource_load_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         for entry in &mut self.port_forwards {
             if let Some(stop) = entry.stop.take() {
                 let _ = stop.send(true);
@@ -9602,6 +10600,8 @@ fn page_is_namespaced(page: Page) -> bool {
 }
 
 const TERMINAL_BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
+const TERMINAL_FG: Color32 = Color32::from_rgb(0xe5, 0xe5, 0xe5);
+const TERMINAL_DIM_FG: Color32 = Color32::from_rgb(0xa8, 0xb0, 0xb8);
 const TERMINAL_PALETTE: [u32; 16] = [
     0x000000, 0xf24a4a, 0x0dbc79, 0xe5e510, 0x4a98ee, 0xe063e0, 0x11a8cd, 0xe5e5e5, 0x686868,
     0xff5656, 0x23d18b, 0xf5f543, 0x51a4ff, 0xd670d6, 0x29b8db, 0xe5e5e5,
@@ -9615,7 +10615,6 @@ fn terminal_color(
     color: AnsiColor,
     colors: &alacritty_terminal::term::color::Colors,
     fg: bool,
-    p: &Palette,
 ) -> Color32 {
     let from_rgb = |rgb: Rgb| Color32::from_rgb(rgb.r, rgb.g, rgb.b);
     match color {
@@ -9644,17 +10643,17 @@ fn terminal_color(
             }
             match named {
                 NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
-                    p.text_accent
+                    TERMINAL_FG
                 }
                 NamedColor::Background => TERMINAL_BG,
-                NamedColor::DimForeground => p.text_primary,
+                NamedColor::DimForeground => TERMINAL_DIM_FG,
                 _ if index < 16 => term_rgb(TERMINAL_PALETTE[index]),
                 _ if (256 + 3..256 + 11).contains(&index) => {
                     term_rgb(TERMINAL_PALETTE[index - 259])
                 }
                 _ => {
                     if fg {
-                        p.text_accent
+                        TERMINAL_FG
                     } else {
                         TERMINAL_BG
                     }
@@ -11529,6 +12528,19 @@ mod tests {
     }
 
     #[test]
+    fn terminal_default_text_stays_light_on_dark_background() {
+        use alacritty_terminal::term::color::Colors;
+        let colors = Colors::default();
+        let fg = terminal_color(AnsiColor::Named(NamedColor::Foreground), &colors, true);
+        let dim = terminal_color(AnsiColor::Named(NamedColor::DimForeground), &colors, true);
+        let bg = terminal_color(AnsiColor::Named(NamedColor::Background), &colors, false);
+        assert_eq!(fg, TERMINAL_FG);
+        assert_eq!(dim, TERMINAL_DIM_FG);
+        assert_eq!(bg, TERMINAL_BG);
+        assert_ne!(fg, bg);
+    }
+
+    #[test]
     fn terminal_keys_map_to_escape_sequences() {
         use egui::{Key, Modifiers};
         assert_eq!(
@@ -12245,19 +13257,51 @@ mod tests {
     }
 
     #[test]
+    fn appearance_helpers_map_modes_and_fallback_to_dark() {
+        let ctx = egui::Context::default();
+        assert!(appearance_dark(ThemeMode::System, &ctx));
+        assert!(appearance_dark(ThemeMode::Dark, &ctx));
+        assert!(!appearance_dark(ThemeMode::Light, &ctx));
+        assert_eq!(
+            theme_preference(ThemeMode::System),
+            egui::ThemePreference::System
+        );
+        assert_eq!(
+            theme_preference(ThemeMode::Dark),
+            egui::ThemePreference::Dark
+        );
+        assert_eq!(
+            theme_preference(ThemeMode::Light),
+            egui::ThemePreference::Light
+        );
+    }
+
+    #[test]
+    fn extension_directory_prefers_configured_path() {
+        let default = Preferences::default();
+        assert_eq!(
+            resolved_extensions_dir(&default),
+            ExtensionHost::default_dir()
+        );
+        let custom = Preferences {
+            extensions_dir: "/tmp/kubecraft-extensions".to_owned(),
+            ..Preferences::default()
+        };
+        assert_eq!(
+            resolved_extensions_dir(&custom),
+            PathBuf::from("/tmp/kubecraft-extensions")
+        );
+    }
+
+    #[test]
     fn retry_loaded_preferences_applies_recovered_value_without_saving() {
-        let loaded = kubecraft_core::preferences::Preferences {
+        let loaded = Preferences {
             integrated_titlebar: true,
+            ..Preferences::default()
         };
         let (preferences, recovered) = apply_loaded_preferences(loaded.clone(), true);
         assert_eq!(preferences, loaded);
         assert!(recovered);
-        // Retry must sync the checkbox local to the recovered value so the same-frame
-        // save branch does not write the stale startup default back to disk.
-        let checkbox = recovered;
-        assert!(!should_save_titlebar_preferences(
-            checkbox, recovered, false
-        ));
         let (preferences, recovered) = apply_loaded_preferences(loaded, false);
         assert!(preferences.integrated_titlebar);
         assert!(!recovered);

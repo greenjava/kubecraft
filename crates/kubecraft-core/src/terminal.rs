@@ -17,6 +17,8 @@ pub struct TerminalRequest {
     pub namespace: String,
     pub pod: String,
     pub container: Option<String>,
+    /// Shell executable to run inside the container; empty uses `/bin/sh`.
+    pub shell: String,
 }
 
 #[derive(Debug)]
@@ -32,7 +34,16 @@ pub enum TerminalEvent {
     Closed(Option<String>),
 }
 
-/// Runs an interactive `/bin/sh` exec session until it ends or input closes.
+fn requested_shell(shell: &str) -> &str {
+    let trimmed = shell.trim();
+    if trimmed.is_empty() {
+        crate::preferences::DEFAULT_TERMINAL_SHELL
+    } else {
+        trimmed
+    }
+}
+
+/// Runs an interactive shell exec session until it ends or input closes.
 pub async fn run_terminal(
     request: TerminalRequest,
     mut input: UnboundedReceiver<TerminalInput>,
@@ -58,7 +69,8 @@ pub async fn run_terminal(
     if let Some(container) = &request.container {
         params = params.container(container.clone());
     }
-    let mut process = match api.exec(&request.pod, ["/bin/sh"], &params).await {
+    let shell = requested_shell(&request.shell);
+    let mut process = match api.exec(&request.pod, [shell], &params).await {
         Ok(process) => process,
         Err(error) => {
             output(TerminalEvent::Closed(Some(
@@ -123,5 +135,17 @@ pub async fn run_terminal(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_defaults_when_empty_and_keeps_custom_paths() {
+        assert_eq!(requested_shell(""), "/bin/sh");
+        assert_eq!(requested_shell("   "), "/bin/sh");
+        assert_eq!(requested_shell(" /bin/bash "), "/bin/bash");
     }
 }
