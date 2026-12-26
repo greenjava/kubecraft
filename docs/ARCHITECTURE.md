@@ -25,9 +25,10 @@ explicit sub-AA brand-parity exception in the palette contrast tests. Preference
 (currently the integrated title bar toggle) persist in `preferences.json` in the user
 configuration directory; enabling the integrated title bar removes the system
 decorations and adds edge resize handling, dragging and window controls to the top bar.
-On Linux Wayland, or when the window backend cannot report its window handle, the
-compositor owns window decorations, so the toggle is unavailable and the system title
-bar is kept.
+On X11, Wayland, Windows and macOS the integrated title bar requests client-side
+decorations, drags and resizes through winit (Wayland relies on `xdg-decoration` or
+winit's fallback frame); when the window backend cannot report a supported window
+handle, the toggle is unavailable and the system title bar is kept.
 
 ## Resource browser
 
