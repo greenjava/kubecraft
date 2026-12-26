@@ -467,7 +467,16 @@ fn main() -> eframe::Result {
         print!("{HELP}");
         return Ok(());
     }
-    let options = args.options;
+    let (preferences, preferences_error) = match kubecraft_core::preferences::load_preferences() {
+        Ok(preferences) => (preferences, None),
+        Err(error) => (
+            kubecraft_core::preferences::Preferences::default(),
+            Some(error.to_string()),
+        ),
+    };
+    let mut options = args.options;
+    options.preferences = preferences;
+    options.preferences_error = preferences_error;
     if let Some(language) = &options.language
         && !kubecraft_l10n::set_language(language)
     {

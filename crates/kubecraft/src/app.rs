@@ -16,8 +16,8 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor,
 
 use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText,
-    Sense, Stroke, pos2, vec2,
+    Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
+    ResizeDirection, RichText, Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy};
@@ -30,6 +30,7 @@ use kubecraft_core::{
     ResourceList, ResourceRow, Tone, resource_def,
 };
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
 use crate::ansi::ansi_log_job;
 use crate::charts::{
@@ -104,12 +105,41 @@ impl Dimensions for TermDimensions {
     }
 }
 
+/// Checks the actual window handle and only enables the integrated title bar for
+/// backends whose winit implementation supports decorations, window dragging and
+/// edge resizing. Unqueryable or unsupported handles fail closed.
+pub fn integrated_titlebar_supported_from_handle(
+    handle: Result<RawWindowHandle, raw_window_handle::HandleError>,
+) -> bool {
+    matches!(
+        handle,
+        Ok(RawWindowHandle::Xlib(_)
+            | RawWindowHandle::Xcb(_)
+            | RawWindowHandle::Win32(_)
+            | RawWindowHandle::AppKit(_))
+    )
+}
+
+fn apply_loaded_preferences(
+    preferences: kubecraft_core::preferences::Preferences,
+    titlebar_supported: bool,
+) -> (kubecraft_core::preferences::Preferences, bool) {
+    let integrated_titlebar = preferences.integrated_titlebar && titlebar_supported;
+    (preferences, integrated_titlebar)
+}
+
+fn should_save_titlebar_preferences(checkbox: bool, current: bool, load_failed: bool) -> bool {
+    checkbox != current && !load_failed
+}
+
 /// Options passed from the command line.
 pub struct StartOptions {
     pub kubeconfig_path: Option<PathBuf>,
     pub language: Option<String>,
     pub page: Option<String>,
     pub dark: bool,
+    pub preferences: kubecraft_core::preferences::Preferences,
+    pub preferences_error: Option<String>,
 }
 
 impl Default for StartOptions {
@@ -119,6 +149,8 @@ impl Default for StartOptions {
             language: None,
             page: None,
             dark: true,
+            preferences: kubecraft_core::preferences::Preferences::default(),
+            preferences_error: None,
         }
     }
 }
@@ -1145,6 +1177,16 @@ pub struct KubecraftApp {
     namespace_filter: Option<String>,
     selected_pod: Option<PodKey>,
     dark: bool,
+    integrated_titlebar: bool,
+    titlebar_supported: bool,
+    /// Applies the actual window backend's decoration state once on the first frame,
+    /// reconciling the startup environment heuristic with the real window handle.
+    decorations_synced: bool,
+    settings_open: bool,
+    preferences: kubecraft_core::preferences::Preferences,
+    preferences_error: Option<String>,
+    preferences_load_failed: bool,
+    maximized_fallback: bool,
     cluster_menu_open: bool,
     dock: DockState,
     back_stack: Vec<Page>,
@@ -1448,6 +1490,10 @@ impl KubecraftApp {
                 }
             })
             .collect();
+        let titlebar_supported = integrated_titlebar_supported_from_handle(
+            cc.window_handle().map(|handle| handle.as_raw()),
+        );
+        let preferences_load_failed = options.preferences_error.is_some();
         let mut app = Self {
             runtime,
             runtime_error,
@@ -1467,6 +1513,14 @@ impl KubecraftApp {
             namespace_filter: None,
             selected_pod: None,
             dark: options.dark,
+            integrated_titlebar: options.preferences.integrated_titlebar && titlebar_supported,
+            titlebar_supported,
+            decorations_synced: false,
+            settings_open: false,
+            preferences: options.preferences,
+            preferences_error: options.preferences_error,
+            preferences_load_failed,
+            maximized_fallback: false,
             cluster_menu_open: false,
             dock: DockState::default(),
             back_stack: Vec::new(),
@@ -3910,11 +3964,50 @@ impl KubecraftApp {
 
     // ---------------------------------------------------------------- top bar
 
+    fn window_maximized(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(maximized) = ctx.input(|input| input.viewport().maximized) {
+            self.maximized_fallback = maximized;
+            maximized
+        } else {
+            self.maximized_fallback
+        }
+    }
+
+    fn set_window_maximized(&mut self, ctx: &egui::Context, maximized: bool) {
+        self.maximized_fallback = maximized;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut navigate = None;
         let mut go_back = false;
         let mut go_forward = false;
         let mut toggle_theme = false;
+        let mut open_settings = false;
+        let mut toggle_maximize = false;
+        let mut defer_close = false;
+        let integrated_titlebar = self.integrated_titlebar;
+        let window_maximized = self.window_maximized(ui.ctx());
+        if integrated_titlebar {
+            let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
+            let drag_rect = titlebar_drag_rect(
+                ui.max_rect(),
+                ui.ctx().viewport_rect(),
+                window_maximized,
+                fullscreen,
+            );
+            let drag_response = ui.interact(
+                drag_rect,
+                ui.scope_id().with("titlebar-drag"),
+                Sense::click_and_drag(),
+            );
+            if drag_response.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag_response.double_clicked() {
+                toggle_maximize = true;
+            }
+        }
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if icon_button(
@@ -3958,6 +4051,44 @@ impl KubecraftApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if integrated_titlebar {
+                    if window_control_button(ui, p, ph::X, &t("window-close-tooltip"), true)
+                        .clicked()
+                    {
+                        if self.mcp_saving {
+                            defer_close = true;
+                        } else {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    let (icon, label) = if window_maximized {
+                        (ph::CORNERS_IN, t("window-restore-tooltip"))
+                    } else {
+                        (ph::SQUARE, t("window-maximize-tooltip"))
+                    };
+                    if window_control_button(ui, p, icon, &label, false).clicked() {
+                        toggle_maximize = true;
+                    }
+                    if window_control_button(ui, p, ph::MINUS, &t("window-minimize-tooltip"), false)
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    ui.add_space(4.0);
+                }
+                if icon_button(
+                    ui,
+                    p,
+                    ph::GEAR,
+                    &t("settings-tooltip"),
+                    true,
+                    self.settings_open,
+                )
+                .clicked()
+                {
+                    open_settings = true;
+                }
                 let icon = if self.dark { ph::SUN } else { ph::MOON };
                 let label = if self.dark {
                     t("theme-light")
@@ -3969,6 +4100,15 @@ impl KubecraftApp {
                 }
             });
         });
+        if open_settings {
+            self.settings_open = true;
+        }
+        if defer_close {
+            self.close_after_mcp_save = true;
+        }
+        if toggle_maximize {
+            self.set_window_maximized(ui.ctx(), !window_maximized);
+        }
         if let Some(page) = navigate {
             self.open_page(page);
         } else if go_back {
@@ -3982,6 +4122,106 @@ impl KubecraftApp {
         }
     }
 
+    fn settings_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut retry_load = false;
+        let mut integrated_titlebar = self.integrated_titlebar;
+        egui::Window::new(t("settings-title"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label(
+                    RichText::new(t("settings-window-section"))
+                        .strong()
+                        .color(p.text_accent),
+                );
+                ui.add_space(4.0);
+                if self.titlebar_supported {
+                    ui.add_enabled(
+                        !self.preferences_load_failed,
+                        egui::Checkbox::new(
+                            &mut integrated_titlebar,
+                            t("settings-integrated-titlebar"),
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(t("settings-integrated-titlebar-help"))
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(t("settings-integrated-titlebar-unavailable"))
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                }
+                if self.preferences_load_failed {
+                    ui.add_space(6.0);
+                    retry_load = ui.button(t("settings-retry")).clicked();
+                }
+                if let Some(error) = &self.preferences_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(error).size(12.0).color(p.color_error));
+                }
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(t("close")).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if retry_load {
+            match kubecraft_core::preferences::load_preferences() {
+                Ok(preferences) => {
+                    let (preferences, recovered_integrated) =
+                        apply_loaded_preferences(preferences, self.titlebar_supported);
+                    self.preferences = preferences;
+                    self.preferences_load_failed = false;
+                    self.preferences_error = None;
+                    self.integrated_titlebar = recovered_integrated;
+                    integrated_titlebar = recovered_integrated;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                        !recovered_integrated,
+                    ));
+                }
+                Err(error) => {
+                    self.preferences_error = Some(error.to_string());
+                }
+            }
+        }
+        if should_save_titlebar_preferences(
+            integrated_titlebar,
+            self.integrated_titlebar,
+            self.preferences_load_failed,
+        ) {
+            let mut preferences = self.preferences.clone();
+            preferences.integrated_titlebar = integrated_titlebar;
+            match kubecraft_core::preferences::save_preferences(&preferences) {
+                Ok(()) => {
+                    self.preferences = preferences;
+                    self.integrated_titlebar = integrated_titlebar;
+                    self.preferences_error = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!integrated_titlebar));
+                }
+                Err(error) => {
+                    self.preferences_error = Some(error.to_string());
+                }
+            }
+        }
+        if close_clicked {
+            open = false;
+        }
+        self.settings_open = open;
+    }
+
     // ------------------------------------------------------------- status bar
 
     fn status_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3992,6 +4232,7 @@ impl KubecraftApp {
             LoadState::Failed(_) => (ph::WARNING, "status-failed"),
         };
         let mut dismiss_warning = false;
+        let mut open_settings = false;
         ui.horizontal_centered(|ui| {
             ui.label(
                 RichText::new(format!("{icon}  {}", t(status_key)))
@@ -4013,6 +4254,21 @@ impl KubecraftApp {
                     dismiss_warning = true;
                 }
             }
+            if let Some(error) = self.preferences_error.as_ref() {
+                let response = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {}", ph::WARNING, t("preferences-error")))
+                                .size(12.0)
+                                .color(p.text_on_primary),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text(error);
+                if response.clicked() {
+                    open_settings = true;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let right = match &self.selected {
                     Some(active) if self.page != Page::Welcome => {
@@ -4025,6 +4281,9 @@ impl KubecraftApp {
         });
         if dismiss_warning {
             self.runtime_warning = None;
+        }
+        if open_settings {
+            self.settings_open = true;
         }
     }
 
@@ -8119,6 +8378,13 @@ impl KubecraftApp {
 
 impl eframe::App for KubecraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.decorations_synced {
+            self.decorations_synced = true;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Decorations(
+                    !self.integrated_titlebar,
+                ));
+        }
         if ui.ctx().input(|input| input.viewport().close_requested()) && self.mcp_saving {
             self.close_after_mcp_save = true;
             ui.ctx()
@@ -8157,42 +8423,87 @@ impl eframe::App for KubecraftApp {
         } else {
             p.primary
         };
+        let window_maximized = self.window_maximized(ui.ctx());
+        let top_bar_margin = if self.integrated_titlebar {
+            Margin {
+                left: 12,
+                right: 5,
+                top: 5,
+                bottom: 5,
+            }
+        } else {
+            Margin::symmetric(12, 5)
+        };
+        let status_bar_margin = if self.integrated_titlebar {
+            Margin {
+                left: 8,
+                right: 8,
+                top: 2,
+                bottom: 5,
+            }
+        } else {
+            Margin::symmetric(8, 2)
+        };
 
         egui::Panel::top("top-bar")
-            .frame(
-                Frame::new()
-                    .fill(p.layout_bg)
-                    .inner_margin(Margin::symmetric(12, 5)),
-            )
+            .frame(Frame::new().fill(p.layout_bg).inner_margin(top_bar_margin))
             .show(ui, |ui| self.top_bar(ui, &p));
 
         egui::Panel::bottom("status-bar")
             .frame(
                 Frame::new()
                     .fill(status_fill)
-                    .inner_margin(Margin::symmetric(8, 2)),
+                    .inner_margin(status_bar_margin),
             )
             .show(ui, |ui| self.status_bar(ui, &p));
 
+        let central_margin = if self.integrated_titlebar {
+            Margin {
+                left: 5,
+                right: 5,
+                top: 0,
+                bottom: 0,
+            }
+        } else {
+            Margin::same(0)
+        };
         if self.page == Page::Welcome {
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(p.main_bg).inner_margin(Margin::same(0)))
+                .frame(Frame::new().fill(p.main_bg).inner_margin(central_margin))
                 .show(ui, |ui| self.welcome_ui(ui, &p));
+            window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
+            self.settings_dialog(ui.ctx(), &p);
             return;
         }
 
+        let sidebar_margin = if self.integrated_titlebar {
+            Margin {
+                left: 5,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            }
+        } else {
+            Margin::same(0)
+        };
         egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(238.0)
             .min_size(190.0)
             .max_size(360.0)
-            .frame(
-                Frame::new()
-                    .fill(p.sidebar_bg)
-                    .inner_margin(Margin::same(0)),
-            )
+            .frame(Frame::new().fill(p.sidebar_bg).inner_margin(sidebar_margin))
             .show(ui, |ui| self.sidebar(ui, &p));
 
+        let right_edge_margin = if self.integrated_titlebar {
+            Margin {
+                left: 0,
+                right: 5,
+                top: 0,
+                bottom: 0,
+            }
+        } else {
+            Margin::same(0)
+        };
         let dock_open = self.dock.expanded && self.dock.active.is_some();
         egui::Panel::bottom("dock")
             .resizable(dock_open)
@@ -8202,7 +8513,7 @@ impl eframe::App for KubecraftApp {
             .frame(
                 Frame::new()
                     .fill(p.dock_head_bg)
-                    .inner_margin(Margin::same(0)),
+                    .inner_margin(right_edge_margin),
             )
             .show(ui, |ui| self.dock_ui(ui, &p));
 
@@ -8233,7 +8544,7 @@ impl eframe::App for KubecraftApp {
                 .frame(
                     Frame::new()
                         .fill(p.content_bg)
-                        .inner_margin(Margin::same(0)),
+                        .inner_margin(right_edge_margin),
                 )
                 .show(ui, |ui| {
                     if pods_details {
@@ -8247,9 +8558,11 @@ impl eframe::App for KubecraftApp {
         }
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.main_bg).inner_margin(Margin::same(0)))
+            .frame(Frame::new().fill(p.main_bg).inner_margin(central_margin))
             .show(ui, |ui| self.page_ui(ui, &p));
+        window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
         self.action_dialogs(ui.ctx(), &p);
+        self.settings_dialog(ui.ctx(), &p);
     }
 }
 
@@ -8322,6 +8635,187 @@ fn icon_button(
         CursorIcon::Default
     });
     response.on_hover_text(tooltip)
+}
+
+fn window_control_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: &str,
+    tooltip: &str,
+    danger: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        let bg = if danger {
+            p.color_error
+        } else {
+            p.sidebar_item_hover
+        };
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+    let color = if hovered && danger {
+        p.text_on_primary
+    } else if hovered {
+        p.text_accent
+    } else {
+        p.text_primary
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::new(14.0, FontFamily::Proportional),
+        color,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+const WINDOW_RESIZE_BORDER: f32 = 5.0;
+
+fn resize_direction_at(pos: Pos2, rect: Rect, border: f32) -> Option<ResizeDirection> {
+    if !rect.contains(pos) {
+        return None;
+    }
+    let left = pos.x - rect.left() <= border;
+    let right = rect.right() - pos.x <= border;
+    let top = pos.y - rect.top() <= border;
+    let bottom = rect.bottom() - pos.y <= border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+fn resize_cursor(direction: ResizeDirection) -> CursorIcon {
+    match direction {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+    }
+}
+
+fn resize_border_for(rect: Rect) -> f32 {
+    WINDOW_RESIZE_BORDER
+        .min(rect.width() / 3.0)
+        .min(rect.height() / 3.0)
+        .max(0.0)
+}
+
+fn titlebar_drag_rect(
+    bar_rect: Rect,
+    window_rect: Rect,
+    maximized: bool,
+    fullscreen: bool,
+) -> Rect {
+    let mut drag_rect = bar_rect;
+    if !maximized && !fullscreen {
+        let border = resize_border_for(window_rect);
+        drag_rect.max.x = (drag_rect.max.x - border).max(drag_rect.min.x);
+    }
+    drag_rect
+}
+
+fn window_resize_interactions(ui: &mut egui::Ui, enabled: bool, maximized: bool) {
+    if !enabled {
+        return;
+    }
+    let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
+    if maximized || fullscreen {
+        return;
+    }
+    let rect = ui.ctx().viewport_rect();
+    let border = resize_border_for(rect);
+    if border <= 0.0 {
+        return;
+    }
+    let horizontal_from = rect.left() + border;
+    let horizontal_to = rect.right() - border;
+    let vertical_from = rect.top() + border;
+    let vertical_to = rect.bottom() - border;
+    let hit_areas = [
+        (
+            ResizeDirection::North,
+            Rect::from_min_max(
+                pos2(horizontal_from, rect.top()),
+                pos2(horizontal_to, vertical_from),
+            ),
+        ),
+        (
+            ResizeDirection::South,
+            Rect::from_min_max(
+                pos2(horizontal_from, vertical_to),
+                pos2(horizontal_to, rect.bottom()),
+            ),
+        ),
+        (
+            ResizeDirection::West,
+            Rect::from_min_max(
+                pos2(rect.left(), vertical_from),
+                pos2(horizontal_from, vertical_to),
+            ),
+        ),
+        (
+            ResizeDirection::East,
+            Rect::from_min_max(
+                pos2(horizontal_to, vertical_from),
+                pos2(rect.right(), vertical_to),
+            ),
+        ),
+        (
+            ResizeDirection::NorthWest,
+            Rect::from_min_max(rect.min, pos2(horizontal_from, vertical_from)),
+        ),
+        (
+            ResizeDirection::NorthEast,
+            Rect::from_min_max(
+                pos2(horizontal_to, rect.top()),
+                pos2(rect.right(), vertical_from),
+            ),
+        ),
+        (
+            ResizeDirection::SouthWest,
+            Rect::from_min_max(
+                pos2(rect.left(), vertical_to),
+                pos2(horizontal_from, rect.bottom()),
+            ),
+        ),
+        (
+            ResizeDirection::SouthEast,
+            Rect::from_min_max(pos2(horizontal_to, vertical_to), rect.max),
+        ),
+    ];
+    for (index, (direction, hit_rect)) in hit_areas.into_iter().enumerate() {
+        if hit_rect.width() <= 0.0 || hit_rect.height() <= 0.0 {
+            continue;
+        }
+        let response = ui.interact(
+            hit_rect,
+            ui.scope_id().with(("window-resize", index)),
+            Sense::drag(),
+        );
+        if response.hovered() {
+            let hovered_direction = ui
+                .input(|input| input.pointer.hover_pos())
+                .and_then(|pointer| resize_direction_at(pointer, rect, border))
+                .unwrap_or(direction);
+            ui.ctx().set_cursor_icon(resize_cursor(hovered_direction));
+        }
+        if response.drag_started() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
 }
 
 fn cluster_header(ui: &mut egui::Ui, p: &Palette, name: &str) -> (egui::Response, Rect) {
@@ -11746,6 +12240,82 @@ mod tests {
             stop_unsaved: false,
         };
         assert_eq!(port_forward_pod_port(&pod), Some(9000));
+    }
+
+    #[test]
+    fn retry_loaded_preferences_applies_recovered_value_without_saving() {
+        let loaded = kubecraft_core::preferences::Preferences {
+            integrated_titlebar: true,
+        };
+        let (preferences, recovered) = apply_loaded_preferences(loaded.clone(), true);
+        assert_eq!(preferences, loaded);
+        assert!(recovered);
+        // Retry must sync the checkbox local to the recovered value so the same-frame
+        // save branch does not write the stale startup default back to disk.
+        let checkbox = recovered;
+        assert!(!should_save_titlebar_preferences(
+            checkbox, recovered, false
+        ));
+        let (preferences, recovered) = apply_loaded_preferences(loaded, false);
+        assert!(preferences.integrated_titlebar);
+        assert!(!recovered);
+    }
+
+    #[test]
+    fn integrated_titlebar_handle_check_fails_closed_on_errors() {
+        assert!(!integrated_titlebar_supported_from_handle(Err(
+            raw_window_handle::HandleError::Unavailable
+        )));
+    }
+
+    #[test]
+    fn titlebar_drag_rect_excludes_right_resize_strip_when_edges_are_enabled() {
+        let window = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
+        let bar = Rect::from_min_max(pos2(12.0, 5.0), pos2(1000.0, 33.0));
+        let drag = titlebar_drag_rect(bar, window, false, false);
+        assert_eq!(drag.left(), bar.left());
+        assert_eq!(drag.right(), bar.right() - WINDOW_RESIZE_BORDER);
+        assert_eq!(titlebar_drag_rect(bar, window, true, false), bar);
+        assert_eq!(titlebar_drag_rect(bar, window, false, true), bar);
+    }
+
+    #[test]
+    fn window_resize_direction_detects_edges_and_corners() {
+        let rect = Rect::from_min_max(pos2(10.0, 20.0), pos2(210.0, 120.0));
+        assert_eq!(
+            resize_direction_at(pos2(110.0, 20.0), rect, 5.0),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(110.0, 120.0), rect, 5.0),
+            Some(ResizeDirection::South)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(10.0, 70.0), rect, 5.0),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(210.0, 70.0), rect, 5.0),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(10.0, 20.0), rect, 5.0),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(210.0, 20.0), rect, 5.0),
+            Some(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(10.0, 120.0), rect, 5.0),
+            Some(ResizeDirection::SouthWest)
+        );
+        assert_eq!(
+            resize_direction_at(pos2(210.0, 120.0), rect, 5.0),
+            Some(ResizeDirection::SouthEast)
+        );
+        assert_eq!(resize_direction_at(pos2(110.0, 70.0), rect, 5.0), None);
+        assert_eq!(resize_direction_at(pos2(5.0, 70.0), rect, 5.0), None);
     }
 
     #[test]

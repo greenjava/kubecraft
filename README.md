@@ -53,7 +53,9 @@ The MCP subcommand runs the read-only Model Context Protocol server over stdio; 
 
 The window follows the Freelens workspace layout in native egui:
 
-- top bar with home, back and forward navigation and a theme toggle;
+- top bar with home, back and forward navigation, a theme toggle, and a Settings dialog
+  with an optional integrated title bar (window dragging and controls in the top bar,
+  saved across launches);
 - cluster sidebar with the context avatar and dropdown, menu search, and the
   Cluster / Nodes / Workloads / Config / Network / Storage / Namespaces / Events /
   Helm / User Management / Custom Resources navigation tree;
@@ -65,6 +67,10 @@ The window follows the Freelens workspace layout in native egui:
 The default palette mirrors the Freelens tokens (`#36393e` sidebar, `#1e2124` main
 background, `#262b2f` content panels); the dark theme keeps the `#00a7a0` primary teal,
 while the light theme darkens it to `#00807b` for readable text and icon contrast.
+
+On Linux Wayland, or when the window backend cannot report its window handle,
+compositor-owned window decorations cannot be replaced, so the integrated title bar
+toggle is hidden and the system title bar is kept.
 
 ## Features
 

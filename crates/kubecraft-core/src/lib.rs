@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod pods;
 pub mod portforward;
+pub mod preferences;
 pub mod resources;
 pub mod session;
 pub mod store;
