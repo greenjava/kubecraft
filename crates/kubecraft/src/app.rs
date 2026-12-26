@@ -3602,7 +3602,7 @@ impl KubecraftApp {
                                 egui::Button::new(
                                     RichText::new(t("delete-action")).color(Color32::WHITE),
                                 )
-                                .fill(p.color_error),
+                                .fill(p.color_error_bg),
                             )
                             .clicked()
                         {
@@ -3752,7 +3752,7 @@ impl KubecraftApp {
                                         RichText::new(t("portforward-delete"))
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(p.color_error),
+                                    .fill(p.color_error_bg),
                                 )
                                 .clicked()
                             {
@@ -6967,7 +6967,7 @@ impl KubecraftApp {
                                                         RichText::new(t("portforward-delete"))
                                                             .color(Color32::WHITE),
                                                     )
-                                                    .fill(p.color_error);
+                                                    .fill(p.color_error_bg);
                                                     if ui.add(button).clicked() {
                                                         orphan_delete = Some(*id);
                                                     }
@@ -8153,7 +8153,7 @@ impl eframe::App for KubecraftApp {
         self.ensure_metrics(ui.ctx());
         let p = Palette::of(self.dark);
         let status_fill = if matches!(self.connection, LoadState::Failed(_)) {
-            p.color_error
+            p.color_error_bg
         } else {
             p.primary
         };
@@ -8496,7 +8496,10 @@ fn nav_row(
             if active { color } else { p.text_primary },
         );
     } else if show_pin {
-        let pin_color = if favorite {
+        // Active rows sit on the teal primary, so keep the pin on the active foreground.
+        let pin_color = if active {
+            p.sidebar_active_text
+        } else if favorite {
             p.color_warning
         } else {
             p.text_primary
@@ -10268,7 +10271,11 @@ fn port_forward_ports_section(
                 } else {
                     t("portforward-forward-button")
                 };
-                let fill = if existing { p.color_error } else { p.primary };
+                let fill = if existing {
+                    p.color_error_bg
+                } else {
+                    p.primary
+                };
                 let button =
                     egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
                 if ui.add(button).clicked() {
@@ -10302,7 +10309,11 @@ fn port_forward_ports_section(
                     } else {
                         t("portforward-forward-button")
                     };
-                    let fill = if existing { p.color_error } else { p.primary };
+                    let fill = if existing {
+                        p.color_error_bg
+                    } else {
+                        p.primary
+                    };
                     let button =
                         egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
                     let response = ui.add(button);
@@ -10337,7 +10348,11 @@ fn port_forward_ports_section(
                 } else {
                     t("portforward-forward-button")
                 };
-                let fill = if existing { p.color_error } else { p.primary };
+                let fill = if existing {
+                    p.color_error_bg
+                } else {
+                    p.primary
+                };
                 let button =
                     egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
                 let response = ui.add(button);

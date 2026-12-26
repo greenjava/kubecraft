@@ -62,8 +62,9 @@ The window follows the Freelens workspace layout in native egui:
   right-hand details drawer;
 - bottom dock with Terminal and Pod logs tabs, and the teal status bar.
 
-The default palette mirrors the Freelens dark and light tokens (`#00a7a0` primary,
-`#36393e` sidebar, `#1e2124` main background, `#262b2f` content panels).
+The default palette mirrors the Freelens tokens (`#36393e` sidebar, `#1e2124` main
+background, `#262b2f` content panels); the dark theme keeps the `#00a7a0` primary teal,
+while the light theme darkens it to `#00807b` for readable text and icon contrast.
 
 ## Features
 
