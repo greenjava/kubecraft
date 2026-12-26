@@ -1908,6 +1908,7 @@ dependencies = [
  "kubecraft-l10n",
  "kubecraft-mcp",
  "libc",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "tokio",

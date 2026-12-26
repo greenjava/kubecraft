@@ -22,6 +22,8 @@ pub enum CoreError {
     Timeout(String),
     /// A custom kubeconfig could not be stored or listed.
     Store(String),
+    /// Application preferences could not be stored or read.
+    Preferences(String),
     /// One or more kubeconfig files could not be read while discovering MCP contexts.
     Contexts(String),
     /// A Helm command failed or helm is not installed.
@@ -79,6 +81,7 @@ impl fmt::Display for CoreError {
             Self::Invalid(message) | Self::Timeout(message) => write!(f, "{message}"),
             Self::Stream(message) => write!(f, "stream: {message}"),
             Self::Store(message) => write!(f, "kubeconfig store: {message}"),
+            Self::Preferences(message) => write!(f, "preferences: {message}"),
             Self::Contexts(message) => write!(f, "context discovery: {message}"),
             Self::Helm(message) => write!(f, "Helm: {message}"),
         }

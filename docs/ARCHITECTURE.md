@@ -21,7 +21,13 @@ dock and teal status bar. Icons come from Phosphor; colours come from `theme::Pa
 which carries the Freelens dark and light theme tokens. The light theme darkens the
 primary teal to `#00807b` for readable text and icon contrast; the dark theme keeps the
 Freelens `#00a7a0` primary, where white text measures about 2.99:1 and is recorded as an
-explicit sub-AA brand-parity exception in the palette contrast tests.
+explicit sub-AA brand-parity exception in the palette contrast tests. Preferences
+(currently the integrated title bar toggle) persist in `preferences.json` in the user
+configuration directory; enabling the integrated title bar removes the system
+decorations and adds edge resize handling, dragging and window controls to the top bar.
+On Linux Wayland, or when the window backend cannot report its window handle, the
+compositor owns window decorations, so the toggle is unavailable and the system title
+bar is kept.
 
 ## Resource browser
 
