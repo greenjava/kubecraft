@@ -107,7 +107,8 @@ impl Dimensions for TermDimensions {
 
 /// Checks the actual window handle and only enables the integrated title bar for
 /// backends whose winit implementation supports decorations, window dragging and
-/// edge resizing. Unqueryable or unsupported handles fail closed.
+/// edge resizing (X11, Wayland, Windows and macOS). Unqueryable or unsupported
+/// handles fail closed.
 pub fn integrated_titlebar_supported_from_handle(
     handle: Result<RawWindowHandle, raw_window_handle::HandleError>,
 ) -> bool {
@@ -115,6 +116,7 @@ pub fn integrated_titlebar_supported_from_handle(
         handle,
         Ok(RawWindowHandle::Xlib(_)
             | RawWindowHandle::Xcb(_)
+            | RawWindowHandle::Wayland(_)
             | RawWindowHandle::Win32(_)
             | RawWindowHandle::AppKit(_))
     )
@@ -12266,6 +12268,18 @@ mod tests {
         assert!(!integrated_titlebar_supported_from_handle(Err(
             raw_window_handle::HandleError::Unavailable
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integrated_titlebar_supported_on_wayland_handles() {
+        use std::ffi::c_void;
+        use std::ptr::NonNull;
+
+        let handle = RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(
+            NonNull::<c_void>::dangling(),
+        ));
+        assert!(integrated_titlebar_supported_from_handle(Ok(handle)));
     }
 
     #[test]

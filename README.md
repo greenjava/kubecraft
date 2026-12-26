@@ -68,9 +68,10 @@ The default palette mirrors the Freelens tokens (`#36393e` sidebar, `#1e2124` ma
 background, `#262b2f` content panels); the dark theme keeps the `#00a7a0` primary teal,
 while the light theme darkens it to `#00807b` for readable text and icon contrast.
 
-On Linux Wayland, or when the window backend cannot report its window handle,
-compositor-owned window decorations cannot be replaced, so the integrated title bar
-toggle is hidden and the system title bar is kept.
+On Wayland the toggle relies on the compositor honouring client-side decorations
+(`xdg-decoration`) or winit's fallback frame; when the window backend cannot report a
+supported window handle, the integrated title bar toggle is hidden and the system title
+bar is kept.
 
 ## Features
 
