@@ -172,7 +172,8 @@ pub struct ContextPolicy {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawContextPolicy {
-    #[serde(default)]
+    /// Absent only in legacy files: an explicit `null` is an error, not a legacy entry.
+    #[serde(default, deserialize_with = "present_bool")]
     enabled: Option<bool>,
     #[serde(default)]
     mode: Option<McpMode>,
@@ -194,6 +195,13 @@ struct RawContextPolicy {
     allow_port_forward: Option<bool>,
     #[serde(default)]
     write_expires_at: Option<i64>,
+}
+
+fn present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 impl<'de> Deserialize<'de> for ContextPolicy {
@@ -465,6 +473,41 @@ impl ContextPolicy {
     }
 }
 
+/// Clients one app instance blocked (`true`) or unblocked (`false`). Saving a change rather
+/// than the whole list keeps what other instances did in the meantime.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockedClientsChange(pub BTreeMap<String, bool>);
+
+impl BlockedClientsChange {
+    /// The change that turns `before` into `after`.
+    pub fn between(before: &[String], after: &[String]) -> Self {
+        let blocked = after.iter().filter(|name| !before.contains(name));
+        let unblocked = before.iter().filter(|name| !after.contains(name));
+        Self(
+            blocked
+                .map(|name| (name.clone(), true))
+                .chain(unblocked.map(|name| (name.clone(), false)))
+                .collect(),
+        )
+    }
+
+    pub fn apply(&self, clients: &mut Vec<String>) {
+        clients.retain(|name| self.0.get(name) != Some(&false));
+        for (name, blocked) in &self.0 {
+            if *blocked && !clients.contains(name) {
+                clients.push(name.clone());
+            }
+        }
+    }
+
+    /// Whether `clients` already reflects every part of the change.
+    pub fn is_applied(&self, clients: &[String]) -> bool {
+        self.0
+            .iter()
+            .all(|(name, blocked)| clients.contains(name) == *blocked)
+    }
+}
+
 /// Persisted MCP policy for every known and unknown context.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -603,7 +646,7 @@ pub fn update_context_policies(
 /// Merges per-context and optional blocked-client updates under the policy lock.
 pub fn update_policy_parts(
     updates: &BTreeMap<String, ContextPolicy>,
-    blocked_clients: Option<&[String]>,
+    blocked_clients: Option<&BlockedClientsChange>,
 ) -> Result<McpPolicy, CoreError> {
     update_policy_parts_at(&policy_path()?, updates, blocked_clients)
 }
@@ -620,7 +663,7 @@ pub fn update_context_policies_at(
 pub fn update_policy_parts_at(
     path: &Path,
     updates: &BTreeMap<String, ContextPolicy>,
-    blocked_clients: Option<&[String]>,
+    blocked_clients: Option<&BlockedClientsChange>,
 ) -> Result<McpPolicy, CoreError> {
     ensure_parent(path)?;
     let lock_path = path.with_extension("lock");
@@ -637,8 +680,8 @@ pub fn update_policy_parts_at(
         for (context, update) in updates {
             policy.contexts.insert(context.clone(), update.clone());
         }
-        if let Some(blocked_clients) = blocked_clients {
-            policy.blocked_clients = blocked_clients.to_vec();
+        if let Some(change) = blocked_clients {
+            change.apply(&mut policy.blocked_clients);
         }
         policy.normalize()?;
         save_policy_to(path, &policy)?;
@@ -1145,7 +1188,7 @@ mod tests {
         let merged = update_policy_parts_at(
             &path,
             &updates,
-            Some(&["Cursor".to_owned(), "Cursor".to_owned()]),
+            Some(&BlockedClientsChange::between(&[], &["Cursor".to_owned()])),
         )
         .expect("merge");
         assert!(!merged.policy_for("prod").enabled);
@@ -1345,6 +1388,29 @@ mod tests {
             value["metadata"]["annotations"]["example.com/owner"],
             "platform"
         );
+    }
+
+    #[test]
+    fn null_enabled_is_not_a_legacy_entry() {
+        serde_json::from_str::<ContextPolicy>(r#"{"enabled":null,"mode":"read-only"}"#)
+            .expect_err("null enabled");
+    }
+
+    #[test]
+    fn blocked_client_changes_merge_with_other_instances() {
+        let change = |names: &[(&str, bool)]| {
+            BlockedClientsChange(
+                names
+                    .iter()
+                    .map(|(name, blocked)| ((*name).to_owned(), *blocked))
+                    .collect(),
+            )
+        };
+        let mut blocked = vec!["Cursor".to_owned(), "Other".to_owned()];
+        change(&[("Claude", true), ("Cursor", false)]).apply(&mut blocked);
+        assert_eq!(blocked, ["Other", "Claude"]);
+        assert!(change(&[("Claude", true), ("Cursor", false)]).is_applied(&blocked));
+        assert!(!change(&[("Cursor", true)]).is_applied(&blocked));
     }
 
     #[test]

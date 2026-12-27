@@ -21,7 +21,9 @@ use egui::{
     ResizeDirection, RichText, Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
-use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy, McpProfile, now_unix};
+use kubecraft_core::mcp::{
+    BlockedClientsChange, ContextPolicy, McpMode, McpPolicy, McpProfile, now_unix,
+};
 use kubecraft_core::mcp_runtime::{
     ActivityEntry, ActivityOutcome, ApprovalAction, ApprovalRequest, DiagnosticReport,
 };
@@ -726,7 +728,7 @@ enum McpWorkerCommand {
     Apply {
         generation: u64,
         updates: BTreeMap<String, ContextPolicy>,
-        blocked_clients: Option<Vec<String>>,
+        blocked_clients: Option<BlockedClientsChange>,
     },
     Reload,
     ClearActivity,
@@ -791,7 +793,7 @@ struct McpProfileConfirm {
 
 struct McpApplyConfirm {
     updates: BTreeMap<String, ContextPolicy>,
-    blocked_clients: Option<Vec<String>>,
+    blocked_clients: Option<BlockedClientsChange>,
     write_contexts: Vec<String>,
     /// Drafts as they were when the confirmation opened.
     drafts: BTreeMap<String, ContextPolicy>,
@@ -800,7 +802,7 @@ struct McpApplyConfirm {
 #[derive(Default)]
 struct McpPendingSave {
     updates: BTreeMap<String, ContextPolicy>,
-    blocked_clients: Option<Vec<String>>,
+    blocked_clients: Option<BlockedClientsChange>,
 }
 
 impl McpPendingSave {
@@ -810,8 +812,11 @@ impl McpPendingSave {
 
     fn extend(&mut self, other: McpPendingSave) {
         self.updates.extend(other.updates);
-        if other.blocked_clients.is_some() {
-            self.blocked_clients = other.blocked_clients;
+        if let Some(change) = other.blocked_clients {
+            self.blocked_clients
+                .get_or_insert_default()
+                .0
+                .extend(change.0);
         }
     }
 }
@@ -892,7 +897,7 @@ enum WorkerEvent {
     McpPolicySaved {
         generation: u64,
         updates: BTreeMap<String, ContextPolicy>,
-        blocked_clients: Option<Vec<String>>,
+        blocked_clients: Option<BlockedClientsChange>,
         result: Result<McpPolicy, String>,
     },
     McpPolicyReloaded(Result<McpPolicy, String>),
@@ -2380,8 +2385,11 @@ impl KubecraftApp {
                                         } => {
                                             generation = generation.max(next_generation);
                                             updates.extend(more);
-                                            if next_blocked.is_some() {
-                                                blocked_clients = next_blocked;
+                                            if let Some(change) = next_blocked {
+                                                blocked_clients
+                                                    .get_or_insert_default()
+                                                    .0
+                                                    .extend(change.0);
                                             }
                                         }
                                         McpWorkerCommand::Reload => reload_after = true,
@@ -2401,7 +2409,7 @@ impl KubecraftApp {
                                 }
                                 let result = kubecraft_core::mcp::update_policy_parts(
                                     &updates,
-                                    blocked_clients.as_deref(),
+                                    blocked_clients.as_ref(),
                                 )
                                 .map_err(|error| error.to_string());
                                 // Re-read a consistent snapshot on the next poll instead of
@@ -2895,8 +2903,15 @@ impl KubecraftApp {
         self.mcp_diagnostics = None;
     }
 
+    /// A confirmation was computed against the current drafts, policy and inventory.
+    fn dismiss_mcp_confirmations(&mut self) {
+        self.mcp_apply_confirm = None;
+        self.mcp_profile_confirm = None;
+    }
+
     /// Drops everything the MCP page learned from the previous kubeconfig inventory.
     fn invalidate_mcp_cluster_data(&mut self) {
+        self.dismiss_mcp_confirmations();
         self.mcp_namespaces_generation = self.mcp_namespaces_generation.wrapping_add(1);
         self.mcp_namespaces.clear();
         self.mcp_namespace_errors.clear();
@@ -3239,7 +3254,10 @@ impl KubecraftApp {
         }
         self.save_mcp_policy_pending(McpPendingSave {
             updates: BTreeMap::new(),
-            blocked_clients: Some(clients),
+            blocked_clients: Some(BlockedClientsChange::between(
+                &self.mcp_policy.blocked_clients,
+                &clients,
+            )),
         });
     }
 
@@ -3815,11 +3833,7 @@ impl KubecraftApp {
                     }
                     match result {
                         Ok(policy) => {
-                            self.apply_mcp_saved_policy(
-                                &updates,
-                                blocked_clients.as_deref(),
-                                policy,
-                            );
+                            self.apply_mcp_saved_policy(&updates, blocked_clients.as_ref(), policy);
                         }
                         Err(message) => {
                             self.mcp_error = Some(message);
@@ -3829,6 +3843,9 @@ impl KubecraftApp {
                 }
                 WorkerEvent::McpPolicyReloaded(result) => match result {
                     Ok(policy) => {
+                        if policy != self.mcp_policy {
+                            self.dismiss_mcp_confirmations();
+                        }
                         self.mcp_policy = policy;
                         self.mcp_load_failed = false;
                         let resolved: Vec<String> = self
@@ -3844,7 +3861,7 @@ impl KubecraftApp {
                             self.mcp_retry.updates.remove(&context);
                         }
                         if let Some(blocked) = &self.mcp_retry.blocked_clients
-                            && *blocked == self.mcp_policy.blocked_clients
+                            && blocked.is_applied(&self.mcp_policy.blocked_clients)
                         {
                             self.mcp_retry.blocked_clients = None;
                         }
@@ -7684,7 +7701,7 @@ impl KubecraftApp {
     fn apply_mcp_saved_policy(
         &mut self,
         updates: &BTreeMap<String, ContextPolicy>,
-        blocked_clients: Option<&[String]>,
+        blocked_clients: Option<&BlockedClientsChange>,
         policy: McpPolicy,
     ) {
         self.mcp_policy = policy;
@@ -7697,7 +7714,7 @@ impl KubecraftApp {
             }
         }
         if let Some(blocked) = blocked_clients
-            && self.mcp_retry.blocked_clients.as_deref() == Some(blocked)
+            && self.mcp_retry.blocked_clients.as_ref() == Some(blocked)
         {
             self.mcp_retry.blocked_clients = None;
         }
@@ -8590,6 +8607,7 @@ impl KubecraftApp {
                                 .clicked()
                             {
                                 self.mcp_drafts.clear();
+                                self.dismiss_mcp_confirmations();
                                 self.mcp_rule_editor = None;
                                 self.mcp_retry = McpPendingSave::default();
                                 self.mcp_save_generation = self.mcp_save_generation.wrapping_add(1);

@@ -851,7 +851,44 @@ impl KubecraftMcp {
         .await
         .map_err(|error| error.to_string())?;
         let listed_namespace = params.namespace.clone();
-        let (mut items, continue_token) = if def.namespaced {
+        let hides =
+            def.namespaced && params.namespace.is_none() && hides_namespaces(&context_policy);
+        if hides && params.continue_token.is_some() {
+            return Err(
+                "`continue_token` is not available while blocked namespaces are filtered out; pass a namespace"
+                    .into(),
+            );
+        }
+        // More readable items exist than were returned.
+        let mut more = false;
+        let (mut items, continue_token) = if hides {
+            // Upstream tokens and page sizes also reflect blocked objects, so the pages are
+            // read here and the answer depends on readable items only.
+            let mut query = RawListQuery {
+                limit: Some(500),
+                ..query
+            };
+            let mut readable = Vec::new();
+            let mut pages = 0usize;
+            loop {
+                let page = list_raw_resources(client.clone(), def, None, &query)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                pages += 1;
+                more = take_readable(&mut readable, page.items, &context_policy, now, limit);
+                if more || page.continue_token.is_none() {
+                    break;
+                }
+                if pages >= MAX_NAMESPACE_LIST_PAGES {
+                    return Err(format!(
+                        "listing exceeded {MAX_NAMESPACE_LIST_PAGES} pages; pass a namespace or a narrower `label_selector`"
+                    )
+                    .into());
+                }
+                query.continue_token = page.continue_token;
+            }
+            (readable, None)
+        } else if def.namespaced {
             if let Some(namespace) = params.namespace.as_deref() {
                 let page = list_raw_resources(client, def, Some(namespace), &query)
                     .await
@@ -924,7 +961,7 @@ impl KubecraftMcp {
             estimated = estimated.saturating_add(size);
             kept.push(item);
         }
-        let mut truncated = omitted > 0;
+        let mut truncated = omitted > 0 || more;
         let mut token = if truncated { None } else { continue_token };
         loop {
             let output = json!({
@@ -2555,6 +2592,38 @@ fn pin_to_approved_pod(mut spec: PortForwardSpec, resolved: &ResolvedTarget) -> 
     spec
 }
 
+/// Whether a readable default rule can still leave items out of a listing.
+fn hides_namespaces(policy: &ContextPolicy) -> bool {
+    policy
+        .namespace_rules
+        .iter()
+        .any(|rule| !rule.mode.allows_read())
+}
+
+/// Appends the readable items of a page, up to `limit`. Returns whether some did not fit.
+fn take_readable(
+    kept: &mut Vec<Value>,
+    page: Vec<Value>,
+    policy: &ContextPolicy,
+    now: i64,
+    limit: u32,
+) -> bool {
+    for item in page {
+        let readable = item
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .is_some_and(|namespace| policy.access_for_namespace(namespace, now).allows_read());
+        if !readable {
+            continue;
+        }
+        if kept.len() >= limit as usize {
+            return true;
+        }
+        kept.push(item);
+    }
+    false
+}
+
 /// Whether a pod metrics sample is inside the requested and readable namespaces.
 fn metric_sample_readable(
     sample_namespace: Option<&str>,
@@ -3267,6 +3336,18 @@ mod tests {
         let pinned = pin_to_approved_pod(spec, &resolved);
         assert!(matches!(pinned.target, PortForwardTarget::Pod { name } if name == "api-1"));
         assert_eq!(pinned.remote_port, 8080);
+    }
+
+    #[test]
+    fn filtered_listings_depend_on_readable_items_only() {
+        let policy = configured_policy(McpMode::ReadOnly, &[("blocked", McpMode::Disabled)]);
+        assert!(hides_namespaces(&policy));
+        let item = |namespace: &str| json!({"metadata": {"namespace": namespace}});
+        let mut kept = Vec::new();
+        let page = vec![item("app"), item("blocked"), item("blocked")];
+        assert!(!take_readable(&mut kept, page, &policy, 0, 1));
+        assert!(take_readable(&mut kept, vec![item("web")], &policy, 0, 1));
+        assert_eq!(kept, [item("app")]);
     }
 
     #[test]
