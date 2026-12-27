@@ -165,8 +165,9 @@ the resolved context before access.
   partial request and the first decision wins. A decision made after the 60-second deadline
   is refused, and at most 16 approvals wait at a time, across all server processes. On Unix, approvals and journal writes fail
   when their directories or files belong to another user or cannot be restricted to the owner;
-  the approval directory, decisions, lock files and journal must not be symbolic links, and
-  the server refuses a configuration directory it cannot restrict.
+  the approval directory and files, `mcp.json`, lock files and journal must be regular owned
+  paths, not symbolic links, and the server refuses a configuration directory it cannot
+  restrict.
 - Approval requests cap manifests at 128 KiB, 32 nesting levels, 50,000 values and 1 MiB of
   strings after YAML alias expansion, exec commands at 64
   arguments / 512 bytes per argument / 2 KiB total, and audit fields to 160 bytes per

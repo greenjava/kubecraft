@@ -608,12 +608,9 @@ pub fn load_policy() -> Result<McpPolicy, CoreError> {
 
 /// Loads a policy file; a missing file means every context is disabled.
 pub fn load_policy_from(path: &Path) -> Result<McpPolicy, CoreError> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(McpPolicy::default()),
-        Err(error) => {
-            return Err(CoreError::Store(format!("{}: {error}", path.display())));
-        }
+    // The policy grants access, so it is only trusted from a file of the current user.
+    let Some(file) = crate::mcp_runtime::open_owned(path)? else {
+        return Ok(McpPolicy::default());
     };
     let mut bytes = Vec::new();
     file.take(MAX_POLICY_BYTES + 1)
@@ -656,6 +653,16 @@ pub fn update_policy_parts(
     update_policy_parts_at(&policy_path()?, updates, blocked_clients)
 }
 
+/// [`update_policy_parts`] that writes nothing when `cancelled` is true once the policy lock
+/// is held, so a save abandoned while it waited does not land later.
+pub fn update_policy_parts_unless(
+    updates: &BTreeMap<String, ContextPolicy>,
+    blocked_clients: Option<&BlockedClientsChange>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<McpPolicy, CoreError> {
+    merge_policy_parts(&policy_path()?, updates, blocked_clients, cancelled)
+}
+
 /// Merges per-context updates into `path` under a lock file; used by the app worker and tests.
 pub fn update_context_policies_at(
     path: &Path,
@@ -669,6 +676,15 @@ pub fn update_policy_parts_at(
     path: &Path,
     updates: &BTreeMap<String, ContextPolicy>,
     blocked_clients: Option<&BlockedClientsChange>,
+) -> Result<McpPolicy, CoreError> {
+    merge_policy_parts(path, updates, blocked_clients, &|| false)
+}
+
+fn merge_policy_parts(
+    path: &Path,
+    updates: &BTreeMap<String, ContextPolicy>,
+    blocked_clients: Option<&BlockedClientsChange>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<McpPolicy, CoreError> {
     ensure_parent(path)?;
     let lock_path = path.with_extension("lock");
@@ -689,6 +705,9 @@ pub fn update_policy_parts_at(
             change.apply(&mut policy.blocked_clients);
         }
         policy.normalize()?;
+        if cancelled() {
+            return Err(CoreError::Store("the policy save was discarded".to_owned()));
+        }
         save_policy_to(path, &policy)?;
         Ok(policy)
     })();
@@ -1399,6 +1418,17 @@ mod tests {
     fn null_enabled_is_not_a_legacy_entry() {
         serde_json::from_str::<ContextPolicy>(r#"{"enabled":null,"mode":"read-only"}"#)
             .expect_err("null enabled");
+    }
+
+    #[test]
+    fn a_discarded_save_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp.json");
+        let updates = BTreeMap::from([("a".to_owned(), ContextPolicy::default())]);
+        assert!(merge_policy_parts(&path, &updates, None, &|| true).is_err());
+        assert!(!path.exists());
+        assert!(merge_policy_parts(&path, &updates, None, &|| false).is_ok());
+        assert!(path.exists());
     }
 
     #[test]

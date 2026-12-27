@@ -339,13 +339,40 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
 }
 
-fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, CoreError> {
-    let file = match fs::File::open(path) {
+/// Opens a file Kubecraft trusts: a regular file of the current user, not a link or
+/// something another user left while its directory was still writable. `None` when missing.
+pub(crate) fn open_owned(path: &Path) -> Result<Option<fs::File>, CoreError> {
+    refuse_link(path)?;
+    let store_error =
+        |error: std::io::Error| CoreError::Store(format!("{}: {error}", path.display()));
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without blocking: a planted pipe must not hang the reader.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(CoreError::Store(format!("{}: {error}", path.display())));
-        }
+        Err(error) => return Err(store_error(error)),
+    };
+    let meta = file.metadata().map_err(store_error)?;
+    if !meta.is_file() {
+        return Err(CoreError::Store(format!(
+            "{}: is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    check_owner(path, &meta)?;
+    Ok(Some(file))
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, CoreError> {
+    let Some(file) = open_owned(path)? else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
     file.take(max + 1)
@@ -358,19 +385,6 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, CoreError> {
         )));
     }
     Ok(Some(bytes))
-}
-
-/// Reads a decision, which grants an operation: it must be a file of the current user, not a
-/// link or something another user left while the directory was still writable.
-fn read_decision_file(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
-    refuse_link(path)?;
-    #[cfg(unix)]
-    match fs::symlink_metadata(path) {
-        Ok(meta) => check_owner(path, &meta)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CoreError::Store(format!("{}: {error}", path.display()))),
-    }
-    read_bounded(path, MAX_APPROVAL_BYTES)
 }
 
 fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<bool, CoreError> {
@@ -442,7 +456,7 @@ fn read_approval_decision_in(dir: &Path, id: &str) -> Result<Option<ApprovalDeci
         return Ok(None);
     }
     ensure_own_dir(dir)?;
-    let Some(bytes) = read_decision_file(&response_path(dir, id))? else {
+    let Some(bytes) = read_bounded(&response_path(dir, id), MAX_APPROVAL_BYTES)? else {
         return Ok(None);
     };
     serde_json::from_slice(&bytes)
@@ -995,6 +1009,19 @@ mod tests {
         fs::write(&target, r#"{"approved":true,"decided_at":0}"#).expect("write");
         std::os::unix::fs::symlink(&target, response_path(&real, "a")).expect("link");
         assert!(read_approval_decision_in(&real, "a").is_err());
+
+        std::os::unix::fs::symlink(&target, request_path(&real, "b")).expect("link");
+        assert!(write_approval_decision_in(&real, "b", true).is_err());
+        assert!(
+            pending_approvals_in(&real, now_unix())
+                .expect("pending")
+                .is_empty()
+        );
+
+        let journal = real.join(ACTIVITY_FILE);
+        std::os::unix::fs::symlink(&target, &journal).expect("link");
+        assert!(read_journal_in(&journal, 10).is_err());
+        assert!(crate::mcp::load_policy_from(&journal).is_err());
     }
 
     #[test]

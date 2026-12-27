@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -1962,6 +1962,7 @@ pub struct KubecraftApp {
     mcp_saving: bool,
     mcp_save_started: Option<Instant>,
     mcp_save_generation: u64,
+    mcp_cancelled: Arc<AtomicU64>,
     mcp_timed_out_generation: Option<u64>,
     mcp_retry: McpPendingSave,
     mcp_tab: McpTab,
@@ -2331,6 +2332,9 @@ impl KubecraftApp {
         let mcp_policy = McpPolicy::default();
         let (mcp_save_tx, mcp_save_rx) = mpsc::channel::<McpWorkerCommand>();
         let (mcp_done_tx, mcp_done_rx) = mpsc::channel::<()>();
+        // Highest save generation the user discarded after it timed out.
+        let mcp_cancelled = Arc::new(AtomicU64::new(0));
+        let worker_cancelled = mcp_cancelled.clone();
         let (mcp_save_tx, mcp_save_thread, mcp_worker_error) = {
             let tx_events = tx.clone();
             let repaint = cc.egui_ctx.clone();
@@ -2372,9 +2376,16 @@ impl KubecraftApp {
                                 updates: first,
                                 blocked_clients: first_blocked,
                             }) => {
+                                let discarded = |generation: u64| {
+                                    generation <= worker_cancelled.load(Ordering::SeqCst)
+                                };
                                 let mut generation = generation;
                                 let mut updates = first;
                                 let mut blocked_clients = first_blocked;
+                                if discarded(generation) {
+                                    updates.clear();
+                                    blocked_clients = None;
+                                }
                                 let mut reload_after = false;
                                 while let Ok(next) = mcp_save_rx.try_recv() {
                                     match next {
@@ -2383,6 +2394,9 @@ impl KubecraftApp {
                                             updates: more,
                                             blocked_clients: next_blocked,
                                         } => {
+                                            if discarded(next_generation) {
+                                                continue;
+                                            }
                                             generation = generation.max(next_generation);
                                             updates.extend(more);
                                             if let Some(change) = next_blocked {
@@ -2407,9 +2421,10 @@ impl KubecraftApp {
                                         ),
                                     }
                                 }
-                                let result = kubecraft_core::mcp::update_policy_parts(
+                                let result = kubecraft_core::mcp::update_policy_parts_unless(
                                     &updates,
                                     blocked_clients.as_ref(),
+                                    &|| discarded(generation),
                                 )
                                 .map_err(|error| error.to_string());
                                 // Re-read a consistent snapshot on the next poll instead of
@@ -2669,6 +2684,7 @@ impl KubecraftApp {
             mcp_saving: false,
             mcp_save_started: None,
             mcp_save_generation: 0,
+            mcp_cancelled,
             mcp_timed_out_generation: None,
             mcp_retry: McpPendingSave::default(),
             mcp_tab: McpTab::Access,
@@ -3205,8 +3221,13 @@ impl KubecraftApp {
         None
     }
 
+    /// Whether a save is pending and has not yet taken long enough to be retried or discarded.
+    fn mcp_save_blocking(&self) -> bool {
+        self.mcp_saving && self.mcp_timed_out_generation.is_none()
+    }
+
     fn save_mcp_policy_pending(&mut self, pending: McpPendingSave) {
-        if self.mcp_load_failed || pending.is_empty() || self.mcp_saving {
+        if self.mcp_load_failed || pending.is_empty() || self.mcp_save_blocking() {
             return;
         }
         let Some(tx) = &self.mcp_save_tx else {
@@ -3241,7 +3262,7 @@ impl KubecraftApp {
     }
 
     fn retry_mcp_save(&mut self) {
-        if self.mcp_retry.is_empty() || self.mcp_saving {
+        if self.mcp_retry.is_empty() || self.mcp_save_blocking() {
             return;
         }
         let pending = std::mem::take(&mut self.mcp_retry);
@@ -3249,7 +3270,7 @@ impl KubecraftApp {
     }
 
     fn update_mcp_blocked_clients(&mut self, clients: Vec<String>) {
-        if self.mcp_saving || self.mcp_load_failed {
+        if self.mcp_save_blocking() || self.mcp_load_failed {
             return;
         }
         self.save_mcp_policy_pending(McpPendingSave {
@@ -3262,7 +3283,7 @@ impl KubecraftApp {
     }
 
     fn apply_mcp_changes(&mut self) {
-        if self.mcp_load_failed || self.mcp_saving {
+        if self.mcp_load_failed || self.mcp_save_blocking() {
             return;
         }
         let now = now_unix();
@@ -3326,7 +3347,7 @@ impl KubecraftApp {
     }
 
     fn confirm_mcp_apply(&mut self) {
-        if self.mcp_saving || self.mcp_load_failed {
+        if self.mcp_save_blocking() || self.mcp_load_failed {
             return;
         }
         let Some(confirm) = self.mcp_apply_confirm.take() else {
@@ -5789,7 +5810,7 @@ impl KubecraftApp {
             self.settings_open = true;
         }
         if close_requested {
-            if self.mcp_saving && self.mcp_timed_out_generation.is_none() {
+            if self.mcp_save_blocking() {
                 self.close_after_mcp_save = true;
             } else if self.flush_preferences_on_close(ui.ctx()) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -7736,7 +7757,8 @@ impl KubecraftApp {
     }
 
     fn check_mcp_save_timeout(&mut self) {
-        // The save stays in flight: the worker may still write it, so it cannot be discarded.
+        // The save stays pending, as the worker may still write it; retry queues behind it
+        // and discard cancels it.
         if self.mcp_saving
             && self
                 .mcp_save_started
@@ -7804,7 +7826,10 @@ impl KubecraftApp {
                     if self.mcp_save_failed
                         && !self.mcp_load_failed
                         && ui
-                            .add_enabled(!self.mcp_saving, egui::Button::new(t("mcp-retry-save")))
+                            .add_enabled(
+                                !self.mcp_save_blocking(),
+                                egui::Button::new(t("mcp-retry-save")),
+                            )
                             .clicked()
                     {
                         retry_clicked = true;
@@ -7882,7 +7907,7 @@ impl KubecraftApp {
             return;
         }
         let now = now_unix();
-        let saving = self.mcp_saving;
+        let saving = self.mcp_save_blocking();
         let mut enabled_count = 0usize;
         let mut read_only_count = 0usize;
         let mut write_count = 0usize;
@@ -8598,7 +8623,7 @@ impl KubecraftApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(
-                                    dirty > 0 && !self.mcp_saving && !self.mcp_load_failed,
+                                    dirty > 0 && !self.mcp_save_blocking() && !self.mcp_load_failed,
                                     mcp_primary_button(p, &t("mcp-apply")),
                                 )
                                 .clicked()
@@ -8607,7 +8632,8 @@ impl KubecraftApp {
                             }
                             if ui
                                 .add_enabled(
-                                    (dirty > 0 || self.mcp_save_failed) && !self.mcp_saving,
+                                    (dirty > 0 || self.mcp_save_failed)
+                                        && !self.mcp_save_blocking(),
                                     egui::Button::new(t("mcp-discard")),
                                 )
                                 .clicked()
@@ -8616,6 +8642,10 @@ impl KubecraftApp {
                                 self.dismiss_mcp_confirmations();
                                 self.mcp_rule_editor = None;
                                 self.mcp_retry = McpPendingSave::default();
+                                // A save that timed out may still be running.
+                                self.mcp_cancelled
+                                    .store(self.mcp_save_generation, Ordering::SeqCst);
+                                self.mcp_saving = false;
                                 self.mcp_save_generation = self.mcp_save_generation.wrapping_add(1);
                                 self.mcp_timed_out_generation = None;
                                 self.mcp_save_failed = false;
@@ -8879,7 +8909,7 @@ impl KubecraftApp {
                     reason: None,
                 });
         }
-        let saving = self.mcp_saving;
+        let saving = self.mcp_save_blocking();
         let mut block_action: Option<Vec<String>> = None;
         let mut rerun = false;
         let mut test_connection = false;
@@ -9262,7 +9292,7 @@ impl KubecraftApp {
         if let Some(confirm) = self.mcp_apply_confirm.take() {
             let mut cancel = false;
             let mut apply = false;
-            let can_apply = !self.mcp_saving && !self.mcp_load_failed;
+            let can_apply = !self.mcp_save_blocking() && !self.mcp_load_failed;
             egui::Window::new(t("mcp-apply-confirm-title"))
                 .collapsible(false)
                 .resizable(false)
@@ -11272,7 +11302,7 @@ impl eframe::App for KubecraftApp {
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
-            if self.mcp_saving && self.mcp_timed_out_generation.is_none() {
+            if self.mcp_save_blocking() {
                 self.close_after_mcp_save = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11283,9 +11313,7 @@ impl eframe::App for KubecraftApp {
         self.poll_kubeconfig_changes(ui.ctx());
         self.check_mcp_save_timeout();
         self.drain_events(ui.ctx());
-        if self.close_after_mcp_save
-            && (!self.mcp_saving || self.mcp_timed_out_generation.is_some())
-        {
+        if self.close_after_mcp_save && !self.mcp_save_blocking() {
             self.close_after_mcp_save = false;
             if !self.mcp_save_failed
                 && self.mcp_retry.is_empty()
