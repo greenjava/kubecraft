@@ -3332,8 +3332,14 @@ impl KubecraftApp {
         let Some(confirm) = self.mcp_apply_confirm.take() else {
             return;
         };
+        // What was confirmed is out of date: start over from the current drafts, which asks
+        // again if they still widen access.
+        if drafts_changed(&self.mcp_drafts, &confirm.drafts, &confirm.updates) {
+            self.apply_mcp_changes();
+            return;
+        }
         // Drafts stay untouched until here, so cancelling keeps their deadline.
-        adopt_submitted_drafts(&mut self.mcp_drafts, &confirm.drafts, &confirm.updates);
+        self.mcp_drafts.extend(confirm.updates.clone());
         self.save_mcp_policy_pending(McpPendingSave {
             updates: confirm.updates,
             blocked_clients: confirm.blocked_clients,
@@ -3827,7 +3833,7 @@ impl KubecraftApp {
                         }
                         continue;
                     }
-                    if current && !timed_out {
+                    if current {
                         self.mcp_saving = false;
                         self.mcp_save_started = None;
                     }
@@ -5783,7 +5789,7 @@ impl KubecraftApp {
             self.settings_open = true;
         }
         if close_requested {
-            if self.mcp_saving {
+            if self.mcp_saving && self.mcp_timed_out_generation.is_none() {
                 self.close_after_mcp_save = true;
             } else if self.flush_preferences_on_close(ui.ctx()) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -7730,12 +7736,12 @@ impl KubecraftApp {
     }
 
     fn check_mcp_save_timeout(&mut self) {
+        // The save stays in flight: the worker may still write it, so it cannot be discarded.
         if self.mcp_saving
             && self
                 .mcp_save_started
                 .is_some_and(|started| started.elapsed() > Duration::from_secs(10))
         {
-            self.mcp_saving = false;
             self.mcp_save_started = None;
             self.mcp_timed_out_generation = Some(self.mcp_save_generation);
             self.mcp_save_failed = true;
@@ -11266,7 +11272,7 @@ impl eframe::App for KubecraftApp {
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
-            if self.mcp_saving {
+            if self.mcp_saving && self.mcp_timed_out_generation.is_none() {
                 self.close_after_mcp_save = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11277,7 +11283,9 @@ impl eframe::App for KubecraftApp {
         self.poll_kubeconfig_changes(ui.ctx());
         self.check_mcp_save_timeout();
         self.drain_events(ui.ctx());
-        if self.close_after_mcp_save && !self.mcp_saving {
+        if self.close_after_mcp_save
+            && (!self.mcp_saving || self.mcp_timed_out_generation.is_some())
+        {
             self.close_after_mcp_save = false;
             if !self.mcp_save_failed
                 && self.mcp_retry.is_empty()
@@ -11480,18 +11488,15 @@ impl Drop for KubecraftApp {
 
 // ------------------------------------------------------------------ widgets
 
-/// Gives drafts the submitted values, so a successful save clears them. A draft edited
-/// since `snapshot` is left alone and stays unapplied.
-fn adopt_submitted_drafts(
-    drafts: &mut BTreeMap<String, ContextPolicy>,
+/// Whether a submitted context was edited since `snapshot`.
+fn drafts_changed(
+    drafts: &BTreeMap<String, ContextPolicy>,
     snapshot: &BTreeMap<String, ContextPolicy>,
     submitted: &BTreeMap<String, ContextPolicy>,
-) {
-    for (context, update) in submitted {
-        if drafts.get(context) == snapshot.get(context) {
-            drafts.insert(context.clone(), update.clone());
-        }
-    }
+) -> bool {
+    submitted
+        .keys()
+        .any(|context| drafts.get(context) != snapshot.get(context))
 }
 
 fn mcp_write_access_expanded(saved: &ContextPolicy, draft: &ContextPolicy, now: i64) -> bool {
@@ -16121,14 +16126,14 @@ mod tests {
     }
 
     #[test]
-    fn drafts_edited_during_the_confirmation_are_kept() {
+    fn a_draft_edited_during_the_confirmation_is_detected() {
         let policy = |deadline| ContextPolicy {
             write_expires_at: Some(deadline),
             ..ContextPolicy::default()
         };
         let map = |a, b| BTreeMap::from([("a".to_owned(), policy(a)), ("b".to_owned(), policy(b))]);
-        let mut drafts = map(1, 5);
-        adopt_submitted_drafts(&mut drafts, &map(1, 2), &map(3, 4));
-        assert_eq!(drafts, map(3, 5));
+        let submitted = BTreeMap::from([("a".to_owned(), policy(3))]);
+        assert!(!drafts_changed(&map(1, 5), &map(1, 2), &submitted));
+        assert!(drafts_changed(&map(4, 2), &map(1, 2), &submitted));
     }
 }

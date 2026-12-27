@@ -598,7 +598,12 @@ pub fn policy_path() -> Result<PathBuf, CoreError> {
 
 /// Loads the policy from the user configuration directory.
 pub fn load_policy() -> Result<McpPolicy, CoreError> {
-    load_policy_from(&policy_path()?)
+    let path = policy_path()?;
+    // A directory another user can write would let them choose what is granted.
+    if let Some(dir) = path.parent().filter(|dir| dir.exists()) {
+        crate::mcp_runtime::ensure_private_dir(dir)?;
+    }
+    load_policy_from(&path)
 }
 
 /// Loads a policy file; a missing file means every context is disabled.

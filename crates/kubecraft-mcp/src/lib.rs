@@ -1414,6 +1414,14 @@ impl KubecraftMcp {
             .await
             .map_err(|error| error.to_string())?;
         let approved_state = existing.as_ref().map(resource_state);
+        if approved_state
+            .as_ref()
+            .is_some_and(|state| state.uid.is_none() || state.resource_version.is_none())
+        {
+            return Err(
+                "the resource has no uid or resourceVersion; cannot safely replace it".into(),
+            );
+        }
         let expected_uid = approved_state.as_ref().and_then(|state| state.uid.clone());
         let expected_resource_version = approved_state
             .as_ref()
@@ -1734,8 +1742,10 @@ impl KubecraftMcp {
                 )
             })?;
         let approved_state = resource_state(&existing);
-        if approved_state.resource_version.is_none() {
-            return Err("the resource has no resourceVersion; cannot safely scale it".into());
+        if approved_state.uid.is_none() || approved_state.resource_version.is_none() {
+            return Err(
+                "the resource has no uid or resourceVersion; cannot safely scale it".into(),
+            );
         }
         let old_replicas = existing.pointer("/spec/replicas").and_then(Value::as_i64);
         let diff = Some(match old_replicas {

@@ -180,14 +180,56 @@ pub fn new_approval_id() -> String {
     format!("{}-{nanos:x}-{counter:x}", std::process::id())
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), CoreError> {
+/// Creates the configuration directory when needed and makes sure only the current user can
+/// write in it. It may be a link the user set up, so the directory it leads to is checked.
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), CoreError> {
     fs::create_dir_all(path)
         .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
     restrict_to_owner(path, 0o700)
 }
 
-/// Removes group and other access from an existing path, failing when that is impossible:
-/// another user able to write here could answer an approval request.
+/// Like [`ensure_private_dir`] for a directory Kubecraft creates itself, which must not be a
+/// link: whoever planted one would choose where approvals are read from.
+fn ensure_own_dir(path: &Path) -> Result<(), CoreError> {
+    refuse_link(path)?;
+    ensure_private_dir(path)
+}
+
+fn refuse_link(path: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::Store(format!(
+            "{}: must not be a symbolic link",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Store(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// The approval directory, after checking it and the configuration directory holding it.
+fn private_approval_dir() -> Result<PathBuf, CoreError> {
+    ensure_private_dir(&config_dir()?)?;
+    let dir = approval_dir()?;
+    ensure_own_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn check_owner(path: &Path, meta: &fs::Metadata) -> Result<(), CoreError> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(CoreError::Store(format!(
+            "{}: is owned by another user",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Removes group and other access from an existing path the current user owns, failing when
+/// that is impossible: another user able to write here could answer an approval request.
 fn restrict_to_owner(path: &Path, mode: u32) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
@@ -198,8 +240,9 @@ fn restrict_to_owner(path: &Path, mode: u32) -> Result<(), CoreError> {
                 path.display()
             ))
         };
-        let current = fs::metadata(path).map_err(store_error)?.permissions();
-        if current.mode() & 0o077 != 0 {
+        let meta = fs::metadata(path).map_err(store_error)?;
+        check_owner(path, &meta)?;
+        if meta.permissions().mode() & 0o077 != 0 {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(store_error)?;
         }
     }
@@ -211,6 +254,7 @@ fn restrict_to_owner(path: &Path, mode: u32) -> Result<(), CoreError> {
 /// Opens (creating it when needed) and locks an owner-only lock file. The lock is released
 /// when the returned file is dropped.
 fn acquire_lock(path: &Path) -> Result<fs::File, CoreError> {
+    refuse_link(path)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -316,13 +360,26 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, CoreError> {
     Ok(Some(bytes))
 }
 
+/// Reads a decision, which grants an operation: it must be a file of the current user, not a
+/// link or something another user left while the directory was still writable.
+fn read_decision_file(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    refuse_link(path)?;
+    #[cfg(unix)]
+    match fs::symlink_metadata(path) {
+        Ok(meta) => check_owner(path, &meta)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CoreError::Store(format!("{}: {error}", path.display()))),
+    }
+    read_bounded(path, MAX_APPROVAL_BYTES)
+}
+
 fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<bool, CoreError> {
     if !is_safe_id(&request.id) {
         return Err(CoreError::Invalid(
             "approval request id contains invalid characters".to_owned(),
         ));
     }
-    ensure_private_dir(dir)?;
+    ensure_own_dir(dir)?;
     let text = serde_json::to_string_pretty(request)
         .map_err(|error| CoreError::Store(error.to_string()))?;
     if text.len() as u64 + 1 > MAX_APPROVAL_BYTES {
@@ -343,7 +400,7 @@ fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<bo
 /// Writes an approval request file that the desktop app can display. Returns `false`,
 /// writing nothing, when the queue shared by all server processes is full.
 pub fn write_approval_request(request: &ApprovalRequest) -> Result<bool, CoreError> {
-    write_approval_request_in(&approval_dir()?, request)
+    write_approval_request_in(&private_approval_dir()?, request)
 }
 
 fn write_approval_decision_in(dir: &Path, id: &str, approved: bool) -> Result<(), CoreError> {
@@ -352,7 +409,7 @@ fn write_approval_decision_in(dir: &Path, id: &str, approved: bool) -> Result<()
             "approval request id contains invalid characters".to_owned(),
         ));
     }
-    ensure_private_dir(dir)?;
+    ensure_own_dir(dir)?;
     let Some(bytes) = read_bounded(&request_path(dir, id), MAX_APPROVAL_BYTES)? else {
         return Err(CoreError::Store(format!(
             "approval request `{id}` is no longer pending"
@@ -377,14 +434,15 @@ fn write_approval_decision_in(dir: &Path, id: &str, approved: bool) -> Result<()
 
 /// Records the user's decision for a pending approval request.
 pub fn write_approval_decision(id: &str, approved: bool) -> Result<(), CoreError> {
-    write_approval_decision_in(&approval_dir()?, id, approved)
+    write_approval_decision_in(&private_approval_dir()?, id, approved)
 }
 
 fn read_approval_decision_in(dir: &Path, id: &str) -> Result<Option<ApprovalDecision>, CoreError> {
     if !is_safe_id(id) {
         return Ok(None);
     }
-    let Some(bytes) = read_bounded(&response_path(dir, id), MAX_APPROVAL_BYTES)? else {
+    ensure_own_dir(dir)?;
+    let Some(bytes) = read_decision_file(&response_path(dir, id))? else {
         return Ok(None);
     };
     serde_json::from_slice(&bytes)
@@ -394,7 +452,7 @@ fn read_approval_decision_in(dir: &Path, id: &str) -> Result<Option<ApprovalDeci
 
 /// Reads a decision file for `id`, if the app has answered it.
 pub fn read_approval_decision(id: &str) -> Result<Option<ApprovalDecision>, CoreError> {
-    read_approval_decision_in(&approval_dir()?, id)
+    read_approval_decision_in(&private_approval_dir()?, id)
 }
 
 fn remove_approval_files_in(dir: &Path, id: &str) {
@@ -406,7 +464,7 @@ fn remove_approval_files_in(dir: &Path, id: &str) {
 
 /// Removes request and response files for one approval.
 pub fn remove_approval_files(id: &str) {
-    if let Ok(dir) = approval_dir() {
+    if let Ok(dir) = private_approval_dir() {
         remove_approval_files_in(&dir, id);
     }
 }
@@ -504,7 +562,7 @@ fn pending_approvals_in(dir: &Path, now: i64) -> Result<Vec<ApprovalRequest>, Co
 
 /// Lists unexpired, unanswered approval requests ordered by creation time.
 pub fn pending_approvals(now: i64) -> Result<Vec<ApprovalRequest>, CoreError> {
-    pending_approvals_in(&approval_dir()?, now)
+    pending_approvals_in(&private_approval_dir()?, now)
 }
 
 fn lock_file_with_deadline(lock: &fs::File, path: &Path) -> Result<(), CoreError> {
@@ -571,6 +629,7 @@ fn append_activity_in(path: &Path, entry: &ActivityEntry) -> Result<(), CoreErro
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        refuse_link(path)?;
         let mut file = options
             .open(path)
             .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
@@ -919,6 +978,23 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&path.with_extension("lock")), 0o600);
         assert!(ensure_private_dir(&root.path().join("config/mcp-activity.jsonl")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_approval_paths_are_refused() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let real = root.path().join("real");
+        fs::create_dir(&real).expect("dir");
+        let dir = root.path().join("approvals");
+        std::os::unix::fs::symlink(&real, &dir).expect("link");
+        assert!(read_approval_decision_in(&dir, "a").is_err());
+        assert!(write_approval_decision_in(&dir, "a", true).is_err());
+
+        let target = root.path().join("forged");
+        fs::write(&target, r#"{"approved":true,"decided_at":0}"#).expect("write");
+        std::os::unix::fs::symlink(&target, response_path(&real, "a")).expect("link");
+        assert!(read_approval_decision_in(&real, "a").is_err());
     }
 
     #[test]
