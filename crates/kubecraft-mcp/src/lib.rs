@@ -57,7 +57,6 @@ const MAX_METRICS_SAMPLES: usize = 500;
 const MAX_NAMESPACE_LIST_PAGES: usize = 100;
 const MAX_APPROVAL_DIFF_BYTES: usize = 6000;
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
-const MAX_MANIFEST_DEPTH: usize = 32;
 const MAX_EXEC_ARGS: usize = 64;
 const MAX_EXEC_ARG_BYTES: usize = 512;
 const MAX_EXEC_COMMAND_BYTES: usize = 2048;
@@ -456,79 +455,7 @@ fn validate_manifest_limits(manifest: &str) -> Result<(), McpToolError> {
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes").into());
     }
-    if manifest_nesting_exceeds(manifest, MAX_MANIFEST_DEPTH) {
-        return Err(format!("manifest nesting exceeds {MAX_MANIFEST_DEPTH} levels").into());
-    }
     Ok(())
-}
-
-fn manifest_nesting_exceeds(text: &str, limit: usize) -> bool {
-    let mut bracket_depth = 0usize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for line in text.lines() {
-        let leading = line.len() - line.trim_start_matches(' ').len();
-        if leading > limit * 4 {
-            return true;
-        }
-        for ch in line.chars() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if in_double {
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
-                continue;
-            }
-            if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '{' | '[' => {
-                    bracket_depth += 1;
-                    if bracket_depth > limit {
-                        return true;
-                    }
-                }
-                '}' | ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-fn value_nesting_exceeds(value: &Value, limit: usize) -> bool {
-    let mut stack = vec![(value, 1usize)];
-    while let Some((current, depth)) = stack.pop() {
-        if depth > limit {
-            return true;
-        }
-        match current {
-            Value::Object(map) => {
-                for child in map.values() {
-                    stack.push((child, depth + 1));
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    stack.push((child, depth + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn validate_command(command: &[String]) -> Result<(), McpToolError> {
@@ -1364,9 +1291,6 @@ impl KubecraftMcp {
         if !manifest.is_object() {
             return Err("the resource manifest must be a YAML/JSON object".into());
         }
-        if value_nesting_exceeds(&manifest, MAX_MANIFEST_DEPTH) {
-            return Err(format!("manifest nesting exceeds {MAX_MANIFEST_DEPTH} levels").into());
-        }
         if let Some(kind) = manifest.get("kind").and_then(Value::as_str)
             && kind != def.kind
         {
@@ -1556,6 +1480,12 @@ impl KubecraftMcp {
                 )
             })?;
         let approved_state = resource_state(&existing);
+        if approved_state.uid.is_none() || approved_state.resource_version.is_none() {
+            // Without both, Kubernetes could not refuse deleting a recreated object.
+            return Err(
+                "the resource has no UID or resourceVersion; cannot safely delete it".into(),
+            );
+        }
         self.request_approval(
             identity,
             ApprovalPrompt {
@@ -2073,6 +2003,7 @@ impl KubecraftMcp {
         let forwards_cleanup = Arc::clone(&self.forwards);
         let task_id = id.clone();
         let monitor = tokio::spawn(stop_revoked_port_forward(
+            self.clone(),
             identity.clone(),
             params.context.clone(),
             params.namespace.clone(),
@@ -2250,8 +2181,10 @@ fn port_forward_still_allowed(
 }
 
 /// Stops an open port-forward once its access is revoked or expires. An unreadable policy
-/// also stops it, like every other tool call.
+/// also stops it, as does a kubeconfig context that is gone or points to another server,
+/// like every other tool call.
 async fn stop_revoked_port_forward(
+    mcp: KubecraftMcp,
     client: ClientIdentity,
     context: String,
     namespace: String,
@@ -2260,16 +2193,21 @@ async fn stop_revoked_port_forward(
 ) {
     loop {
         tokio::time::sleep(PORT_FORWARD_POLICY_INTERVAL).await;
-        let allowed = read_policy().await.is_ok_and(|policy| {
-            port_forward_still_allowed(
-                &policy,
-                &client.name,
-                &context,
-                &namespace,
-                server.as_deref(),
-                now_unix(),
-            )
-        });
+        let bound = mcp
+            .resolve_context(&context)
+            .await
+            .is_ok_and(|found| found.info.server == server);
+        let allowed = bound
+            && read_policy().await.is_ok_and(|policy| {
+                port_forward_still_allowed(
+                    &policy,
+                    &client.name,
+                    &context,
+                    &namespace,
+                    server.as_deref(),
+                    now_unix(),
+                )
+            });
         if !allowed {
             eprintln!(
                 "kubecraft mcp: stopping a port-forward in `{context}/{namespace}`: access was revoked or expired"
@@ -3011,17 +2949,6 @@ mod tests {
     fn manifest_and_command_limits_reject_oversized_or_deep_inputs() {
         assert!(validate_manifest_limits("kind: Deployment").is_ok());
         assert!(validate_manifest_limits(&"x".repeat(MAX_MANIFEST_BYTES + 1)).is_err());
-        let mut deep = String::new();
-        for _ in 0..=MAX_MANIFEST_DEPTH {
-            deep.push('[');
-        }
-        deep.push('0');
-        for _ in 0..=MAX_MANIFEST_DEPTH {
-            deep.push(']');
-        }
-        assert!(validate_manifest_limits(&deep).is_err());
-        let deep_value: Value = serde_json::from_str(&deep).expect("deep JSON");
-        assert!(value_nesting_exceeds(&deep_value, MAX_MANIFEST_DEPTH));
         assert!(validate_command(&["kubectl".to_owned(), "get".to_owned()]).is_ok());
         assert!(validate_command(&[]).is_err());
         assert!(validate_command(&vec!["x".to_owned(); MAX_EXEC_ARGS + 1]).is_err());
@@ -3166,7 +3093,12 @@ mod tests {
     fn secret_diff_preview_marks_key_changes_without_values() {
         let old = json!({
             "kind": "Secret",
-            "metadata": {"name": "db"},
+            "metadata": {
+                "name": "db",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"rotate\":\"b2xk\"}}"
+                }
+            },
             "data": {
                 "keep": "a2VlcA==",
                 "rotate": "b2xk",

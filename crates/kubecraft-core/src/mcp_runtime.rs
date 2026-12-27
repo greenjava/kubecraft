@@ -235,20 +235,9 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     result
 }
 
+/// Moves a complete file into place without replacing an existing one. Rename alone would
+/// replace it, so every writer serializes the check and the rename between processes.
 fn publish_new(temp: &Path, path: &Path) -> Result<(), CoreError> {
-    let store_error =
-        |error: std::io::Error| CoreError::Store(format!("{}: {error}", path.display()));
-    match fs::hard_link(temp, path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(store_error(error)),
-        // Some filesystems do not support hard links.
-        Err(_) => publish_new_locked(temp, path),
-    }
-}
-
-/// Publishes without hard links. Rename would replace an existing file, so the check and
-/// the rename are serialized between processes.
-fn publish_new_locked(temp: &Path, path: &Path) -> Result<(), CoreError> {
     let _lock = acquire_lock(&path.with_file_name(PUBLISH_LOCK_FILE))?;
     if path.exists() {
         return Err(CoreError::Store(format!(
@@ -257,6 +246,22 @@ fn publish_new_locked(temp: &Path, path: &Path) -> Result<(), CoreError> {
         )));
     }
     fs::rename(temp, path).map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
+}
+
+/// Writes a user-chosen export file, readable by its owner only on Unix.
+pub fn write_private_export(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let store_error =
+        |error: std::io::Error| CoreError::Store(format!("{}: {error}", path.display()));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(store_error)?;
+    restrict_to_owner(path, 0o600)?;
+    file.write_all(bytes).map_err(store_error)
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -463,11 +468,10 @@ fn pending_approvals_in(dir: &Path, now: i64) -> Result<Vec<ApprovalRequest>, Co
         if response_exists {
             continue;
         }
-        if requests.len() < MAX_PENDING_APPROVALS {
-            requests.push(request);
-        }
+        requests.push(request);
     }
     requests.sort_by_key(|request| (request.created_at, request.id.clone()));
+    requests.truncate(MAX_PENDING_APPROVALS);
     Ok(requests)
 }
 
@@ -715,20 +719,77 @@ mod tests {
         write_new_private(&path, b"first").expect("write");
         assert!(write_new_private(&path, b"second").is_err());
         assert_eq!(fs::read(&path).expect("read"), b"first\n");
-        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+        let leftovers = fs::read_dir(dir.path())
+            .expect("dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(TEMP_SUFFIX))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]
-    fn publishing_without_hard_links_keeps_the_first_file() {
+    fn concurrent_decisions_keep_exactly_one_winner() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("a.response.json");
-        for (name, text) in [("one", "first"), ("two", "second")] {
-            let temp = dir.path().join(name);
-            fs::write(&temp, text).expect("temp");
-            let published = publish_new_locked(&temp, &path);
-            assert_eq!(published.is_ok(), name == "one");
+        let winners: Vec<String> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|index| {
+                    let path = &path;
+                    scope.spawn(move || {
+                        let text = index.to_string();
+                        write_new_private(path, text.as_bytes())
+                            .is_ok()
+                            .then_some(text)
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .filter_map(|writer| writer.join().expect("writer"))
+                .collect()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read").trim(),
+            winners[0].as_str()
+        );
+    }
+
+    #[test]
+    fn the_oldest_requests_are_listed_when_the_queue_is_full() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = now_unix();
+        for index in 0..MAX_PENDING_APPROVALS + 4 {
+            let request = serde_json::json!({
+                "id": format!("r{index}"),
+                "created_at": now - index as i64,
+                "expires_at": now + 60,
+                "client": "Cursor",
+                "context": "prod",
+                "tool": "delete_resource",
+                "action": "delete"
+            });
+            let path = request_path(dir.path(), &format!("r{index}"));
+            fs::write(path, request.to_string()).expect("write");
         }
-        assert_eq!(fs::read(&path).expect("read"), b"first");
+        let pending = pending_approvals_in(dir.path(), now).expect("pending");
+        assert_eq!(pending.len(), MAX_PENDING_APPROVALS);
+        assert_eq!(pending[0].created_at, now - 19);
+        assert_eq!(pending[15].created_at, now - 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_are_private_and_replace_the_previous_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("export.json");
+        fs::write(&path, "a longer previous export").expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        write_private_export(&path, b"[]").expect("export");
+        assert_eq!(fs::read(&path).expect("read"), b"[]");
+        let mode = fs::metadata(&path).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

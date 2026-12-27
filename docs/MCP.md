@@ -52,8 +52,8 @@ Access is **denied by default**. The MCP page has three tabs:
     `Confirm modifications` on, turn exec and port-forward off and remove any write expiry. Any manual edit switches the displayed profile to
     `Custom`.
   - write safeguards: `Confirm modifications` (interactive approval for `apply_resource`
-    and `scale_resource`; deletions and Secret writes are always approved), `Allow exec and
-    port-forward` (only in namespaces with `modify` or `full`, always approved), and
+    and `scale_resource`; deletions and Secret writes are always approved), `Allow exec`
+    and `Allow port-forward` (only in namespaces with `modify` or `full`, always approved), and
     `Expire after 1 hour` (write levels downgrade to `read-only` at the absolute deadline;
     blocked rules stay blocked; the server enforces expiry even when the app is closed).
   - data and scope: pod logs flag, read-only access to cluster-scoped resources (nodes,
@@ -184,7 +184,7 @@ the resolved context before access.
   client/version, context, namespace/resource/name, outcome (`allowed`, `denied`, `failed`)
   and a bounded reason. It rotates to `mcp-activity.old.jsonl` above 2 MiB and stores only
   metadata, never resource values or tool results. The Activity tab supports filters,
-  JSON/CSV export and clearing the journal; exported CSV fields starting with `=`, `+`, `-`
+  JSON/CSV export (owner-only files on Unix) and clearing the journal; exported CSV fields starting with `=`, `+`, `-`
   or `@` are prefixed with `'` to neutralize spreadsheet formulas.
 
 ## Tools
@@ -205,8 +205,8 @@ client names.
 | `apply_resource` | `context`, `resource`, `namespace`, `name`, `manifest` (JSON/YAML object) | Creates or replaces one namespaced built-in resource. Requires `modify` or `full`; approval is requested when `confirm_writes` is on, and Secret writes always require approval. Metadata name/namespace and kind/apiVersion are enforced to the requested target; server-owned metadata and create status are stripped, and Secret values are redacted in the returned object while approval previews mark changed/added/removed secret keys without values. Errors if the resource or manifest kind mismatches. |
 | `scale_resource` | `context`, `resource`, `namespace`, `name`, `replicas` | Scales a Deployment, StatefulSet, ReplicaSet or ReplicationController via a merge patch on `spec.replicas` (carrying approved `metadata.uid`/`metadata.resourceVersion` preconditions so concurrent changes fail). Requires `modify` or `full`; approval when `confirm_writes` is on. |
 | `delete_resource` | `context`, `resource`, `namespace`, `name` | Deletes one namespaced resource. Requires `full` and always asks for interactive approval. |
-| `exec_pod` | `context`, `namespace`, `pod`, optional `container`, `command` array | Runs one non-interactive command to completion (20 s overall timeout including client construction, 512 KiB stdout / 64 KiB stderr caps). Requires `allow_exec`, a namespace level of at least `modify`, and interactive approval on every call; the pod UID is captured before approval and re-verified after it. |
-| `port_forward` | `context`, `namespace`, `target_kind` (`pod`/`service`), `name`, `remote_port`, optional `local_port` | Opens a loopback-only (`127.0.0.1`) port-forward while the stdio server process runs and returns `{id, local_port, resolved_pod, pod_port}`. Requires `allow_port_forward`, a namespace level of at least `modify`, and interactive approval on every call; approval shows the resolved pod/pod port and requested local port, and target/service and resolved pod UIDs are re-verified after approval. At most 16 active forwards; the policy is re-checked every 5 seconds, so a forward stops when its access expires or is revoked, its client is blocked or the policy cannot be read; dead forwards are removed from the registry when their task ends, and all forwards stop when the MCP server process exits. |
+| `exec_pod` | `context`, `namespace`, `pod`, optional `container`, `command` array | Runs one non-interactive command to completion (20 s timeout for the command itself; connecting and waiting for approval are not included, 512 KiB stdout / 64 KiB stderr caps). Requires `allow_exec`, a namespace level of at least `modify`, and interactive approval on every call; the pod UID is captured before approval and re-verified after it. |
+| `port_forward` | `context`, `namespace`, `target_kind` (`pod`/`service`), `name`, `remote_port`, optional `local_port` | Opens a loopback-only (`127.0.0.1`) port-forward while the stdio server process runs and returns `{id, local_port, resolved_pod, pod_port}`. Requires `allow_port_forward`, a namespace level of at least `modify`, and interactive approval on every call; approval shows the resolved pod/pod port and requested local port, and target/service and resolved pod UIDs are re-verified after approval. At most 16 active forwards; the policy and the kubeconfig context are re-checked every 5 seconds, so a forward stops when its access expires or is revoked, its client is blocked, the context is removed or points to another server, or either file cannot be read; dead forwards are removed from the registry when their task ends, and all forwards stop when the MCP server process exits. |
 | `stop_port_forward` | `id` | Stops a forward opened by the same declared client name. |
 
 Supported resource kinds are the built-in `ResourceDef` table used by the sidebar (pods,
@@ -259,7 +259,8 @@ through MCP even for `full` contexts.
 The Clients tab runs a local probe: it starts the current Kubecraft executable with
 `mcp --stdio` (and `--kubeconfig` when configured), sends an MCP `initialize` request and
 checks the server handshake in 5 seconds; it reads and validates `mcp.json`; and for the
-selected cluster context it builds the client, verifies the server binding and queries the
+selected cluster context it checks that an enabled policy is still bound to the context's
+server, builds the client and queries the
 API server `/version` endpoint with bounded timeouts. Diagnostics report status per probe
 and can be rerun; they do not modify the policy.
 

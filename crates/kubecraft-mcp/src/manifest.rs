@@ -1,7 +1,8 @@
 //! Bounded parsing of client-supplied YAML/JSON manifests.
 //!
 //! YAML aliases can expand a small document into a very large value, so the size of the
-//! result is limited while it is being built rather than after parsing.
+//! result is limited while it is being built rather than after parsing. The same applies to
+//! nesting, which only the parser can measure reliably (quotes, comments, block scalars).
 
 use std::cell::Cell;
 use std::fmt;
@@ -9,6 +10,8 @@ use std::fmt;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+/// Maximum nesting of lists and mappings, counting the document itself as one level.
+const MAX_DEPTH: usize = 32;
 /// Maximum number of scalars, lists and mappings in a parsed manifest.
 const MAX_NODES: usize = 50_000;
 /// Maximum total size of the strings and keys in a parsed manifest.
@@ -20,9 +23,12 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
         nodes: Cell::new(MAX_NODES),
         bytes: Cell::new(MAX_STRING_BYTES),
     };
-    BoundedValue(&budget)
-        .deserialize(serde_yaml::Deserializer::from_str(text))
-        .map_err(|error| error.to_string())
+    BoundedValue {
+        budget: &budget,
+        depth: 1,
+    }
+    .deserialize(serde_yaml::Deserializer::from_str(text))
+    .map_err(|error| error.to_string())
 }
 
 struct Budget {
@@ -50,13 +56,30 @@ fn take<E: Error>(remaining: &Cell<usize>, count: usize, message: &str) -> Resul
 }
 
 #[derive(Clone, Copy)]
-struct BoundedValue<'a>(&'a Budget);
+struct BoundedValue<'a> {
+    budget: &'a Budget,
+    depth: usize,
+}
+
+impl BoundedValue<'_> {
+    fn child(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+}
 
 impl<'de> DeserializeSeed<'de> for BoundedValue<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        self.0.take_node()?;
+        if self.depth > MAX_DEPTH {
+            return Err(D::Error::custom(format!(
+                "manifest nesting exceeds {MAX_DEPTH} levels"
+            )));
+        }
+        self.budget.take_node()?;
         deserializer.deserialize_any(self)
     }
 }
@@ -81,11 +104,13 @@ impl<'de> Visitor<'de> for BoundedValue<'_> {
     }
 
     fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
-        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("manifest numbers must be finite"))
     }
 
     fn visit_str<E: Error>(self, value: &str) -> Result<Value, E> {
-        self.0.take_bytes(value.len())?;
+        self.budget.take_bytes(value.len())?;
         Ok(Value::String(value.to_owned()))
     }
 
@@ -103,7 +128,7 @@ impl<'de> Visitor<'de> for BoundedValue<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(item) = access.next_element_seed(self)? {
+        while let Some(item) = access.next_element_seed(self.child())? {
             items.push(item);
         }
         Ok(Value::Array(items))
@@ -112,8 +137,8 @@ impl<'de> Visitor<'de> for BoundedValue<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
         let mut map = Map::new();
         while let Some(key) = access.next_key::<String>()? {
-            self.0.take_bytes(key.len())?;
-            map.insert(key, access.next_value_seed(self)?);
+            self.budget.take_bytes(key.len())?;
+            map.insert(key, access.next_value_seed(self.child())?);
         }
         Ok(Value::Object(map))
     }
@@ -133,6 +158,28 @@ mod tests {
             serde_json::json!({"spec": {"replicas": 3}})
         );
         assert!(parse("a: [").is_err());
+    }
+
+    #[test]
+    fn nesting_is_measured_on_the_document_structure() {
+        let nested = |levels: usize| format!("{}0{}", "[".repeat(levels), "]".repeat(levels));
+        assert!(parse(&nested(MAX_DEPTH - 1)).is_ok());
+        // An apostrophe in a comment or plain scalar does not hide the nesting after it.
+        for prefix in ["# don't\n", "note: don't\nvalue: "] {
+            let error = parse(&format!("{prefix}{}", nested(MAX_DEPTH + 1))).expect_err("deep");
+            assert!(error.contains("nesting exceeds"), "{error}");
+        }
+        assert!(parse(&"[".repeat(128 * 1024)).is_err());
+        // Brackets inside text are data, not nesting.
+        let block = format!("data:\n  config.json: |\n    {}\n", nested(64));
+        assert!(parse(&block).is_ok());
+    }
+
+    #[test]
+    fn non_finite_numbers_are_rejected() {
+        for number in [".nan", ".inf", "-.inf"] {
+            assert!(parse(&format!("value: {number}")).is_err());
+        }
     }
 
     #[test]

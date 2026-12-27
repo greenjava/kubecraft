@@ -730,6 +730,7 @@ enum McpWorkerCommand {
     },
     Reload,
     RunDiagnostics {
+        request: u64,
         main_kubeconfig: Option<PathBuf>,
         context: Option<String>,
     },
@@ -897,7 +898,10 @@ enum WorkerEvent {
         activity: Vec<ActivityEntry>,
         error: Option<String>,
     },
-    McpDiagnostics(Result<DiagnosticReport, String>),
+    McpDiagnostics {
+        request: u64,
+        result: Result<DiagnosticReport, String>,
+    },
     McpApprovalDecided {
         id: String,
         result: Result<(), String>,
@@ -908,6 +912,7 @@ enum WorkerEvent {
         result: Result<(), String>,
     },
     McpNamespacesLoaded {
+        generation: u64,
         context: String,
         result: Result<Vec<String>, String>,
     },
@@ -1965,6 +1970,10 @@ pub struct KubecraftApp {
     mcp_export_status: Option<String>,
     mcp_diagnostics: Option<Result<DiagnosticReport, String>>,
     mcp_diagnostics_running: bool,
+    /// Identifies the diagnostics run whose result is still wanted.
+    mcp_diagnostics_request: u64,
+    /// Changes when the kubeconfig inventory is reloaded; older namespace lists are stale.
+    mcp_namespaces_generation: u64,
     mcp_namespaces: BTreeMap<String, Vec<String>>,
     mcp_namespace_errors: BTreeMap<String, String>,
     mcp_namespaces_loading: HashSet<String>,
@@ -2023,14 +2032,15 @@ fn load_mcp_policy_snapshot(
 fn spawn_mcp_diagnostics(
     tx: Sender<WorkerEvent>,
     repaint: egui::Context,
+    request: u64,
     main_kubeconfig: Option<PathBuf>,
     context: Option<String>,
 ) {
     let _ = std::thread::Builder::new()
         .name("mcp-diagnostics".to_owned())
         .spawn(move || {
-            let report = run_mcp_diagnostics(main_kubeconfig, context);
-            let _ = tx.send(WorkerEvent::McpDiagnostics(report));
+            let result = run_mcp_diagnostics(main_kubeconfig, context);
+            let _ = tx.send(WorkerEvent::McpDiagnostics { request, result });
             repaint.request_repaint();
         });
 }
@@ -2040,24 +2050,38 @@ fn run_mcp_diagnostics(
     context: Option<String>,
 ) -> Result<DiagnosticReport, String> {
     let (stdio_ok, stdio_detail) = probe_stdio_handshake(main_kubeconfig.as_deref());
-    let (policy_ok, policy_detail) = match kubecraft_core::mcp::load_policy() {
-        Ok(policy) => (
-            true,
-            format!(
-                "{}: {}",
-                t("mcp-policy-loaded"),
-                policy
-                    .contexts
-                    .values()
-                    .filter(|policy| policy.enabled)
-                    .count()
-            ),
-        ),
+    let policy = kubecraft_core::mcp::load_policy();
+    let (policy_ok, policy_detail) = match &policy {
+        Ok(policy) => {
+            let enabled = policy
+                .contexts
+                .values()
+                .filter(|policy| policy.enabled)
+                .count();
+            (
+                true,
+                text_with_args("mcp-policy-loaded", &[("count", enabled.to_string())]),
+            )
+        }
         Err(error) => (false, error.to_string()),
     };
     let (cluster_ok, cluster_detail) = match context.as_deref() {
         Some(name) => {
+            let cluster_error = |error: String| {
+                text_with_args(
+                    "mcp-diagnostic-cluster-error",
+                    &[("context", name.to_owned()), ("error", error)],
+                )
+            };
             match kubecraft_core::mcp::locate_context_from(name, main_kubeconfig.as_deref()) {
+                // Every tool call would be denied, even if the cluster answers.
+                Ok(Some(found))
+                    if policy
+                        .as_ref()
+                        .is_ok_and(|policy| mcp_binding_broken(policy, name, &found.info)) =>
+                {
+                    (false, cluster_error(t("mcp-binding-mismatch")))
+                }
                 Ok(Some(found)) => match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -2074,7 +2098,7 @@ fn run_mcp_diagnostics(
                         .await;
                         let client = match connected {
                             Ok(Ok(client)) => client,
-                            Ok(Err(error)) => return (false, format!("{name}: {error}")),
+                            Ok(Err(error)) => return (false, cluster_error(error.to_string())),
                             Err(_) => {
                                 return (
                                     false,
@@ -2094,12 +2118,12 @@ fn run_mcp_diagnostics(
                             Ok(Ok(version)) => {
                                 let server = version.git_version;
                                 if server.is_empty() {
-                                    (true, format!("{name} · {}", t("mcp-diagnostic-ok")))
+                                    (true, name.to_owned())
                                 } else {
                                     (true, format!("{name} · {server}"))
                                 }
                             }
-                            Ok(Err(error)) => (false, format!("{name}: {error}")),
+                            Ok(Err(error)) => (false, cluster_error(error.to_string())),
                             Err(_) => (
                                 false,
                                 text_with_args(
@@ -2111,7 +2135,13 @@ fn run_mcp_diagnostics(
                     }),
                     Err(error) => (false, error.to_string()),
                 },
-                Ok(None) => (false, format!("{name}: {}", t("mcp-empty"))),
+                Ok(None) => (
+                    false,
+                    text_with_args(
+                        "mcp-diagnostic-context-missing",
+                        &[("context", name.to_owned())],
+                    ),
+                ),
                 Err(error) => (false, error.to_string()),
             }
         }
@@ -2125,6 +2155,39 @@ fn run_mcp_diagnostics(
         cluster_ok,
         cluster_detail,
     })
+}
+
+/// Whether an enabled policy entry is bound to another server than the resolved context.
+fn mcp_binding_broken(policy: &McpPolicy, name: &str, info: &ContextInfo) -> bool {
+    let entry = policy.policy_for(name);
+    entry.enabled && !entry.server_matches(info.server.as_deref())
+}
+
+/// Interprets the answer to `initialize`; only a complete result counts as a handshake.
+fn initialize_outcome(answer: &serde_json::Value) -> (bool, String) {
+    if let Some(error) = answer.get("error") {
+        return (
+            false,
+            text_with_args(
+                "mcp-diagnostic-initialize-error",
+                &[("error", error.to_string())],
+            ),
+        );
+    }
+    let field = |pointer: &str| {
+        answer
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    match (
+        field("/result/protocolVersion"),
+        field("/result/serverInfo/name"),
+        field("/result/serverInfo/version"),
+    ) {
+        (Some(_), Some(name), Some(version)) => (true, format!("{name} {version}")),
+        _ => (false, t("mcp-diagnostic-invalid-answer")),
+    }
 }
 
 fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
@@ -2201,30 +2264,7 @@ fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
                     && value.get("id").and_then(serde_json::Value::as_i64) == Some(1)
                 {
-                    if let Some(server) = value.pointer("/result/serverInfo") {
-                        let name = server
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("kubecraft");
-                        let version = server
-                            .get("version")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("?");
-                        outcome = (
-                            true,
-                            format!("{name} {version} · {}", t("mcp-diagnostic-ok")),
-                        );
-                    } else if value.get("error").is_some() {
-                        outcome = (
-                            false,
-                            text_with_args(
-                                "mcp-diagnostic-initialize-error",
-                                &[("error", value["error"].to_string())],
-                            ),
-                        );
-                    } else {
-                        outcome = (true, t("mcp-diagnostic-ok"));
-                    }
+                    outcome = initialize_outcome(&value);
                     break;
                 }
             }
@@ -2340,11 +2380,13 @@ impl KubecraftApp {
                                         }
                                         McpWorkerCommand::Reload => reload_after = true,
                                         McpWorkerCommand::RunDiagnostics {
+                                            request,
                                             main_kubeconfig,
                                             context,
                                         } => spawn_mcp_diagnostics(
                                             tx_events.clone(),
                                             repaint.clone(),
+                                            request,
                                             main_kubeconfig,
                                             context,
                                         ),
@@ -2375,12 +2417,14 @@ impl KubecraftApp {
                                 }
                             }
                             Some(McpWorkerCommand::RunDiagnostics {
+                                request,
                                 main_kubeconfig,
                                 context,
                             }) => {
                                 spawn_mcp_diagnostics(
                                     tx_events.clone(),
                                     repaint.clone(),
+                                    request,
                                     main_kubeconfig,
                                     context,
                                 );
@@ -2611,6 +2655,8 @@ impl KubecraftApp {
             mcp_export_status: None,
             mcp_diagnostics: None,
             mcp_diagnostics_running: false,
+            mcp_diagnostics_request: 0,
+            mcp_namespaces_generation: 0,
             mcp_namespaces: BTreeMap::new(),
             mcp_namespace_errors: BTreeMap::new(),
             mcp_namespaces_loading: HashSet::new(),
@@ -2820,7 +2866,25 @@ impl KubecraftApp {
             })
     }
 
+    /// Drops diagnostics that describe another context or kubeconfig, including a run in
+    /// progress.
+    fn invalidate_mcp_diagnostics(&mut self) {
+        self.mcp_diagnostics_request = self.mcp_diagnostics_request.wrapping_add(1);
+        self.mcp_diagnostics_running = false;
+        self.mcp_diagnostics = None;
+    }
+
+    /// Drops everything the MCP page learned from the previous kubeconfig inventory.
+    fn invalidate_mcp_cluster_data(&mut self) {
+        self.mcp_namespaces_generation = self.mcp_namespaces_generation.wrapping_add(1);
+        self.mcp_namespaces.clear();
+        self.mcp_namespace_errors.clear();
+        self.mcp_namespaces_loading.clear();
+        self.invalidate_mcp_diagnostics();
+    }
+
     fn reload_inventory(&mut self) {
+        self.invalidate_mcp_cluster_data();
         let mut contexts = Vec::new();
         let mut errors = Vec::new();
 
@@ -3023,6 +3087,7 @@ impl KubecraftApp {
                 .insert(context, t("mcp-namespaces-runtime-unavailable"));
             return;
         };
+        let generation = self.mcp_namespaces_generation;
         self.mcp_namespaces_loading.insert(context.clone());
         self.mcp_namespace_errors.remove(&context);
         let source = entry.source.clone();
@@ -3046,7 +3111,11 @@ impl KubecraftApp {
                     namespaces
                 })
                 .map_err(|error| error.to_string());
-            let _ = tx.send(WorkerEvent::McpNamespacesLoaded { context, result });
+            let _ = tx.send(WorkerEvent::McpNamespacesLoaded {
+                generation,
+                context,
+                result,
+            });
             repaint.request_repaint();
         });
     }
@@ -3250,6 +3319,7 @@ impl KubecraftApp {
         };
         if tx
             .send(McpWorkerCommand::RunDiagnostics {
+                request: self.mcp_diagnostics_request,
                 main_kubeconfig,
                 context,
             })
@@ -3801,11 +3871,20 @@ impl KubecraftApp {
                         Err(error) => text_with_args("mcp-export-failed", &[("error", error)]),
                     });
                 }
-                WorkerEvent::McpDiagnostics(result) => {
-                    self.mcp_diagnostics_running = false;
-                    self.mcp_diagnostics = Some(result);
+                WorkerEvent::McpDiagnostics { request, result } => {
+                    if request == self.mcp_diagnostics_request {
+                        self.mcp_diagnostics_running = false;
+                        self.mcp_diagnostics = Some(result);
+                    }
                 }
-                WorkerEvent::McpNamespacesLoaded { context, result } => {
+                WorkerEvent::McpNamespacesLoaded {
+                    generation,
+                    context,
+                    result,
+                } => {
+                    if generation != self.mcp_namespaces_generation {
+                        continue;
+                    }
                     self.mcp_namespaces_loading.remove(&context);
                     match result {
                         Ok(namespaces) => {
@@ -7736,7 +7815,10 @@ impl KubecraftApp {
                 .map(|active| active.name.clone())
                 .filter(|name| entries.iter().any(|entry| &entry.info.name == name))
                 .or_else(|| entries.first().map(|entry| entry.info.name.clone()));
-            self.mcp_selected_context = preferred;
+            if self.mcp_selected_context != preferred {
+                self.mcp_selected_context = preferred;
+                self.invalidate_mcp_diagnostics();
+            }
             self.mcp_rule_editor = None;
         }
         if entries.is_empty() {
@@ -7820,6 +7902,7 @@ impl KubecraftApp {
         });
         if let Some(name) = choose {
             self.mcp_selected_context = Some(name);
+            self.invalidate_mcp_diagnostics();
             self.mcp_rule_editor = None;
             return;
         }
@@ -8299,17 +8382,13 @@ impl KubecraftApp {
                                         .color(p.text_primary),
                                 );
                                 ui.add_space(4.0);
-                                let mut exec = draft.allow_exec && draft.allow_port_forward;
-                                if ui
-                                    .add_enabled(
-                                        controls,
-                                        egui::Checkbox::new(&mut exec, t("mcp-allow-exec")),
-                                    )
-                                    .changed()
-                                {
-                                    draft.allow_exec = exec;
-                                    draft.allow_port_forward = exec;
-                                    changed = true;
+                                for (allowed, key) in [
+                                    (&mut draft.allow_exec, "mcp-allow-exec"),
+                                    (&mut draft.allow_port_forward, "mcp-allow-port-forward"),
+                                ] {
+                                    changed |= ui
+                                        .add_enabled(controls, egui::Checkbox::new(allowed, t(key)))
+                                        .changed();
                                 }
                                 ui.label(
                                     RichText::new(t("mcp-allow-exec-help"))
@@ -11765,11 +11844,15 @@ fn write_mcp_activity_export(path: &Path, entries: &[ActivityEntry]) -> Result<(
             text.push_str(&row.join(","));
             text.push('\n');
         }
-        std::fs::write(path, text).map_err(|error| error.to_string())
+        kubecraft_core::mcp_runtime::write_private_export(path, text.as_bytes())
+            .map_err(|error| error.to_string())
     } else {
         serde_json::to_string_pretty(entries)
             .map_err(|error| error.to_string())
-            .and_then(|text| std::fs::write(path, text).map_err(|error| error.to_string()))
+            .and_then(|text| {
+                kubecraft_core::mcp_runtime::write_private_export(path, text.as_bytes())
+                    .map_err(|error| error.to_string())
+            })
     }
 }
 
@@ -15800,6 +15883,26 @@ mod tests {
             mcp_approval_summary(&split),
             "Run in pod staging/api (prod): sh -c echo hi"
         );
+    }
+
+    #[test]
+    fn only_a_complete_initialize_result_is_a_handshake() {
+        let complete = serde_json::json!({"id": 1, "result": {
+            "protocolVersion": "2025-06-18",
+            "serverInfo": {"name": "kubecraft", "version": "1.2.3"}
+        }});
+        assert_eq!(
+            initialize_outcome(&complete),
+            (true, "kubecraft 1.2.3".to_owned())
+        );
+        for incomplete in [
+            serde_json::json!({"id": 1}),
+            serde_json::json!({"id": 1, "result": {}}),
+            serde_json::json!({"id": 1, "result": {"protocolVersion": "2025-06-18"}}),
+            serde_json::json!({"id": 1, "error": {"code": -1}}),
+        ] {
+            assert!(!initialize_outcome(&incomplete).0, "{incomplete}");
+        }
     }
 
     #[test]
