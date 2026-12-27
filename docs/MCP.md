@@ -42,7 +42,7 @@ Access is **denied by default**. The MCP page has three tabs:
     - `modify`: read plus create, update, patch and scale — **not** delete;
     - `full`: `modify` plus delete.
   - exact namespace rules and `prefix-*` wildcard rules (the prefix must end with `-`
-    before `*`, so `dev*` is rejected and `dev-*` is required). The editor offers
+    before `*`, so `dev*` is rejected and `dev-*` is required). A context accepts at most 1000 rules. The editor offers
     autocompletion and a picker populated from the selected cluster's namespaces, while
     still accepting hand-written `prefix-*` patterns. The **most specific rule wins**:
     exact namespace first, then longest matching prefix, then the default rule. A new
@@ -154,7 +154,8 @@ the resolved context before access.
   overwritten or deleted. Exec and port-forward also capture and re-verify the target pod
   (and service) UID after approval, and use the verified client directly rather than
   reconnecting from the kubeconfig path. Port-forward approvals show the resolved pod, pod
-  port and requested local port; exec approvals show the target container.
+  port and requested local port; exec approvals show the target container, and `container` is required for a pod with
+  several containers.
 - Approval diffs descend into lists, so a change such as a container image is shown on its
   own line. Diffs are limited to 80 lines and 6000 bytes and end with an explicit marker
   when lines are hidden; a single long value is shortened with `…`.
@@ -162,7 +163,7 @@ the resolved context before access.
   kind and apiVersion forced to the requested target.
 - Approval files are published atomically and never replaced, so neither process can read a
   partial request and the first decision wins. A decision made after the 60-second deadline
-  is refused, and one server process waits for at most 16 approvals at a time. On Unix, approvals and journal writes fail
+  is refused, and at most 16 approvals wait at a time, across all server processes. On Unix, approvals and journal writes fail
   when their directory or files cannot be restricted to the owner.
 - Approval requests cap manifests at 128 KiB, 32 nesting levels, 50,000 values and 1 MiB of
   strings after YAML alias expansion, exec commands at 64
@@ -170,8 +171,8 @@ the resolved context before access.
   field; activity appends are serialized under a lock, write the full line atomically and
   rotate before crossing the 2 MiB cap.
 - `apply_resource` and `scale_resource` ask for approval when `confirm_writes` is enabled,
-  and Secret writes always ask for approval. A Secret whose `data` or `stringData` is not a
-  map is refused before any approval. `delete_resource` always asks; `exec_pod` and
+  and Secret writes always ask for approval. A Secret whose `data` or `stringData` is neither
+  a map nor `null` is refused before any approval. `delete_resource` always asks; `exec_pod` and
   `port_forward` always ask and additionally require their safeguard flag and a namespace
   rule of at least `modify`.
 - `write_expires_at` is an absolute Unix timestamp. After it passes, every `modify` and

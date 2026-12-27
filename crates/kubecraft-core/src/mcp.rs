@@ -24,6 +24,8 @@ use crate::store::{KubeconfigStore, config_dir};
 const FILE_NAME: &str = "mcp.json";
 /// Upper bound on the policy file size read from disk.
 pub const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+/// Namespace rules accepted for one context; comparing policies is quadratic in them.
+pub const MAX_NAMESPACE_RULES: usize = 1000;
 
 /// Current Unix time in seconds, saturating at zero before the epoch.
 pub fn now_unix() -> i64 {
@@ -376,6 +378,16 @@ impl ContextPolicy {
 
     /// Validates and normalizes this context policy, migrating legacy namespace lists.
     pub fn normalize(&mut self, context: &str) -> Result<(), CoreError> {
+        if self
+            .namespaces
+            .len()
+            .saturating_add(self.namespace_rules.len())
+            > MAX_NAMESPACE_RULES
+        {
+            return Err(CoreError::Store(format!(
+                "context `{context}` has more than {MAX_NAMESPACE_RULES} namespace rules"
+            )));
+        }
         if !self.namespaces.is_empty() {
             let had_entries = true;
             let mut legacy = Vec::new();
@@ -1333,6 +1345,18 @@ mod tests {
             value["metadata"]["annotations"]["example.com/owner"],
             "platform"
         );
+    }
+
+    #[test]
+    fn oversized_rule_lists_are_refused() {
+        let mut policy = context_policy(Some("https://prod:6443"));
+        policy.namespace_rules = (0..=MAX_NAMESPACE_RULES)
+            .map(|index| NamespaceRule {
+                pattern: format!("ns-{index}"),
+                mode: McpMode::ReadOnly,
+            })
+            .collect();
+        policy.normalize("prod").expect_err("too many rules");
     }
 
     #[test]

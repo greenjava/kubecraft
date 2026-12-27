@@ -2341,6 +2341,7 @@ impl KubecraftApp {
                     let mut last_activity: Vec<ActivityEntry> = Vec::new();
                     let mut last_activity_poll = Instant::now() - Duration::from_secs(2);
                     let mut activity_error: Option<String> = None;
+                    let mut clear_error: Option<String> = None;
                     let mut last_runtime_error: Option<String> = None;
                     loop {
                         let command = match mcp_save_rx.recv_timeout(Duration::from_millis(200)) {
@@ -2449,6 +2450,7 @@ impl KubecraftApp {
                         if clear_activity {
                             let result = kubecraft_core::mcp_runtime::clear_activity()
                                 .map_err(|error| error.to_string());
+                            clear_error = result.as_ref().err().cloned();
                             if result.is_ok() {
                                 // Published here, so rows appended after the clear follow
                                 // in a later snapshot instead of being dropped by the UI.
@@ -2482,7 +2484,9 @@ impl KubecraftApp {
                                 Err(error) => activity_error = Some(error.to_string()),
                             }
                         }
-                        let runtime_error = approvals_error.or_else(|| activity_error.clone());
+                        let runtime_error = approvals_error
+                            .or_else(|| activity_error.clone())
+                            .or_else(|| clear_error.clone());
                         if runtime_changed || runtime_error != last_runtime_error {
                             last_runtime_error = runtime_error.clone();
                             let _ = tx_events.send(WorkerEvent::McpRuntime {
@@ -3270,12 +3274,10 @@ impl KubecraftApp {
             {
                 update.write_expires_at = Some(now + 3600);
             }
-            // Keep the draft equal to what is submitted, so a successful save clears it.
             if update == saved {
                 self.mcp_drafts.remove(name);
                 continue;
             }
-            self.mcp_drafts.insert(name.clone(), update.clone());
             if mcp_write_access_expanded(&saved, &update, now)
                 || mcp_safeguards_weakened(&saved, &update, now)
             {
@@ -3286,6 +3288,7 @@ impl KubecraftApp {
         if updates.is_empty() {
             return;
         }
+        // Drafts take the submitted values, so a successful save clears them.
         if !write_contexts.is_empty() {
             self.mcp_apply_confirm = Some(McpApplyConfirm {
                 updates,
@@ -3293,6 +3296,7 @@ impl KubecraftApp {
                 write_contexts,
             });
         } else {
+            self.mcp_drafts.extend(updates.clone());
             self.save_mcp_policy_pending(McpPendingSave {
                 updates,
                 blocked_clients: None,
@@ -3307,6 +3311,8 @@ impl KubecraftApp {
         let Some(confirm) = self.mcp_apply_confirm.take() else {
             return;
         };
+        // Drafts stay untouched until here, so cancelling keeps their deadline.
+        self.mcp_drafts.extend(confirm.updates.clone());
         self.save_mcp_policy_pending(McpPendingSave {
             updates: confirm.updates,
             blocked_clients: confirm.blocked_clients,
@@ -8638,13 +8644,24 @@ impl KubecraftApp {
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(diff.as_str())
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.text_primary),
+                                            RichText::new(if diff.is_empty() {
+                                                t("mcp-approval-diff-unchanged")
+                                            } else {
+                                                diff.clone()
+                                            })
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.text_primary),
                                         )
                                         .wrap(),
                                     );
+                                    if request.diff_truncated {
+                                        ui.label(
+                                            RichText::new(t("mcp-approval-diff-truncated"))
+                                                .size(11.0)
+                                                .color(p.color_warning),
+                                        );
+                                    }
                                 });
                         }
                         ui.add_space(4.0);
@@ -11459,9 +11476,16 @@ fn mcp_write_access_expanded(saved: &ContextPolicy, draft: &ContextPolicy, now: 
             None => McpRegion::Exact(&rule.pattern),
         });
     }
+    let wildcards_only = |policy: &ContextPolicy| {
+        let mut wildcards = policy.clone();
+        wildcards.namespace_rules.retain(|rule| !rule.is_exact());
+        wildcards
+    };
+    let saved_wildcards = wildcards_only(saved);
+    let draft_wildcards = wildcards_only(draft);
     regions.into_iter().any(|region| {
-        let before = mcp_region_mode(saved, region, now);
-        let after = mcp_region_mode(draft, region, now);
+        let before = mcp_region_mode(saved, &saved_wildcards, region, now);
+        let after = mcp_region_mode(draft, &draft_wildcards, region, now);
         (!before.allows_modify() && after.allows_modify())
             || (!before.allows_delete() && after.allows_delete())
     })
@@ -11477,16 +11501,17 @@ enum McpRegion<'a> {
     Default,
 }
 
-fn mcp_region_mode(policy: &ContextPolicy, region: McpRegion<'_>, now: i64) -> McpMode {
+fn mcp_region_mode(
+    policy: &ContextPolicy,
+    wildcards: &ContextPolicy,
+    region: McpRegion<'_>,
+    now: i64,
+) -> McpMode {
     match region {
         McpRegion::Exact(namespace) => policy.access_for_namespace(namespace, now),
         McpRegion::Default => policy.effective_default_mode(now),
-        McpRegion::Prefix(prefix) => {
-            let mut wildcards = policy.clone();
-            wildcards.namespace_rules.retain(|rule| !rule.is_exact());
-            // The prefix itself matches exactly the wildcards that cover the whole region.
-            wildcards.access_for_namespace(prefix, now)
-        }
+        // The prefix itself matches exactly the wildcards that cover the whole region.
+        McpRegion::Prefix(prefix) => wildcards.access_for_namespace(prefix, now),
     }
 }
 
@@ -15868,6 +15893,7 @@ mod tests {
             pod_port: None,
             local_port: None,
             diff: None,
+            diff_truncated: false,
         };
         assert_eq!(
             mcp_approval_summary(&request),

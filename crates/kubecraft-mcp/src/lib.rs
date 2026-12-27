@@ -63,7 +63,6 @@ const MAX_EXEC_COMMAND_BYTES: usize = 2048;
 const MAX_AUDIT_FIELD_BYTES: usize = 160;
 const MAX_APPROVAL_DIFF_LINES: usize = 80;
 const MAX_APPROVAL_DIFF_DEPTH: usize = 12;
-const DIFF_TRUNCATION_MARKER: &str = "… diff truncated by Kubecraft";
 const PORT_FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PORT_FORWARDS: usize = 16;
 /// How often an open port-forward re-checks that the policy still allows it.
@@ -224,7 +223,14 @@ struct ApprovalPrompt<'a> {
     command: Option<Vec<String>>,
     remote_port: Option<u16>,
     details: ApprovalDetails,
-    diff: Option<String>,
+    diff: Option<ApprovalDiff>,
+}
+
+/// Changes shown to the approver; empty text means nothing visible changes.
+#[derive(Debug, PartialEq, Eq)]
+struct ApprovalDiff {
+    text: String,
+    truncated: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -381,12 +387,25 @@ fn resource_uid(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Name of the pod's container when it has exactly one, which is the one Kubernetes
-/// selects for an exec request that does not name a container.
-fn only_container_name(pod: &Value) -> Option<String> {
-    match pod.pointer("/spec/containers")?.as_array()?.as_slice() {
-        [container] => container.get("name")?.as_str().map(str::to_owned),
-        _ => None,
+/// Container an exec request runs in, so that the approver always sees it: the requested
+/// one, or the only container of the pod.
+fn exec_container(requested: Option<&str>, pod: &Value) -> Result<String, McpToolError> {
+    if let Some(name) = requested {
+        return Ok(name.to_owned());
+    }
+    let names: Vec<&str> = pod
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .map(|containers| {
+            containers
+                .iter()
+                .filter_map(|container| container.get("name")?.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    match names.as_slice() {
+        [name] => Ok((*name).to_owned()),
+        _ => Err(format!("`container` is required; the pod has: {}", names.join(", ")).into()),
     }
 }
 
@@ -655,7 +674,8 @@ impl KubecraftMcp {
             resolved_pod: prompt.details.resolved_pod,
             pod_port: prompt.details.pod_port,
             local_port: prompt.details.local_port,
-            diff: prompt.diff,
+            diff_truncated: prompt.diff.as_ref().is_some_and(|diff| diff.truncated),
+            diff: prompt.diff.map(|diff| diff.text),
         };
         let write_id = id.clone();
         tokio::task::spawn_blocking(move || write_approval_request(&request))
@@ -1679,6 +1699,10 @@ impl KubecraftMcp {
         let diff = Some(match old_replicas {
             Some(old) => format!("- replicas: {old}\n+ replicas: {}", params.replicas),
             None => format!("+ replicas: {}", params.replicas),
+        })
+        .map(|text| ApprovalDiff {
+            text,
+            truncated: false,
         });
         let mut client = client;
         let needs_approval = context_policy.confirm_writes;
@@ -1826,6 +1850,7 @@ impl KubecraftMcp {
         })?;
         let approved_uid = resource_uid(&pod)
             .ok_or_else(|| "the pod has no UID; cannot safely execute a command".to_owned())?;
+        let container = exec_container(params.container.as_deref(), &pod)?;
         self.request_approval(
             identity,
             ApprovalPrompt {
@@ -1839,10 +1864,7 @@ impl KubecraftMcp {
                 command: Some(params.command.clone()),
                 remote_port: None,
                 details: ApprovalDetails {
-                    container: params
-                        .container
-                        .clone()
-                        .or_else(|| only_container_name(&pod)),
+                    container: Some(container.clone()),
                     ..ApprovalDetails::default()
                 },
                 diff: None,
@@ -1883,7 +1905,7 @@ impl KubecraftMcp {
             client,
             &params.namespace,
             &params.pod,
-            params.container.as_deref(),
+            Some(&container),
             params.command.clone(),
         )
         .await
@@ -2668,7 +2690,7 @@ fn compact_json(value: &Value) -> String {
     }
 }
 
-fn build_diff(old: Option<&Value>, new: &Value) -> Option<String> {
+fn build_diff(old: Option<&Value>, new: &Value) -> Option<ApprovalDiff> {
     let mut lines = Vec::new();
     match old {
         None => {
@@ -2678,9 +2700,6 @@ fn build_diff(old: Option<&Value>, new: &Value) -> Option<String> {
             }
         }
         Some(old) => diff_values("", old, new, &mut lines, 0),
-    }
-    if lines.is_empty() {
-        return Some("(no visible object-level changes)".to_owned());
     }
     // One extra line is collected so the approver is told when changes are hidden.
     let mut truncated = lines.len() > MAX_APPROVAL_DIFF_LINES;
@@ -2694,11 +2713,7 @@ fn build_diff(old: Option<&Value>, new: &Value) -> Option<String> {
         }
         text.truncate(end);
     }
-    if truncated {
-        text.push('\n');
-        text.push_str(DIFF_TRUNCATION_MARKER);
-    }
-    Some(text)
+    Some(ApprovalDiff { text, truncated })
 }
 
 fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, depth: usize) {
@@ -3125,11 +3140,11 @@ mod tests {
         let new =
             json!({"metadata": {"resourceVersion": "2", "name": "api"}, "spec": {"replicas": 4}});
         let diff = build_diff(Some(&old), &new).expect("diff");
-        assert!(diff.contains("- spec.replicas: 2"));
-        assert!(diff.contains("+ spec.replicas: 4"));
-        assert!(!diff.contains("resourceVersion"));
+        assert!(diff.text.contains("- spec.replicas: 2"));
+        assert!(diff.text.contains("+ spec.replicas: 4"));
+        assert!(!diff.text.contains("resourceVersion"));
         let create = build_diff(None, &new).expect("create diff");
-        assert!(create.starts_with("+ {"));
+        assert!(create.text.starts_with("+ {"));
     }
 
     #[test]
@@ -3140,7 +3155,9 @@ mod tests {
             ]}})
         };
         assert_eq!(
-            build_diff(Some(&container("api:1")), &container("api:2")).as_deref(),
+            build_diff(Some(&container("api:1")), &container("api:2"))
+                .map(|diff| diff.text)
+                .as_deref(),
             Some("- spec.containers[0].image: \"api:1\"\n+ spec.containers[0].image: \"api:2\"")
         );
 
@@ -3150,11 +3167,11 @@ mod tests {
             Value::Object(map)
         };
         let exact = build_diff(Some(&json!({})), &keys(80)).expect("diff");
-        assert!(!exact.contains(DIFF_TRUNCATION_MARKER));
+        assert!(!exact.truncated);
         let over = build_diff(Some(&json!({})), &keys(81)).expect("diff");
-        assert!(over.ends_with(DIFF_TRUNCATION_MARKER));
+        assert!(over.truncated);
         let created = build_diff(None, &keys(200)).expect("diff");
-        assert!(created.ends_with(DIFF_TRUNCATION_MARKER));
+        assert!(created.truncated);
 
         let nested = |value: i32| (0..20).fold(json!(value), |inner, _| json!({"n": inner}));
         assert_ne!(
@@ -3172,7 +3189,9 @@ mod tests {
             })
         };
         assert_eq!(
-            build_diff(Some(&object("a")), &object("b")).as_deref(),
+            build_diff(Some(&object("a")), &object("b"))
+                .map(|diff| diff.text)
+                .as_deref(),
             Some("- data.uid: \"a\"\n+ data.uid: \"b\"")
         );
     }
@@ -3318,13 +3337,18 @@ mod tests {
     }
 
     #[test]
-    fn exec_approvals_name_the_implicit_container() {
+    fn exec_approvals_always_name_the_container() {
         let pod = |names: &[&str]| {
             let containers: Vec<Value> = names.iter().map(|name| json!({"name": name})).collect();
             json!({"spec": {"containers": containers}})
         };
-        assert_eq!(only_container_name(&pod(&["api"])).as_deref(), Some("api"));
-        assert_eq!(only_container_name(&pod(&["api", "sidecar"])), None);
+        let container = |requested, names: &[&str]| exec_container(requested, &pod(names)).ok();
+        assert_eq!(container(None, &["api"]).as_deref(), Some("api"));
+        assert_eq!(container(None, &["api", "sidecar"]), None);
+        assert_eq!(
+            container(Some("sidecar"), &["api", "sidecar"]).as_deref(),
+            Some("sidecar")
+        );
     }
 
     #[test]
@@ -3372,15 +3396,15 @@ mod tests {
         );
         assert_eq!(new_preview["data"]["add"], "<redacted; added, 4 bytes>");
         let diff = build_diff(Some(&old_preview), &new_preview).expect("diff");
-        assert!(diff.contains("previous value"));
-        assert!(diff.contains("new value"));
-        assert!(diff.contains("removed"));
-        assert!(diff.contains("added"));
-        assert!(!diff.contains("b2xk"));
-        assert!(!diff.contains("bmV3"));
+        assert!(diff.text.contains("previous value"));
+        assert!(diff.text.contains("new value"));
+        assert!(diff.text.contains("removed"));
+        assert!(diff.text.contains("added"));
+        assert!(!diff.text.contains("b2xk"));
+        assert!(!diff.text.contains("bmV3"));
         let create = build_diff(None, &new_preview).expect("create diff");
-        assert!(create.contains("added"));
-        assert!(!create.contains("bmV3"));
+        assert!(create.text.contains("added"));
+        assert!(!create.text.contains("bmV3"));
     }
 
     #[test]

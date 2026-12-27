@@ -33,6 +33,7 @@ const APPROVAL_DIR: &str = "mcp-approvals";
 const APPROVAL_PRUNE_GRACE_SECS: i64 = 3600;
 const TEMP_SUFFIX: &str = ".tmp";
 const PUBLISH_LOCK_FILE: &str = "publish.lock";
+const REQUEST_LOCK_FILE: &str = "request.lock";
 const ACTIVITY_FILE: &str = "mcp-activity.jsonl";
 const ACTIVITY_OLD_FILE: &str = "mcp-activity.old.jsonl";
 static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -88,6 +89,9 @@ pub struct ApprovalRequest {
     pub local_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// Whether `diff` leaves out changes. An empty `diff` means nothing visible changes.
+    #[serde(default)]
+    pub diff_truncated: bool,
 }
 
 /// The user's decision for one approval request.
@@ -236,9 +240,8 @@ fn write_new_private(path: &Path, text: &str, not_after: Option<i64>) -> Result<
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(format!(".{}{TEMP_SUFFIX}", new_approval_id()));
-    PathBuf::from(temp)
+    // Independent of the destination name, which may already be near the length limit.
+    path.with_file_name(format!(".{}{TEMP_SUFFIX}", new_approval_id()))
 }
 
 /// Moves a complete file into place without replacing an existing one. Rename alone would
@@ -325,6 +328,14 @@ fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<()
     if text.len() as u64 + 1 > MAX_APPROVAL_BYTES {
         return Err(CoreError::Store(format!(
             "approval request exceeds {MAX_APPROVAL_BYTES} bytes"
+        )));
+    }
+    // Every MCP client runs its own server process, so the cap is shared through the
+    // directory: a request the app would not list must not wait unseen.
+    let _lock = acquire_lock(&dir.join(REQUEST_LOCK_FILE))?;
+    if pending_approvals_in(dir, now_unix())?.len() >= MAX_PENDING_APPROVALS {
+        return Err(CoreError::Store(format!(
+            "{MAX_PENDING_APPROVALS} requests are already waiting for approval; answer them on the Activity tab of Kubecraft first"
         )));
     }
     write_new_private(&request_path(dir, &request.id), &text, None)
@@ -669,7 +680,8 @@ fn clear_journal_in(path: &Path) -> Result<(), CoreError> {
         return Ok(());
     }
     let _lock = acquire_lock(&path.with_extension("lock"))?;
-    for candidate in [path.to_owned(), old] {
+    // Rotated file first: a failure there leaves the journal whole.
+    for candidate in [old, path.to_owned()] {
         match fs::remove_file(&candidate) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -770,6 +782,31 @@ mod tests {
             fs::read_to_string(&path).expect("read").trim(),
             winners[0].as_str()
         );
+    }
+
+    #[test]
+    fn requests_beyond_the_shared_cap_are_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = now_unix();
+        let request = |index: usize| -> ApprovalRequest {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("r{index}"),
+                "created_at": now,
+                "expires_at": now + 60,
+                "client": "Cursor",
+                "context": "prod",
+                "tool": "delete_resource",
+                "action": "delete"
+            }))
+            .expect("request")
+        };
+        for index in 0..MAX_PENDING_APPROVALS {
+            write_approval_request_in(dir.path(), &request(index)).expect("write");
+        }
+        let extra = request(MAX_PENDING_APPROVALS);
+        write_approval_request_in(dir.path(), &extra).expect_err("queue is full");
+        write_approval_decision_in(dir.path(), "r0", false).expect("decide");
+        write_approval_request_in(dir.path(), &extra).expect("a slot is free again");
     }
 
     #[test]
@@ -912,6 +949,7 @@ mod tests {
             pod_port: None,
             local_port: None,
             diff: None,
+            diff_truncated: false,
         };
         write_approval_request_in(dir.path(), &request).expect("write");
         let pending = pending_approvals_in(dir.path(), now).expect("pending");
@@ -962,6 +1000,7 @@ mod tests {
             pod_port: None,
             local_port: None,
             diff: None,
+            diff_truncated: false,
         };
         write_approval_request_in(dir.path(), &request).expect("write");
         assert!(
@@ -1030,6 +1069,7 @@ mod tests {
             pod_port: None,
             local_port: None,
             diff: None,
+            diff_truncated: false,
         };
         assert!(write_approval_request_in(dir.path(), &request).is_err());
         request.id = "ok-1".to_owned();
@@ -1068,6 +1108,7 @@ mod tests {
             pod_port: None,
             local_port: None,
             diff: None,
+            diff_truncated: false,
         };
         write_approval_request_in(dir.path(), &request).expect("write");
         assert!(write_approval_decision_in(dir.path(), "old-1", true).is_err());
@@ -1136,6 +1177,7 @@ mod tests {
             pod_port: None,
             local_port: None,
             diff: Some("x".repeat(MAX_APPROVAL_BYTES as usize)),
+            diff_truncated: false,
         };
         assert!(write_approval_request_in(dir.path(), &request).is_err());
         assert!(!request_path(dir.path(), "large-1").exists());
