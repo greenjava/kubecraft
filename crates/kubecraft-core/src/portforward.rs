@@ -315,6 +315,20 @@ pub struct ResolvedTarget {
     pub port: u16,
     /// The requested service port when the target is a Service.
     pub service_port: Option<u16>,
+    /// UID of the directly targeted Pod or Service object when resolved.
+    pub target_uid: Option<String>,
+    /// UID of the resolved backing Pod when known.
+    pub pod_uid: Option<String>,
+}
+
+impl ResolvedTarget {
+    /// Drops the pod UID, so a Pod forward follows a pod recreated under the same name.
+    fn following(self) -> Self {
+        Self {
+            pod_uid: None,
+            ..self
+        }
+    }
 }
 
 /// Events emitted by a running local port-forward listener.
@@ -477,6 +491,29 @@ pub async fn run_port_forward(
             return;
         }
     };
+    run_port_forward_with_client(spec, client, stop, notify).await
+}
+
+/// Resolves a port-forward target to the backing pod, pod port and target UIDs.
+pub async fn resolve_port_forward_target(
+    client: &Client,
+    spec: &PortForwardSpec,
+) -> Result<ResolvedTarget, CoreError> {
+    spec.validate()?;
+    resolve_target(client, &spec.namespace, &spec.target, spec.remote_port).await
+}
+
+/// Runs a port-forward listener over an already connected (and policy-verified) client.
+pub async fn run_port_forward_with_client(
+    spec: PortForwardSpec,
+    client: Client,
+    mut stop: watch::Receiver<bool>,
+    notify: impl Fn(PortForwardEvent),
+) {
+    if let Err(error) = spec.validate() {
+        notify(PortForwardEvent::Failed(error.to_string()));
+        return;
+    }
     let resolved = match tokio::select! {
         biased;
         _ = wait_stopped(&mut stop) => return,
@@ -498,6 +535,36 @@ pub async fn run_port_forward(
             return;
         }
     };
+    run_port_forward_resolved(spec, client, resolved.following(), stop, notify).await;
+}
+
+/// Runs a port-forward listener over a verified client and an already approved target.
+///
+/// This avoids re-resolving a Service to a different pod between approval verification
+/// and the initial listener bind; later connections to a Service use the normal refresh.
+/// For a Pod target with a known UID, each connection is refused once that pod is gone or
+/// replaced under the same name.
+pub async fn run_port_forward_with_client_resolved(
+    spec: PortForwardSpec,
+    client: Client,
+    resolved: ResolvedTarget,
+    stop: watch::Receiver<bool>,
+    notify: impl Fn(PortForwardEvent),
+) {
+    if let Err(error) = spec.validate() {
+        notify(PortForwardEvent::Failed(error.to_string()));
+        return;
+    }
+    run_port_forward_resolved(spec, client, resolved, stop, notify).await;
+}
+
+async fn run_port_forward_resolved(
+    spec: PortForwardSpec,
+    client: Client,
+    resolved: ResolvedTarget,
+    mut stop: watch::Receiver<bool>,
+    notify: impl Fn(PortForwardEvent),
+) {
     let (listener, local_port) = match tokio::select! {
         biased;
         _ = wait_stopped(&mut stop) => return,
@@ -600,6 +667,15 @@ pub async fn run_port_forward(
     }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
+}
+
+fn require_same_pod(current: Option<&Pod>, approved_uid: &str) -> Result<(), CoreError> {
+    if current.and_then(|pod| pod.metadata.uid.as_deref()) == Some(approved_uid) {
+        return Ok(());
+    }
+    Err(CoreError::Invalid(
+        "the approved pod is gone or was replaced; open a new port-forward".to_owned(),
+    ))
 }
 
 async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
@@ -721,6 +797,18 @@ async fn forward_connection(
         PortForwardTarget::Pod { .. } => (resolved.pod.clone(), resolved.port),
     };
     let api: Api<Pod> = Api::namespaced(client, &spec.namespace);
+    // Only approved targets keep their UID; other forwards follow a recreated pod.
+    if let (PortForwardTarget::Pod { .. }, Some(uid)) = (&spec.target, &resolved.pod_uid) {
+        // The stream is opened by name, so this narrows but cannot close the window in
+        // which a replacement pod could take the name.
+        let current = tokio::time::timeout(STARTUP_TIMEOUT, api.get_opt(&pod))
+            .await
+            .map_err(|_| CoreError::Timeout("timed out checking the approved pod".to_owned()))?
+            .map_err(|error| {
+                map_kube_error(error, &spec.namespace, "verb \"get\" on resource \"pods\"")
+            })?;
+        require_same_pod(current.as_ref(), uid)?;
+    }
     let ports = [port];
     let mut forwarder = AbortForwarder(tokio::select! {
         biased;
@@ -803,13 +891,16 @@ async fn resolve_target(
     match target {
         PortForwardTarget::Pod { name } => {
             let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
-            api.get(name).await.map_err(|error| {
+            let pod = api.get(name).await.map_err(|error| {
                 map_kube_error(error, namespace, "verb \"get\" on resource \"pods\"")
             })?;
+            let uid = pod.metadata.uid;
             Ok(ResolvedTarget {
                 pod: name.clone(),
                 port: remote_port,
                 service_port: None,
+                target_uid: uid.clone(),
+                pod_uid: uid,
             })
         }
         PortForwardTarget::Service { name } => {
@@ -909,6 +1000,7 @@ async fn resolve_service(
     let service = services.get(name).await.map_err(|error| {
         map_kube_error(error, namespace, "verb \"get\" on resource \"services\"")
     })?;
+    let target_uid = service.metadata.uid.clone();
     let spec = service
         .spec
         .as_ref()
@@ -972,6 +1064,8 @@ async fn resolve_service(
             pod: pod_name,
             port,
             service_port: Some(remote_port),
+            target_uid: target_uid.clone(),
+            pod_uid: pod.metadata.uid.clone(),
         });
     }
     Err(CoreError::Invalid(match &port_target {
@@ -1389,5 +1483,17 @@ mod tests {
         let error = map_kube_error(error, "payments", "verb \"get\" on resource \"pods\"");
         assert!(error.to_string().contains("pod not found"));
         assert!(!error.to_string().contains("pods/portforward"));
+    }
+
+    #[test]
+    fn connections_require_the_approved_pod() {
+        let pod = |uid: &str| {
+            let mut pod = Pod::default();
+            pod.metadata.uid = Some(uid.to_owned());
+            pod
+        };
+        assert!(require_same_pod(Some(&pod("a")), "a").is_ok());
+        assert!(require_same_pod(Some(&pod("b")), "a").is_err());
+        assert!(require_same_pod(None, "a").is_err());
     }
 }

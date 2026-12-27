@@ -1,9 +1,10 @@
 //! One-shot non-interactive command execution in a pod.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
 use kube::api::{Api, AttachParams};
 use tokio::io::AsyncReadExt;
 
@@ -48,14 +49,37 @@ pub async fn exec_once(
             "exec command must not be empty".to_owned(),
         ));
     }
-    let kubeconfig_path: Option<PathBuf> = kubeconfig.map(Path::to_path_buf);
-    let context_owned = context.to_owned();
-    let run = async move {
-        let client = match kubeconfig_path {
-            Some(path) => crate::session::connect_from(&path, &context_owned).await?,
-            None => crate::session::connect(&context_owned).await?,
+    let run = async {
+        let client = match kubeconfig {
+            Some(path) => crate::session::connect_from(path, context).await?,
+            None => crate::session::connect(context).await?,
         };
-        let api: Api<Pod> = Api::namespaced(client, namespace);
+        exec_once_with_client(client, namespace, pod, container, command).await
+    };
+    tokio::time::timeout(TIMEOUT, run)
+        .await
+        .map_err(|_| CoreError::Timeout(format!("exec timed out after {}s", TIMEOUT.as_secs())))?
+}
+
+/// Runs `command` in a pod container with an already connected (and policy-verified)
+/// client and returns stdout plus stderr as text.
+pub async fn exec_once_with_client(
+    client: Client,
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+    command: Vec<String>,
+) -> Result<String, CoreError> {
+    if command.is_empty() {
+        return Err(CoreError::Invalid(
+            "exec command must not be empty".to_owned(),
+        ));
+    }
+    let namespace = namespace.to_owned();
+    let pod = pod.to_owned();
+    let container = container.map(str::to_owned);
+    let run = async move {
+        let api: Api<Pod> = Api::namespaced(client, &namespace);
         let mut params = AttachParams::default()
             .stdin(false)
             .stdout(true)
@@ -66,8 +90,8 @@ pub async fn exec_once(
         if let Some(container) = container {
             params = params.container(container);
         }
-        let mut process = api.exec(pod, command, &params).await.map_err(|error| {
-            let message = exec_error_message(&error, namespace);
+        let mut process = api.exec(&pod, command, &params).await.map_err(|error| {
+            let message = exec_error_message(&error, &namespace);
             CoreError::from_kube_with(&error, message)
         })?;
         let mut stdout = process.stdout();

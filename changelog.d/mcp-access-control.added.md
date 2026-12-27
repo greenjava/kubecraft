@@ -1,0 +1,1 @@
+Manage MCP access per cluster and namespace with Disabled, Read-only, Modify and Full rules, Observation and Debug profiles, write approvals, expiry and exec/port-forward safeguards, plus an Activity tab (approvals and local journal) and a Clients tab (snippets, blocking guardrail and diagnostics).
