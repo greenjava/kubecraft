@@ -229,7 +229,8 @@ through MCP even for `full` contexts.
 - Secret `data` and `stringData` values are **always** replaced with `<redacted>` (there is
   no policy switch to reveal them), and the `kubectl.kubernetes.io/last-applied-configuration`
   annotation is removed from returned objects of every kind because it embeds the original
-  manifest; key names, type and other annotations remain visible. Secret redaction applies
+  manifest (`apply_resource` also removes it from the manifest it sends, so it never writes
+  what the preview cannot show); key names, type and other annotations remain visible. Secret redaction applies
   to single objects, list results (including list items that omit `kind`, using the
   requested resource kind), write responses and approval previews; Secret write approvals
   always run and mark each key's value as unchanged, previous/new value, or added/removed

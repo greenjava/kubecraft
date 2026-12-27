@@ -987,6 +987,17 @@ fn remove_last_applied_annotation(value: &mut Value) {
     }
 }
 
+/// Removes every last-applied annotation, including those of embedded templates. Previews
+/// never show it, so a manifest sent to the cluster must not carry one.
+pub fn strip_last_applied(value: &mut Value) {
+    remove_last_applied_annotation(value);
+    match value {
+        Value::Object(map) => map.values_mut().for_each(strip_last_applied),
+        Value::Array(items) => items.iter_mut().for_each(strip_last_applied),
+        _ => {}
+    }
+}
+
 /// Removes the last-applied annotation from any kind and replaces Secret values
 /// (`data`/`stringData`) with a placeholder.
 ///
@@ -1015,6 +1026,23 @@ pub fn redact_sensitive(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_applied_annotations_are_stripped_at_every_level() {
+        let annotated = |extra: Value| {
+            let mut metadata = serde_json::json!({"annotations": {"keep": "1"}});
+            metadata["annotations"][LAST_APPLIED_ANNOTATION] = extra;
+            metadata
+        };
+        let mut value = serde_json::json!({
+            "metadata": annotated("top".into()),
+            "spec": {"template": {"metadata": annotated("nested".into())}},
+        });
+        strip_last_applied(&mut value);
+        let kept = serde_json::json!({"annotations": {"keep": "1"}});
+        assert_eq!(value["metadata"], kept);
+        assert_eq!(value["spec"]["template"]["metadata"], kept);
+    }
 
     fn rule(pattern: &str, mode: McpMode) -> NamespaceRule {
         NamespaceRule {

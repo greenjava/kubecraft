@@ -1428,7 +1428,7 @@ impl KubecraftMcp {
             .as_ref()
             .and_then(|state| state.resource_version.clone());
         // The preview must describe the object that is actually sent.
-        let manifest = kubecraft_core::actions::normalize_apply_manifest(
+        let mut manifest = kubecraft_core::actions::normalize_apply_manifest(
             def,
             Some(namespace),
             &params.name,
@@ -1436,6 +1436,7 @@ impl KubecraftMcp {
             expected_resource_version.is_none(),
         )
         .map_err(|error| error.to_string())?;
+        kubecraft_core::mcp::strip_last_applied(&mut manifest);
         let secret_write = def.kind == "Secret";
         if secret_write {
             validate_secret_fields(&manifest)?;
