@@ -7599,8 +7599,18 @@ impl KubecraftApp {
                     ui.add_space(8.0);
                     match self.mcp_tab {
                         McpTab::Access => self.mcp_access_ui(ui, p),
-                        McpTab::Activity => self.mcp_activity_ui(ui, p),
-                        McpTab::Clients => self.mcp_clients_ui(ui, p),
+                        McpTab::Activity => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("mcp-activity-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.mcp_activity_ui(ui, p));
+                        }
+                        McpTab::Clients => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("mcp-clients-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.mcp_clients_ui(ui, p));
+                        }
                     }
                 }
             });
@@ -8400,7 +8410,8 @@ impl KubecraftApp {
                     .corner_radius(4.0)
                     .inner_margin(12)
                     .show(ui, |ui| {
-                        ui.set_min_width((card_width - 24.0).max(120.0));
+                        // Inner margin plus the 2 px border on both sides.
+                        ui.set_min_width((card_width - 28.0).max(120.0));
                         ui.label(
                             RichText::new(t("mcp-approval-title"))
                                 .strong()
@@ -8419,6 +8430,9 @@ impl KubecraftApp {
                             .size(11.0)
                             .color(p.text_primary),
                         );
+                        for detail in mcp_approval_details(request) {
+                            ui.label(RichText::new(detail).size(12.0).color(p.text_accent));
+                        }
                         if let Some(diff) = &request.diff {
                             Frame::new()
                                 .fill(p.layout_bg)
@@ -11321,7 +11335,9 @@ fn mcp_safeguards_weakened(saved: &ContextPolicy, draft: &ContextPolicy, now: i6
             Some(old) => draft.write_expires_at.is_none_or(|deadline| deadline > old),
             None => false,
         };
-    disables_confirmation || enables_exec || extends_expiry
+    // Re-binding a write policy grants that access on a different API server.
+    let rebinds_server = saved.enabled && saved.server != draft.server && write_active;
+    disables_confirmation || enables_exec || extends_expiry || rebinds_server
 }
 
 fn wildcard_probe(
@@ -11474,6 +11490,36 @@ fn mcp_approval_summary(request: &ApprovalRequest) -> String {
                 ("context", context),
             ],
         ),
+    }
+}
+
+/// Extra facts the user needs to judge an exec or port-forward request.
+fn mcp_approval_details(request: &ApprovalRequest) -> Vec<String> {
+    match request.action {
+        ApprovalAction::Exec => vec![match &request.container {
+            Some(container) => text_with_args(
+                "mcp-approval-container",
+                &[("container", container.clone())],
+            ),
+            None => t("mcp-approval-container-unspecified"),
+        }],
+        ApprovalAction::PortForward => {
+            let mut details = Vec::new();
+            if let (Some(pod), Some(port)) = (&request.resolved_pod, request.pod_port) {
+                details.push(text_with_args(
+                    "mcp-approval-resolved-pod",
+                    &[("pod", pod.clone()), ("port", port.to_string())],
+                ));
+            }
+            details.push(match request.local_port {
+                Some(port) => {
+                    text_with_args("mcp-approval-local-port", &[("port", port.to_string())])
+                }
+                None => t("mcp-approval-local-port-auto"),
+            });
+            details
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -11693,7 +11739,10 @@ fn activity_target(entry: &ActivityEntry) -> String {
 }
 
 fn csv_escape(value: &str) -> String {
-    let value = if matches!(value.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@')) {
+    let value = if matches!(
+        value.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+    ) {
         format!("'{value}")
     } else {
         value.to_owned()
@@ -15679,6 +15728,10 @@ mod tests {
             replicas: Some(3),
             command: None,
             remote_port: None,
+            container: None,
+            resolved_pod: None,
+            pod_port: None,
+            local_port: None,
             diff: None,
         };
         assert_eq!(
@@ -15721,6 +15774,8 @@ mod tests {
         assert_eq!(csv_escape("+cmd,arg"), "\"'+cmd,arg\"");
         assert_eq!(csv_escape("-1"), "'-1");
         assert_eq!(csv_escape("@client"), "'@client");
+        assert_eq!(csv_escape("\t=1"), "'\t=1");
+        assert_eq!(csv_escape("\r=1"), "\"'\r=1\"");
         assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
         assert_eq!(csv_escape("line\nbreak"), "\"line\nbreak\"");
     }
@@ -15773,6 +15828,10 @@ mod tests {
         let mut draft = no_expiry.clone();
         draft.write_expires_at = Some(now + 1_000);
         assert!(!mcp_safeguards_weakened(&no_expiry, &draft, now));
+
+        let mut rebound = saved.clone();
+        rebound.server = Some("https://replacement.example.test:6443".to_owned());
+        assert!(mcp_safeguards_weakened(&saved, &rebound, now));
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub const MAX_PENDING_APPROVALS: usize = 16;
 
 const APPROVAL_DIR: &str = "mcp-approvals";
 const APPROVAL_PRUNE_GRACE_SECS: i64 = 3600;
+const TEMP_SUFFIX: &str = ".tmp";
 const ACTIVITY_FILE: &str = "mcp-activity.jsonl";
 const ACTIVITY_OLD_FILE: &str = "mcp-activity.old.jsonl";
 static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +73,18 @@ pub struct ApprovalRequest {
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<u16>,
+    /// Container an exec request runs in, when it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Pod a port-forward request resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_pod: Option<String>,
+    /// Port on the resolved pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_port: Option<u16>,
+    /// Requested local port; `None` lets the OS choose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
 }
@@ -173,7 +186,32 @@ fn ensure_private_dir(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Publishes a new owner-only file atomically, failing when `path` already exists.
+///
+/// The app and the server poll these files, so a reader must never observe a partially
+/// written request (which would be pruned as malformed) or decision.
 fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}{TEMP_SUFFIX}", new_approval_id()));
+    let temp = PathBuf::from(temp);
+    let result = write_private_file(&temp, bytes).and_then(|()| publish_new(&temp, path));
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+fn publish_new(temp: &Path, path: &Path) -> Result<(), CoreError> {
+    let store_error =
+        |error: std::io::Error| CoreError::Store(format!("{}: {error}", path.display()));
+    match fs::hard_link(temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(store_error(error)),
+        // Some filesystems do not support hard links.
+        Err(_) if !path.exists() => fs::rename(temp, path).map_err(store_error),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -314,6 +352,19 @@ fn pending_approvals_in(dir: &Path, now: i64) -> Result<Vec<ApprovalRequest>, Co
         let Some(name) = name.to_str() else {
             continue;
         };
+        if name.ends_with(TEMP_SUFFIX) {
+            // Left behind only when a writer crashed before publishing the file.
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > APPROVAL_PRUNE_GRACE_SECS as u64);
+            if stale {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
         if let Some(id) = name.strip_suffix(".response.json") {
             if is_safe_id(id) && !request_path(dir, id).exists() {
                 let _ = fs::remove_file(entry.path());
@@ -571,6 +622,29 @@ mod tests {
     }
 
     #[test]
+    fn private_files_are_published_whole_and_never_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a.response.json");
+        write_new_private(&path, b"first").expect("write");
+        assert!(write_new_private(&path, b"second").is_err());
+        assert_eq!(fs::read(&path).expect("read"), b"first\n");
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    #[test]
+    fn in_progress_request_files_are_neither_listed_nor_pruned() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let temp = dir.path().join("a.request.json.b.tmp");
+        fs::write(&temp, b"{\"id\":").expect("write");
+        assert!(
+            pending_approvals_in(dir.path(), now_unix())
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(temp.exists());
+    }
+
+    #[test]
     fn approval_request_round_trips_and_decision_is_read() {
         let dir = tempfile::tempdir().expect("temp dir");
         let now = now_unix();
@@ -589,6 +663,10 @@ mod tests {
             replicas: None,
             command: None,
             remote_port: None,
+            container: None,
+            resolved_pod: None,
+            pod_port: None,
+            local_port: None,
             diff: None,
         };
         write_approval_request_in(dir.path(), &request).expect("write");
@@ -635,6 +713,10 @@ mod tests {
             replicas: None,
             command: None,
             remote_port: None,
+            container: None,
+            resolved_pod: None,
+            pod_port: None,
+            local_port: None,
             diff: None,
         };
         write_approval_request_in(dir.path(), &request).expect("write");
@@ -699,6 +781,10 @@ mod tests {
             replicas: None,
             command: None,
             remote_port: None,
+            container: None,
+            resolved_pod: None,
+            pod_port: None,
+            local_port: None,
             diff: None,
         };
         assert!(write_approval_request_in(dir.path(), &request).is_err());
@@ -733,6 +819,10 @@ mod tests {
             replicas: None,
             command: None,
             remote_port: None,
+            container: None,
+            resolved_pod: None,
+            pod_port: None,
+            local_port: None,
             diff: None,
         };
         write_approval_request_in(dir.path(), &request).expect("write");
@@ -797,6 +887,10 @@ mod tests {
             replicas: None,
             command: None,
             remote_port: None,
+            container: None,
+            resolved_pod: None,
+            pod_port: None,
+            local_port: None,
             diff: Some("x".repeat(MAX_APPROVAL_BYTES as usize)),
         };
         assert!(write_approval_request_in(dir.path(), &request).is_err());

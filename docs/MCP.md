@@ -71,7 +71,8 @@ Access is **denied by default**. The MCP page has three tabs:
 
 Edits are drafts until **Apply** (discard reverts them) and are saved off the UI thread.
 Applying changes that add or widen write access, turn off write confirmation or enable
-exec/port-forward, or remove/extend write expiry asks for confirmation first. The policy is
+exec/port-forward, remove/extend write expiry, or re-bind write access to a different API
+server asks for confirmation first. The policy is
 stored in `<config>/mcp.json` under the Kubecraft user configuration directory (on Linux
 `$XDG_CONFIG_HOME/kubecraft/mcp.json`; the Clients tab's diagnostics and errors refer to the
 file). Files are written with owner-only permissions on Unix:
@@ -105,6 +106,8 @@ Legacy v1 policies using `"mode": "read-only"` and a flat `namespaces` allowlist
 migrated on load: the allowlist becomes exact `read-only` namespace rules and the default
 rule becomes `disabled`, preserving the old restriction. Old files missing the newer flags
 default to logs and cluster-scoped resources enabled and write confirmation enabled.
+Entries that already have `enabled` but omit `cluster_resources` do not get cluster-scoped
+access.
 
 Contexts are discovered from the main kubeconfig (`--kubeconfig <file>` on the mcp
 subcommand, otherwise `$KUBECONFIG` or `~/.kube/config`) and kubeconfigs added in the app.
@@ -148,8 +151,13 @@ the resolved context before access.
   `metadata` preconditions); concurrent edits or a recreated object fail instead of being
   overwritten or deleted. Exec and port-forward also capture and re-verify the target pod
   (and service) UID after approval, and use the verified client directly rather than
-  reconnecting from the kubeconfig path. Port-forward approval previews show the resolved
-  pod, pod port and requested local port.
+  reconnecting from the kubeconfig path. Port-forward approvals show the resolved pod, pod
+  port and requested local port; exec approvals show the target container.
+- Approval diffs descend into lists, so a change such as a container image is shown on its
+  own line. Diffs are limited to 80 lines and 6000 bytes and end with an explicit marker
+  when lines are hidden; a single long value is shortened with `…`.
+- Approval files are published atomically, so neither process can read a partial request or
+  decision.
 - Approval requests cap manifests at 128 KiB and 32 nesting levels, exec commands at 64
   arguments / 512 bytes per argument / 2 KiB total, and audit fields to 160 bytes per
   field; activity appends are serialized under a lock, write the full line atomically and
@@ -186,15 +194,15 @@ client names.
 | Tool | Parameters | Result |
 | --- | --- | --- |
 | `list_contexts` | none | `{contexts, errors}` where `contexts` entries carry `enabled`, `mode` (`disabled`/`read-only`/`read-write`), `logs`, `cluster_resources`, `expires_at`, and `server` (null when disabled); `errors` lists unreadable kubeconfig files; no kubeconfig credentials are returned. |
-| `list_resources` | `context`, `resource`, optional `namespace`, `label_selector`, `limit` (default 25, max 50), `continue_token` | `{context, resource, namespace, count, items, continue_token, truncated, omitted}` using built-in resource plurals. Secret data/stringData are redacted. For `namespaces` with `cluster_resources` off, items are projected to `{metadata: {name}}` only. When no namespace is passed, namespaced listings require the default rule to be readable and still filter out items in blocked namespace rules; a context whose default rule is disabled requires an explicit readable namespace. Oversized pages stop before the first item that would exceed the response budget, set `truncated: true`, report `omitted` remaining items and clear `continue_token`; clients must discard items from a truncated page before retrying with a smaller limit because the retry re-requests the same page. A first item that fits the complete 256 KiB response on its own is retained even above the soft item budget. An item that alone exceeds the cap is omitted and blocks pagination (even `limit: 1` returns no item and clears `continue_token`); fetch it with `get_resource` only if its name is known independently (subject to the same response cap). |
+| `list_resources` | `context`, `resource`, optional `namespace`, `label_selector`, `limit` (default 25, max 50), `continue_token` | `{context, resource, namespace, count, items, continue_token, truncated, omitted}` using built-in resource plurals. Secret data/stringData are redacted. For `namespaces` with `cluster_resources` off, items are projected to `{metadata: {name}}` only and `label_selector` is refused. When no namespace is passed, namespaced listings require the default rule to be readable and still filter out items in blocked namespace rules; a context whose default rule is disabled requires an explicit readable namespace. Oversized pages stop before the first item that would exceed the response budget, set `truncated: true`, report `omitted` remaining items and clear `continue_token`; clients must discard items from a truncated page before retrying with a smaller limit because the retry re-requests the same page. A first item that fits the complete 256 KiB response on its own is retained even above the soft item budget. An item that alone exceeds the cap is omitted and blocks pagination (even `limit: 1` returns no item and clears `continue_token`); fetch it with `get_resource` only if its name is known independently (subject to the same response cap). |
 | `get_resource` | `context`, `resource`, `name`, namespace for namespaced kinds | The resource as a JSON object with Secret data/stringData redacted. Cluster-scoped kinds other than namespace enumeration require `cluster_resources`; `namespaces` with `cluster_resources` off returns only `{metadata: {name}}`. |
 | `get_pod_logs` | `context`, `namespace`, `pod`, optional `container`, `tail_lines` (default 200, clamped to 1..=1000) | Trailing pod log text. Requires the logs flag and readable namespace. |
-| `list_pod_metrics` | `context`, optional `namespace` | `{samples, errors}` with `metrics.k8s.io/v1beta1` pod usage samples (each sample includes `dropped_containers`; `cpu_millicores` and `memory_bytes` are `null` when no container usage could be parsed). With a readable default rule and no namespace, one cluster-wide all-namespaces request is made and samples in blocked namespace rules are dropped; otherwise readable exact or wildcard namespace rules are resolved (at most 20 namespaces per call) and filtered by the namespace policy. Kubernetes continue tokens are followed within the 500-sample and 100-page caps. Per-namespace failures and partial pod samples appear in `errors` while successful samples remain in `samples`. |
+| `list_pod_metrics` | `context`, optional `namespace` | `{samples, errors}` with `metrics.k8s.io/v1beta1` pod usage samples (each sample includes `dropped_containers`; `cpu_millicores` and `memory_bytes` are `null` when no container usage could be parsed). With a readable default rule and no namespace, one cluster-wide all-namespaces request is made and samples in blocked namespace rules are dropped; otherwise readable exact or wildcard namespace rules are resolved (at most 20 namespaces per call) and filtered by the namespace policy. Blocked samples do not count toward the sample cap. Kubernetes continue tokens are followed within the 500-sample and 100-page caps. Per-namespace failures and partial pod samples appear in `errors` while successful samples remain in `samples`. |
 | `apply_resource` | `context`, `resource`, `namespace`, `name`, `manifest` (JSON/YAML object) | Creates or replaces one namespaced built-in resource. Requires `modify` or `full`; approval is requested when `confirm_writes` is on, and Secret writes always require approval. Metadata name/namespace and kind/apiVersion are enforced to the requested target; server-owned metadata and create status are stripped, and Secret values are redacted in the returned object while approval previews mark changed/added/removed secret keys without values. Errors if the resource or manifest kind mismatches. |
 | `scale_resource` | `context`, `resource`, `namespace`, `name`, `replicas` | Scales a Deployment, StatefulSet, ReplicaSet or ReplicationController via a merge patch on `spec.replicas` (carrying approved `metadata.uid`/`metadata.resourceVersion` preconditions so concurrent changes fail). Requires `modify` or `full`; approval when `confirm_writes` is on. |
 | `delete_resource` | `context`, `resource`, `namespace`, `name` | Deletes one namespaced resource. Requires `full` and always asks for interactive approval. |
 | `exec_pod` | `context`, `namespace`, `pod`, optional `container`, `command` array | Runs one non-interactive command to completion (20 s overall timeout including client construction, 512 KiB stdout / 64 KiB stderr caps). Requires `allow_exec`, a namespace level of at least `modify`, and interactive approval on every call; the pod UID is captured before approval and re-verified after it. |
-| `port_forward` | `context`, `namespace`, `target_kind` (`pod`/`service`), `name`, `remote_port`, optional `local_port` | Opens a loopback-only (`127.0.0.1`) port-forward while the stdio server process runs and returns `{id, local_port, resolved_pod, pod_port}`. Requires `allow_port_forward`, a namespace level of at least `modify`, and interactive approval on every call; approval shows the resolved pod/pod port and requested local port, and target/service and resolved pod UIDs are re-verified after approval. At most 16 active forwards; dead forwards are removed from the registry when their task ends, and all forwards stop when the MCP server process exits. |
+| `port_forward` | `context`, `namespace`, `target_kind` (`pod`/`service`), `name`, `remote_port`, optional `local_port` | Opens a loopback-only (`127.0.0.1`) port-forward while the stdio server process runs and returns `{id, local_port, resolved_pod, pod_port}`. Requires `allow_port_forward`, a namespace level of at least `modify`, and interactive approval on every call; approval shows the resolved pod/pod port and requested local port, and target/service and resolved pod UIDs are re-verified after approval. At most 16 active forwards; the policy is re-checked every 5 seconds, so a forward stops when its access expires or is revoked, its client is blocked or the policy cannot be read; dead forwards are removed from the registry when their task ends, and all forwards stop when the MCP server process exits. |
 | `stop_port_forward` | `id` | Stops a forward opened by the same declared client name. |
 
 Supported resource kinds are the built-in `ResourceDef` table used by the sidebar (pods,
@@ -263,7 +271,7 @@ and can be rerun; they do not modify the policy.
   nodes, CRDs, ClusterRoles or other cluster-scoped kinds. Built-in resource kinds only
   (no arbitrary CRDs through MCP yet).
 - MCP port-forwards live only while the stdio server process is running and are bound to
-  loopback (`127.0.0.1`); stopping the client process ends its forwards.
+  loopback (`127.0.0.1`); stopping the client process or revoking access ends its forwards.
 - Context names are deduplicated across kubeconfigs, with the main kubeconfig taking
   precedence over kubeconfigs added in the app. Unreadable kubeconfig files are reported
   in `list_contexts.errors`; valid contexts from readable files remain usable.

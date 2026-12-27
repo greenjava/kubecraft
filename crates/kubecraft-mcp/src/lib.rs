@@ -60,7 +60,12 @@ const MAX_EXEC_ARGS: usize = 64;
 const MAX_EXEC_ARG_BYTES: usize = 512;
 const MAX_EXEC_COMMAND_BYTES: usize = 2048;
 const MAX_AUDIT_FIELD_BYTES: usize = 160;
+const MAX_APPROVAL_DIFF_LINES: usize = 80;
+const MAX_APPROVAL_DIFF_DEPTH: usize = 12;
+const DIFF_TRUNCATION_MARKER: &str = "… diff truncated by Kubecraft";
 const PORT_FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often an open port-forward re-checks that the policy still allows it.
+const PORT_FORWARD_POLICY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Tool error text capped at the same 256 KiB limit as successful results.
 #[derive(Debug)]
@@ -194,6 +199,15 @@ fn client_identity(peer: &Peer<RoleServer>) -> ClientIdentity {
     }
 }
 
+/// Exec and port-forward facts shown on the approval card, localized by the app.
+#[derive(Default)]
+struct ApprovalDetails {
+    container: Option<String>,
+    resolved_pod: Option<String>,
+    pod_port: Option<u16>,
+    local_port: Option<u16>,
+}
+
 struct ApprovalPrompt<'a> {
     namespace: Option<&'a str>,
     tool: &'a str,
@@ -204,6 +218,7 @@ struct ApprovalPrompt<'a> {
     replicas: Option<i32>,
     command: Option<Vec<String>>,
     remote_port: Option<u16>,
+    details: ApprovalDetails,
     diff: Option<String>,
 }
 
@@ -359,6 +374,15 @@ fn resource_uid(value: &Value) -> Option<String> {
         .and_then(|metadata| metadata.get("uid"))
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// Name of the pod's container when it has exactly one, which is the one Kubernetes
+/// selects for an exec request that does not name a container.
+fn only_container_name(pod: &Value) -> Option<String> {
+    match pod.pointer("/spec/containers")?.as_array()?.as_slice() {
+        [container] => container.get("name")?.as_str().map(str::to_owned),
+        _ => None,
+    }
 }
 
 async fn verify_resource_uid(
@@ -659,6 +683,10 @@ impl KubecraftMcp {
             replicas: prompt.replicas,
             command: prompt.command,
             remote_port: prompt.remote_port,
+            container: prompt.details.container,
+            resolved_pod: prompt.details.resolved_pod,
+            pod_port: prompt.details.pod_port,
+            local_port: prompt.details.local_port,
             diff: prompt.diff,
         };
         let write_id = id.clone();
@@ -806,6 +834,16 @@ impl KubecraftMcp {
             params.namespace.as_deref(),
             now,
         )?;
+        if def.plural == "namespaces"
+            && !context_policy.cluster_resources
+            && params.label_selector.is_some()
+        {
+            // Matching on labels would reveal metadata the name-only projection hides.
+            return Err(denied(format!(
+                "`label_selector` on namespaces requires reading cluster-scoped resources, which is disabled for context `{}`",
+                params.context
+            )));
+        }
         let found = self.resolve_context(&params.context).await?;
         check_binding(&context_policy, &found)?;
         let client = kubecraft_core::session::connect_verified(
@@ -1166,20 +1204,39 @@ impl KubecraftMcp {
                 match kubecraft_core::metrics::fetch_pod_metrics_page_with_client(
                     client.clone(),
                     namespace.as_deref(),
-                    Some((remaining + 1) as u32),
+                    // A cluster-wide page can hold many blocked samples, so its size does
+                    // not shrink with the remaining budget.
+                    Some(match namespace {
+                        Some(_) => remaining + 1,
+                        None => MAX_METRICS_SAMPLES + 1,
+                    } as u32),
                     continue_token.as_deref(),
                 )
                 .await
                 {
                     Ok(page) => {
                         let next_token = page.continue_token;
-                        if page.samples.len() > remaining {
-                            samples.extend(page.samples.into_iter().take(remaining));
+                        // Blocked samples must not consume the cap, or readable
+                        // namespaces on later pages would never be returned.
+                        let readable: Vec<_> = page
+                            .samples
+                            .into_iter()
+                            .filter(|sample| {
+                                metric_sample_readable(
+                                    sample.namespace.as_deref(),
+                                    params.namespace.as_deref(),
+                                    &context_policy,
+                                    now,
+                                )
+                            })
+                            .collect();
+                        if readable.len() > remaining {
+                            samples.extend(readable.into_iter().take(remaining));
                             metrics_truncated = true;
                             sample_cap_hit = true;
                             break 'namespaces;
                         }
-                        samples.extend(page.samples);
+                        samples.extend(readable);
                         match next_token {
                             Some(token) => {
                                 if samples.len() >= MAX_METRICS_SAMPLES {
@@ -1220,19 +1277,6 @@ impl KubecraftMcp {
         let mut unavailable_pods = 0usize;
         let entries: Vec<Value> = samples
             .into_iter()
-            .filter(|sample| {
-                if let Some(namespace) = params.namespace.as_deref()
-                    && sample.namespace.as_deref() != Some(namespace)
-                {
-                    return false;
-                }
-                match sample.namespace.as_deref() {
-                    Some(namespace) => context_policy
-                        .access_for_namespace(namespace, now)
-                        .allows_read(),
-                    None => allowed_all,
-                }
-            })
             .map(|sample| {
                 if sample.is_partial() {
                     partial_pods += 1;
@@ -1378,6 +1422,7 @@ impl KubecraftMcp {
                     replicas: None,
                     command: None,
                     remote_port: None,
+                    details: ApprovalDetails::default(),
                     diff,
                 },
             )
@@ -1498,6 +1543,7 @@ impl KubecraftMcp {
                 replicas: None,
                 command: None,
                 remote_port: None,
+                details: ApprovalDetails::default(),
                 diff: None,
             },
         )
@@ -1632,6 +1678,7 @@ impl KubecraftMcp {
                     replicas: Some(params.replicas),
                     command: None,
                     remote_port: None,
+                    details: ApprovalDetails::default(),
                     diff,
                 },
             )
@@ -1766,6 +1813,13 @@ impl KubecraftMcp {
                 replicas: None,
                 command: Some(params.command.clone()),
                 remote_port: None,
+                details: ApprovalDetails {
+                    container: params
+                        .container
+                        .clone()
+                        .or_else(|| only_container_name(&pod)),
+                    ..ApprovalDetails::default()
+                },
                 diff: None,
             },
         )
@@ -1900,14 +1954,6 @@ impl KubecraftMcp {
         let pod_uid = resolved.pod_uid.clone().ok_or_else(|| {
             "the resolved port-forward pod has no UID; cannot safely approve it".to_owned()
         })?;
-        let local_port_text = params
-            .local_port
-            .map(|port| port.to_string())
-            .unwrap_or_else(|| "auto".to_owned());
-        let target_preview = format!(
-            "resolved pod: {}\npod port: {}\nlocal port: {}",
-            resolved.pod, resolved.port, local_port_text
-        );
         self.request_approval(
             identity,
             ApprovalPrompt {
@@ -1920,7 +1966,13 @@ impl KubecraftMcp {
                 replicas: None,
                 command: None,
                 remote_port: Some(params.remote_port),
-                diff: Some(target_preview),
+                details: ApprovalDetails {
+                    container: None,
+                    resolved_pod: Some(resolved.pod.clone()),
+                    pod_port: Some(resolved.port),
+                    local_port: params.local_port,
+                },
+                diff: None,
             },
         )
         .await?;
@@ -1977,6 +2029,13 @@ impl KubecraftMcp {
         let notify_tx = Arc::clone(&started_tx);
         let forwards_cleanup = Arc::clone(&self.forwards);
         let task_id = id.clone();
+        let monitor = tokio::spawn(stop_revoked_port_forward(
+            identity.clone(),
+            params.context.clone(),
+            params.namespace.clone(),
+            post_policy.server.clone(),
+            stop_tx.clone(),
+        ));
         tokio::spawn(async move {
             kubecraft_core::portforward::run_port_forward_with_client_resolved(
                 spec,
@@ -2007,6 +2066,7 @@ impl KubecraftMcp {
                 },
             )
             .await;
+            monitor.abort();
             let mut forwards = forwards_cleanup
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2121,6 +2181,56 @@ async fn read_policy() -> Result<McpPolicy, String> {
         .await
         .map_err(|error| format!("MCP policy task failed: {error}"))?
         .map_err(|error| format!("could not read the MCP policy: {error}"))
+}
+
+/// Whether the current policy still grants an open port-forward.
+fn port_forward_still_allowed(
+    policy: &McpPolicy,
+    client: &str,
+    context: &str,
+    namespace: &str,
+    server: Option<&str>,
+    now: i64,
+) -> bool {
+    let context_policy = policy.policy_for(context);
+    !policy.is_client_blocked(client)
+        && context_policy.enabled
+        && context_policy.allow_port_forward
+        && context_policy.server_matches(server)
+        && context_policy
+            .access_for_namespace(namespace, now)
+            .allows_modify()
+}
+
+/// Stops an open port-forward once its access is revoked or expires. An unreadable policy
+/// also stops it, like every other tool call.
+async fn stop_revoked_port_forward(
+    client: ClientIdentity,
+    context: String,
+    namespace: String,
+    server: Option<String>,
+    stop: watch::Sender<bool>,
+) {
+    loop {
+        tokio::time::sleep(PORT_FORWARD_POLICY_INTERVAL).await;
+        let allowed = read_policy().await.is_ok_and(|policy| {
+            port_forward_still_allowed(
+                &policy,
+                &client.name,
+                &context,
+                &namespace,
+                server.as_deref(),
+                now_unix(),
+            )
+        });
+        if !allowed {
+            eprintln!(
+                "kubecraft mcp: stopping a port-forward in `{context}/{namespace}`: access was revoked or expired"
+            );
+            let _ = stop.send(true);
+            return;
+        }
+    }
 }
 
 fn readable_context_policy(
@@ -2283,6 +2393,22 @@ fn validate_list_access(
     Ok(())
 }
 
+/// Whether a pod metrics sample is inside the requested and readable namespaces.
+fn metric_sample_readable(
+    sample_namespace: Option<&str>,
+    requested: Option<&str>,
+    policy: &ContextPolicy,
+    now: i64,
+) -> bool {
+    if requested.is_some() && sample_namespace != requested {
+        return false;
+    }
+    match sample_namespace {
+        Some(namespace) => policy.access_for_namespace(namespace, now).allows_read(),
+        None => policy.effective_default_mode(now).allows_read(),
+    }
+}
+
 async fn readable_namespace_names(
     client: kubecraft_core::Client,
     policy: &ContextPolicy,
@@ -2423,7 +2549,7 @@ fn build_diff(old: Option<&Value>, new: &Value) -> Option<String> {
     match old {
         None => {
             let text = serde_json::to_string_pretty(new).ok()?;
-            for line in text.lines().take(80) {
+            for line in text.lines().take(MAX_APPROVAL_DIFF_LINES + 1) {
                 lines.push(format!("+ {line}"));
             }
         }
@@ -2432,24 +2558,47 @@ fn build_diff(old: Option<&Value>, new: &Value) -> Option<String> {
     if lines.is_empty() {
         return Some("(no visible object-level changes)".to_owned());
     }
+    // One extra line is collected so the approver is told when changes are hidden.
+    let mut truncated = lines.len() > MAX_APPROVAL_DIFF_LINES;
+    lines.truncate(MAX_APPROVAL_DIFF_LINES);
     let mut text = lines.join("\n");
     if text.len() > MAX_APPROVAL_DIFF_BYTES {
+        truncated = true;
         let mut end = MAX_APPROVAL_DIFF_BYTES;
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
         text.truncate(end);
-        text.push_str("\n… diff truncated by Kubecraft");
+    }
+    if truncated {
+        text.push('\n');
+        text.push_str(DIFF_TRUNCATION_MARKER);
     }
     Some(text)
 }
 
 fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, depth: usize) {
-    if lines.len() >= 80 || depth > 12 {
+    if lines.len() > MAX_APPROVAL_DIFF_LINES {
         return;
     }
     match (old, new) {
-        (Value::Object(old_map), Value::Object(new_map)) => {
+        // Descend into lists: comparing them whole would cut long values such as
+        // `containers` before the part that actually changed.
+        (Value::Array(old_items), Value::Array(new_items)) if depth <= MAX_APPROVAL_DIFF_DEPTH => {
+            for index in 0..old_items.len().max(new_items.len()) {
+                let child = format!("{path}[{index}]");
+                match (old_items.get(index), new_items.get(index)) {
+                    (Some(old), Some(new)) => diff_values(&child, old, new, lines, depth + 1),
+                    (Some(old), None) => lines.push(format!("- {child}: {}", compact_json(old))),
+                    (None, Some(new)) => lines.push(format!("+ {child}: {}", compact_json(new))),
+                    (None, None) => {}
+                }
+                if lines.len() > MAX_APPROVAL_DIFF_LINES {
+                    return;
+                }
+            }
+        }
+        (Value::Object(old_map), Value::Object(new_map)) if depth <= MAX_APPROVAL_DIFF_DEPTH => {
             let mut keys: BTreeSet<&String> = old_map.keys().collect();
             keys.extend(new_map.keys());
             for key in keys {
@@ -2477,7 +2626,7 @@ fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, de
                     (None, Some(new)) => lines.push(format!("+ {child}: {}", compact_json(new))),
                     (None, None) => {}
                 }
-                if lines.len() >= 80 {
+                if lines.len() > MAX_APPROVAL_DIFF_LINES {
                     return;
                 }
             }
@@ -2864,6 +3013,88 @@ mod tests {
         assert!(!diff.contains("resourceVersion"));
         let create = build_diff(None, &new).expect("create diff");
         assert!(create.starts_with("+ {"));
+    }
+
+    #[test]
+    fn diffs_show_changes_inside_lists_and_mark_hidden_lines() {
+        let container = |image: &str| {
+            json!({"spec": {"containers": [
+                {"args": ["x".repeat(400)], "image": image, "name": "api"}
+            ]}})
+        };
+        assert_eq!(
+            build_diff(Some(&container("api:1")), &container("api:2")).as_deref(),
+            Some("- spec.containers[0].image: \"api:1\"\n+ spec.containers[0].image: \"api:2\"")
+        );
+
+        let keys = |count: usize| {
+            let map: serde_json::Map<String, Value> =
+                (0..count).map(|i| (format!("k{i}"), json!(i))).collect();
+            Value::Object(map)
+        };
+        let exact = build_diff(Some(&json!({})), &keys(80)).expect("diff");
+        assert!(!exact.contains(DIFF_TRUNCATION_MARKER));
+        let over = build_diff(Some(&json!({})), &keys(81)).expect("diff");
+        assert!(over.ends_with(DIFF_TRUNCATION_MARKER));
+        let created = build_diff(None, &keys(200)).expect("diff");
+        assert!(created.ends_with(DIFF_TRUNCATION_MARKER));
+
+        let nested = |value: i32| (0..20).fold(json!(value), |inner, _| json!({"n": inner}));
+        assert_ne!(
+            build_diff(Some(&nested(1)), &nested(2)),
+            build_diff(Some(&nested(1)), &nested(1))
+        );
+    }
+
+    #[test]
+    fn metric_samples_follow_the_requested_and_readable_namespaces() {
+        let policy = configured_policy(McpMode::ReadOnly, &[("blocked", McpMode::Disabled)]);
+        assert!(metric_sample_readable(Some("app"), None, &policy, 0));
+        assert!(!metric_sample_readable(Some("blocked"), None, &policy, 0));
+        assert!(!metric_sample_readable(
+            Some("app"),
+            Some("other"),
+            &policy,
+            0
+        ));
+    }
+
+    #[test]
+    fn open_port_forwards_lose_access_with_the_policy() {
+        let server = Some("https://prod:6443");
+        let allowed = |edit: &dyn Fn(&mut ContextPolicy), blocked: &[&str], server| {
+            let mut context = configured_policy(McpMode::Modify, &[]);
+            context.allow_port_forward = true;
+            edit(&mut context);
+            let mut policy = McpPolicy::default();
+            policy.contexts.insert("prod".to_owned(), context);
+            policy.blocked_clients = blocked.iter().map(|name| (*name).to_owned()).collect();
+            port_forward_still_allowed(&policy, "Cursor", "prod", "app", server, 100)
+        };
+        assert!(allowed(&|_| {}, &[], server));
+        assert!(!allowed(&|_| {}, &["Cursor"], server));
+        assert!(!allowed(&|_| {}, &[], Some("https://other:6443")));
+        assert!(!allowed(&|policy| policy.enabled = false, &[], server));
+        assert!(!allowed(
+            &|policy| policy.allow_port_forward = false,
+            &[],
+            server
+        ));
+        assert!(!allowed(
+            &|policy| policy.write_expires_at = Some(100),
+            &[],
+            server
+        ));
+    }
+
+    #[test]
+    fn exec_approvals_name_the_implicit_container() {
+        let pod = |names: &[&str]| {
+            let containers: Vec<Value> = names.iter().map(|name| json!({"name": name})).collect();
+            json!({"spec": {"containers": containers}})
+        };
+        assert_eq!(only_container_name(&pod(&["api"])).as_deref(), Some("api"));
+        assert_eq!(only_container_name(&pod(&["api", "sidecar"])), None);
     }
 
     #[test]

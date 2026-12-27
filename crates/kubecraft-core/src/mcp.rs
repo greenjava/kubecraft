@@ -207,11 +207,11 @@ impl<'de> Deserialize<'de> for ContextPolicy {
             .iter()
             .any(|rule| rule.mode.allows_read());
         // Legacy v1 files had no `enabled` or `cluster_resources` fields. Keep their
-        // permissive defaults for readable contexts, but do not resurrect a legacy
-        // disabled context as cluster-only access.
+        // permissive default for readable contexts only: a legacy disabled context, or a
+        // newer entry that omits the flag, must not gain cluster-scoped access.
         let cluster_resources = raw
             .cluster_resources
-            .unwrap_or(!(legacy && !mode.allows_read() && !has_read_rule));
+            .unwrap_or(legacy && (mode.allows_read() || has_read_rule));
         Ok(Self {
             enabled: raw.enabled.unwrap_or(true),
             mode,
@@ -1333,6 +1333,50 @@ mod tests {
             value["metadata"]["annotations"]["example.com/owner"],
             "platform"
         );
+    }
+
+    #[test]
+    fn omitted_cluster_flag_is_only_permissive_for_legacy_readable_contexts() {
+        let parse = |text: &str| serde_json::from_str::<ContextPolicy>(text).expect("policy");
+        assert!(parse(r#"{"mode":"read-only"}"#).cluster_resources);
+        assert!(!parse(r#"{"mode":"disabled"}"#).cluster_resources);
+        assert!(!parse(r#"{"enabled":true,"mode":"disabled"}"#).cluster_resources);
+        assert!(!parse(r#"{"enabled":true,"mode":"read-only"}"#).cluster_resources);
+    }
+
+    #[test]
+    fn secrets_inside_lists_are_redacted() {
+        let mut value = serde_json::json!({
+            "items": [
+                { "kind": "Secret", "data": { "key": "dmFsdWU=" } },
+                { "kind": "ConfigMap", "data": { "key": "value" } }
+            ]
+        });
+        redact_sensitive(&mut value);
+        assert_eq!(value["items"][0]["data"]["key"], "<redacted>");
+        assert_eq!(value["items"][1]["data"]["key"], "value");
+    }
+
+    #[test]
+    fn last_applied_annotation_is_removed_for_every_kind() {
+        let mut deployment = serde_json::json!({
+            "kind": "Deployment",
+            "metadata": {
+                "name": "web",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"env\":[{\"value\":\"secret\"}]}}",
+                    "example.com/owner": "platform"
+                }
+            }
+        });
+        redact_resource(&mut deployment, "Deployment");
+        let annotations = &deployment["metadata"]["annotations"];
+        assert!(
+            annotations
+                .get("kubectl.kubernetes.io/last-applied-configuration")
+                .is_none()
+        );
+        assert_eq!(annotations["example.com/owner"], "platform");
     }
 
     #[test]
