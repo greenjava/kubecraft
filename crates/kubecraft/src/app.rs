@@ -729,6 +729,7 @@ enum McpWorkerCommand {
         blocked_clients: Option<Vec<String>>,
     },
     Reload,
+    ClearActivity,
     RunDiagnostics {
         request: u64,
         main_kubeconfig: Option<PathBuf>,
@@ -2347,7 +2348,9 @@ impl KubecraftApp {
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         };
+                        let mut clear_activity = false;
                         match command {
+                            Some(McpWorkerCommand::ClearActivity) => clear_activity = true,
                             Some(McpWorkerCommand::Reload) => {
                                 let (result, fingerprint, stable) =
                                     load_mcp_policy_snapshot(policy_path.as_deref());
@@ -2379,6 +2382,7 @@ impl KubecraftApp {
                                             }
                                         }
                                         McpWorkerCommand::Reload => reload_after = true,
+                                        McpWorkerCommand::ClearActivity => clear_activity = true,
                                         McpWorkerCommand::RunDiagnostics {
                                             request,
                                             main_kubeconfig,
@@ -2441,6 +2445,17 @@ impl KubecraftApp {
                                     repaint.request_repaint();
                                 }
                             }
+                        }
+                        if clear_activity {
+                            let result = kubecraft_core::mcp_runtime::clear_activity()
+                                .map_err(|error| error.to_string());
+                            if result.is_ok() {
+                                // Published here, so rows appended after the clear follow
+                                // in a later snapshot instead of being dropped by the UI.
+                                last_activity.clear();
+                            }
+                            let _ = tx_events.send(WorkerEvent::McpActivityCleared(result));
+                            repaint.request_repaint();
                         }
                         let mut runtime_changed = false;
                         let approvals_error =
@@ -3370,12 +3385,14 @@ impl KubecraftApp {
         }
     }
 
-    fn clear_mcp_activity(&mut self, ctx: &egui::Context) {
-        self.spawn_mcp_file_task(ctx, || {
-            WorkerEvent::McpActivityCleared(
-                kubecraft_core::mcp_runtime::clear_activity().map_err(|error| error.to_string()),
-            )
-        });
+    fn clear_mcp_activity(&mut self) {
+        let sent = self
+            .mcp_save_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(McpWorkerCommand::ClearActivity).is_ok());
+        if !sent {
+            self.mcp_runtime_error = Some(t("mcp-save-unavailable"));
+        }
     }
 
     fn open_context(&mut self, ctx: &egui::Context, active: ActiveContext) {
@@ -8787,7 +8804,7 @@ impl KubecraftApp {
             self.export_mcp_activity(ui.ctx(), filtered);
         }
         if clear_clicked {
-            self.clear_mcp_activity(ui.ctx());
+            self.clear_mcp_activity();
             self.mcp_export_status = None;
         }
     }

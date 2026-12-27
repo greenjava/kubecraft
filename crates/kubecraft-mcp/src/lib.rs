@@ -20,8 +20,8 @@ use kubecraft_core::mcp::{
 };
 use kubecraft_core::mcp_runtime::{
     APPROVAL_POLL_INTERVAL, APPROVAL_TIMEOUT_SECS, ActivityEntry, ActivityOutcome, ApprovalAction,
-    ApprovalRequest, append_activity, new_approval_id, read_approval_decision,
-    remove_approval_files, write_approval_request,
+    ApprovalRequest, MAX_PENDING_APPROVALS, append_activity, new_approval_id,
+    read_approval_decision, remove_approval_files, write_approval_request,
 };
 use kubecraft_core::portforward::{PortForwardEvent, PortForwardSpec, PortForwardTarget};
 use kubecraft_core::resources::{
@@ -40,7 +40,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 /// Upper bound on the UTF-8 text returned by one tool call.
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
@@ -134,6 +134,8 @@ pub struct KubecraftMcp {
     tool_router: ToolRouter<Self>,
     main_kubeconfig: Option<PathBuf>,
     forwards: Arc<Mutex<HashMap<String, ForwardEntry>>>,
+    /// Bounds the approval files and polling tasks of this server process.
+    approval_slots: Arc<Semaphore>,
 }
 
 impl KubecraftMcp {
@@ -142,6 +144,7 @@ impl KubecraftMcp {
             tool_router: Self::tool_router(),
             main_kubeconfig,
             forwards: Arc::new(Mutex::new(HashMap::new())),
+            approval_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
         }
     }
 
@@ -444,6 +447,26 @@ fn secret_diff_preview(
     Some(preview)
 }
 
+fn too_many_approvals() -> McpToolError {
+    denied(format!(
+        "{MAX_PENDING_APPROVALS} requests are already waiting for approval; answer them on the Activity tab of Kubecraft first"
+    ))
+}
+
+/// Refuses Secret values outside the maps the approval preview knows how to redact. The
+/// error does not repeat the value.
+fn validate_secret_fields(manifest: &Value) -> Result<(), McpToolError> {
+    for field in ["data", "stringData"] {
+        if manifest
+            .get(field)
+            .is_some_and(|value| !value.is_object() && !value.is_null())
+        {
+            return Err(format!("Secret `{field}` must be a map of keys to values").into());
+        }
+    }
+    Ok(())
+}
+
 fn changed_during_approval(resource: &str, namespace: &str, name: &str) -> McpToolError {
     format!(
         "denied: {resource} `{namespace}/{name}` changed while approval was pending; request the operation again to review the new state"
@@ -574,21 +597,31 @@ impl KubecraftMcp {
         namespace: &str,
         required: McpMode,
         verb: &str,
-    ) -> Result<(ContextPolicy, kubecraft_core::Client), McpToolError> {
+    ) -> Result<kubecraft_core::Client, McpToolError> {
         let policy = self.policy_for_client(identity).await?;
         let now = now_unix();
         let context_policy = readable_context_policy(&policy, context, now)?;
         require_namespace_level(&context_policy, context, namespace, required, verb, now)?;
         let found = self.resolve_context(context).await?;
         check_binding(&context_policy, &found)?;
-        let client = kubecraft_core::session::connect_verified(
+        kubecraft_core::session::connect_verified(
             context,
             found.kubeconfig.as_deref(),
             found.info.server.as_deref(),
         )
         .await
-        .map_err(|error| error.to_string())?;
-        Ok((context_policy, client))
+        .map_err(|error| error.to_string().into())
+    }
+
+    /// Last check before a write is sent. Connecting, reading the target and waiting for
+    /// approval take time, so the policy is read again and expiry uses the current time.
+    async fn confirm_write_allowed(
+        &self,
+        identity: &ClientIdentity,
+        check: &WriteCheck<'_>,
+    ) -> Result<(), McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        check_write_allowed(&policy, check, now_unix())
     }
 
     async fn request_approval(
@@ -596,12 +629,17 @@ impl KubecraftMcp {
         identity: &ClientIdentity,
         prompt: ApprovalPrompt<'_>,
     ) -> Result<(), McpToolError> {
+        let _slot = self
+            .approval_slots
+            .try_acquire()
+            .map_err(|_| too_many_approvals())?;
         let now = now_unix();
+        let expires_at = now + APPROVAL_TIMEOUT_SECS as i64;
         let id = new_approval_id();
         let request = ApprovalRequest {
             id: id.clone(),
             created_at: now,
-            expires_at: now + APPROVAL_TIMEOUT_SECS as i64,
+            expires_at,
             client: identity.name.clone(),
             client_version: identity.version.clone(),
             context: prompt.context.to_owned(),
@@ -626,7 +664,12 @@ impl KubecraftMcp {
             .map_err(|error| format!("could not write approval request: {error}"))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS);
         loop {
-            if tokio::time::Instant::now() >= deadline {
+            let poll_id = write_id.clone();
+            let decision = tokio::task::spawn_blocking(move || read_approval_decision(&poll_id))
+                .await
+                .map_err(|error| format!("approval task failed: {error}"))?;
+            // Checked after the read, so a decision that arrives too late is not honored.
+            if tokio::time::Instant::now() >= deadline || now_unix() >= expires_at {
                 let cleanup_id = write_id.clone();
                 let _ =
                     tokio::task::spawn_blocking(move || remove_approval_files(&cleanup_id)).await;
@@ -635,10 +678,6 @@ impl KubecraftMcp {
                     prompt.tool, prompt.context
                 )));
             }
-            let poll_id = write_id.clone();
-            let decision = tokio::task::spawn_blocking(move || read_approval_decision(&poll_id))
-                .await
-                .map_err(|error| format!("approval task failed: {error}"))?;
             match decision {
                 Ok(Some(decision)) => {
                     let cleanup_id = write_id.clone();
@@ -1326,6 +1365,9 @@ impl KubecraftMcp {
         )
         .map_err(|error| error.to_string())?;
         let secret_write = def.kind == "Secret";
+        if secret_write {
+            validate_secret_fields(&manifest)?;
+        }
         let (old_for_diff, desired_for_diff) = if secret_write {
             (
                 secret_diff_preview(existing.as_ref(), Some(&manifest), false),
@@ -1348,7 +1390,8 @@ impl KubecraftMcp {
         };
         let diff = build_diff(old_for_diff.as_ref(), &desired_for_diff);
         let mut client = client;
-        if context_policy.confirm_writes || secret_write {
+        let needs_approval = context_policy.confirm_writes || secret_write;
+        if needs_approval {
             self.request_approval(
                 identity,
                 ApprovalPrompt {
@@ -1366,7 +1409,7 @@ impl KubecraftMcp {
                 },
             )
             .await?;
-            let (_, fresh_client) = self
+            let fresh_client = self
                 .authorize_write(
                     identity,
                     &params.context,
@@ -1384,17 +1427,20 @@ impl KubecraftMcp {
                 return Err(changed_during_approval(def.plural, namespace, &params.name));
             }
             client = fresh_client;
-        } else {
-            // Write access may have expired while connecting and reading the object.
-            require_namespace_level(
-                &context_policy,
-                &params.context,
-                namespace,
-                McpMode::Modify,
-                "modifying",
-                now_unix(),
-            )?;
         }
+        self.confirm_write_allowed(
+            identity,
+            &WriteCheck {
+                context: &params.context,
+                namespace,
+                server: found.info.server.as_deref(),
+                required: McpMode::Modify,
+                verb: "modifying",
+                safeguard: None,
+                approved: needs_approval,
+            },
+        )
+        .await?;
         let outcome = kubecraft_core::actions::apply_raw_resource_with_client(
             client,
             def,
@@ -1503,7 +1549,7 @@ impl KubecraftMcp {
             },
         )
         .await?;
-        let (_, fresh_client) = self
+        let fresh_client = self
             .authorize_write(
                 identity,
                 &params.context,
@@ -1520,6 +1566,19 @@ impl KubecraftMcp {
         if current_state.as_ref() != Some(&approved_state) {
             return Err(changed_during_approval(def.plural, namespace, &params.name));
         }
+        self.confirm_write_allowed(
+            identity,
+            &WriteCheck {
+                context: &params.context,
+                namespace,
+                server: found.info.server.as_deref(),
+                required: McpMode::Full,
+                verb: "deleting",
+                safeguard: None,
+                approved: true,
+            },
+        )
+        .await?;
         kubecraft_core::actions::delete_raw_resource_with_client(
             fresh_client,
             def,
@@ -1620,7 +1679,8 @@ impl KubecraftMcp {
             None => format!("+ replicas: {}", params.replicas),
         });
         let mut client = client;
-        if context_policy.confirm_writes {
+        let needs_approval = context_policy.confirm_writes;
+        if needs_approval {
             self.request_approval(
                 identity,
                 ApprovalPrompt {
@@ -1638,7 +1698,7 @@ impl KubecraftMcp {
                 },
             )
             .await?;
-            let (_, fresh_client) = self
+            let fresh_client = self
                 .authorize_write(
                     identity,
                     &params.context,
@@ -1656,16 +1716,20 @@ impl KubecraftMcp {
                 return Err(changed_during_approval(def.plural, namespace, &params.name));
             }
             client = fresh_client;
-        } else {
-            require_namespace_level(
-                &context_policy,
-                &params.context,
-                namespace,
-                McpMode::Modify,
-                "modifying",
-                now_unix(),
-            )?;
         }
+        self.confirm_write_allowed(
+            identity,
+            &WriteCheck {
+                context: &params.context,
+                namespace,
+                server: found.info.server.as_deref(),
+                required: McpMode::Modify,
+                verb: "modifying",
+                safeguard: None,
+                approved: needs_approval,
+            },
+        )
+        .await?;
         kubecraft_core::actions::scale_raw_resource_with_client(
             client,
             def,
@@ -1718,12 +1782,7 @@ impl KubecraftMcp {
         let policy = self.policy_for_client(identity).await?;
         let now = now_unix();
         let context_policy = readable_context_policy(&policy, &params.context, now)?;
-        if !context_policy.allow_exec {
-            return Err(denied(format!(
-                "exec is disabled for context `{}`; enable the exec safeguard in the MCP page of Kubecraft",
-                params.context
-            )));
-        }
+        require_safeguard(&context_policy, &params.context, Safeguard::Exec)?;
         validate_identifier("namespace", &params.namespace)?;
         validate_identifier("pod", &params.pod)?;
         if let Some(container) = params.container.as_deref() {
@@ -1788,7 +1847,7 @@ impl KubecraftMcp {
             },
         )
         .await?;
-        let (post_policy, client) = self
+        let client = self
             .authorize_write(
                 identity,
                 &params.context,
@@ -1797,18 +1856,25 @@ impl KubecraftMcp {
                 "exec",
             )
             .await?;
-        if !post_policy.allow_exec {
-            return Err(denied(format!(
-                "exec was disabled for context `{}` while the approval was pending",
-                params.context
-            )));
-        }
         verify_resource_uid(
             &client,
             pod_def,
             &params.namespace,
             &params.pod,
             &approved_uid,
+        )
+        .await?;
+        self.confirm_write_allowed(
+            identity,
+            &WriteCheck {
+                context: &params.context,
+                namespace: &params.namespace,
+                server: found.info.server.as_deref(),
+                required: McpMode::Modify,
+                verb: "exec",
+                safeguard: Some(Safeguard::Exec),
+                approved: true,
+            },
         )
         .await?;
         let output = kubecraft_core::exec::exec_once_with_client(
@@ -1854,12 +1920,7 @@ impl KubecraftMcp {
         let policy = self.policy_for_client(identity).await?;
         let now = now_unix();
         let context_policy = readable_context_policy(&policy, &params.context, now)?;
-        if !context_policy.allow_port_forward {
-            return Err(denied(format!(
-                "port-forwarding is disabled for context `{}`; enable the exec/port-forward safeguard in the MCP page of Kubecraft",
-                params.context
-            )));
-        }
+        require_safeguard(&context_policy, &params.context, Safeguard::PortForward)?;
         validate_identifier("namespace", &params.namespace)?;
         validate_identifier("target name", &params.name)?;
         if params.remote_port == 0 {
@@ -1949,7 +2010,7 @@ impl KubecraftMcp {
             },
         )
         .await?;
-        let (post_policy, client) = self
+        let client = self
             .authorize_write(
                 identity,
                 &params.context,
@@ -1958,12 +2019,6 @@ impl KubecraftMcp {
                 "port-forwarding",
             )
             .await?;
-        if !post_policy.allow_port_forward {
-            return Err(denied(format!(
-                "port-forwarding was disabled for context `{}` while the approval was pending",
-                params.context
-            )));
-        }
         let pod_def = resource_def_by_plural("pods")
             .ok_or_else(|| "pods resource definition missing".to_owned())?;
         verify_resource_uid(&client, pod_def, &params.namespace, &resolved.pod, &pod_uid).await?;
@@ -1979,6 +2034,19 @@ impl KubecraftMcp {
             )
             .await?;
         }
+        self.confirm_write_allowed(
+            identity,
+            &WriteCheck {
+                context: &params.context,
+                namespace: &params.namespace,
+                server: found.info.server.as_deref(),
+                required: McpMode::Modify,
+                verb: "port-forwarding",
+                safeguard: Some(Safeguard::PortForward),
+                approved: true,
+            },
+        )
+        .await?;
         let id = new_approval_id();
         let (stop_tx, stop_rx) = watch::channel(false);
         {
@@ -2007,7 +2075,7 @@ impl KubecraftMcp {
             identity.clone(),
             params.context.clone(),
             params.namespace.clone(),
-            post_policy.server.clone(),
+            found.info.server.clone(),
             stop_tx.clone(),
         ));
         tokio::spawn(async move {
@@ -2241,6 +2309,75 @@ fn check_binding(policy: &ContextPolicy, context: &McpContext) -> Result<(), Mcp
             context.info.name
         )))
     }
+}
+
+/// Opt-in switches that guard tools on top of the namespace level.
+#[derive(Clone, Copy)]
+enum Safeguard {
+    Exec,
+    PortForward,
+}
+
+fn require_safeguard(
+    policy: &ContextPolicy,
+    context: &str,
+    safeguard: Safeguard,
+) -> Result<(), McpToolError> {
+    let (enabled, name) = match safeguard {
+        Safeguard::Exec => (policy.allow_exec, "exec"),
+        Safeguard::PortForward => (policy.allow_port_forward, "port-forward"),
+    };
+    if enabled {
+        return Ok(());
+    }
+    Err(denied(format!(
+        "{name} is disabled for context `{context}`; enable the {name} safeguard in the MCP page of Kubecraft"
+    )))
+}
+
+/// What a guarded call is about to do, checked against the policy right before the write.
+struct WriteCheck<'a> {
+    context: &'a str,
+    namespace: &'a str,
+    /// Server the call was authorized for when it started.
+    server: Option<&'a str>,
+    required: McpMode,
+    verb: &'a str,
+    safeguard: Option<Safeguard>,
+    /// Whether the user approved this call.
+    approved: bool,
+}
+
+fn check_write_allowed(
+    policy: &McpPolicy,
+    check: &WriteCheck<'_>,
+    now: i64,
+) -> Result<(), McpToolError> {
+    let context_policy = readable_context_policy(policy, check.context, now)?;
+    if !context_policy.server_matches(check.server) {
+        return Err(denied(format!(
+            "the MCP policy of context `{}` was bound to another server during the call; request the operation again",
+            check.context
+        )));
+    }
+    if let Some(safeguard) = check.safeguard {
+        require_safeguard(&context_policy, check.context, safeguard)?;
+    }
+    require_namespace_level(
+        &context_policy,
+        check.context,
+        check.namespace,
+        check.required,
+        check.verb,
+        now,
+    )?;
+    if context_policy.confirm_writes && !check.approved {
+        return Err(denied(format!(
+            "context `{}` now requires approval for modifications; request the operation again",
+            check.context
+        )));
+    }
+    Ok(())
 }
 
 fn require_namespace_level(
@@ -3077,6 +3214,105 @@ mod tests {
             &[],
             server
         ));
+    }
+
+    #[test]
+    fn writes_are_checked_against_the_latest_policy() {
+        let server = Some("https://prod:6443");
+        let denial = |change: &dyn Fn(&mut ContextPolicy), check: &dyn Fn(&mut WriteCheck<'_>)| {
+            let mut context = ContextPolicy {
+                enabled: true,
+                mode: McpMode::Modify,
+                server: server.map(str::to_owned),
+                allow_exec: true,
+                write_expires_at: Some(200),
+                ..ContextPolicy::default()
+            };
+            context.confirm_writes = false;
+            change(&mut context);
+            let mut policy = McpPolicy::default();
+            policy.contexts.insert("prod".to_owned(), context);
+            let mut call = WriteCheck {
+                context: "prod",
+                namespace: "app",
+                server,
+                required: McpMode::Modify,
+                verb: "modifying",
+                safeguard: Some(Safeguard::Exec),
+                approved: false,
+            };
+            check(&mut call);
+            check_write_allowed(&policy, &call, 100)
+                .err()
+                .map(|error| error.0)
+        };
+        let denied_with = |change: &dyn Fn(&mut ContextPolicy), text: &str| {
+            let message = denial(change, &|_| {}).expect("denied");
+            assert!(message.starts_with("denied: "), "{message}");
+            assert!(message.contains(text), "{message}");
+        };
+        assert_eq!(denial(&|_| {}, &|_| {}), None);
+        denied_with(&|policy| policy.write_expires_at = Some(100), "expired");
+        denied_with(&|policy| policy.mode = McpMode::ReadOnly, "requires");
+        denied_with(&|policy| policy.enabled = false, "disabled");
+        denied_with(&|policy| policy.allow_exec = false, "exec is disabled");
+        denied_with(
+            &|policy| policy.server = Some("https://other:6443".to_owned()),
+            "another server",
+        );
+        denied_with(&|policy| policy.confirm_writes = true, "requires approval");
+        assert_eq!(
+            denial(&|policy| policy.confirm_writes = true, &|call| call
+                .approved =
+                true),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_secret_values_are_refused_without_being_repeated() {
+        for field in ["data", "stringData"] {
+            for value in [json!("sensitive-text"), json!(["sensitive-text"])] {
+                let error = validate_secret_fields(&json!({"kind": "Secret", field: value}))
+                    .expect_err("refused");
+                assert!(error.0.contains(field));
+                assert!(!error.0.contains("sensitive-text"));
+            }
+        }
+        assert!(
+            validate_secret_fields(&json!({"data": {"a": "eA=="}, "stringData": null})).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn approvals_beyond_the_cap_are_refused_immediately() {
+        let mcp = KubecraftMcp::default();
+        let _held = mcp
+            .approval_slots
+            .try_acquire_many(MAX_PENDING_APPROVALS as u32)
+            .expect("slots");
+        let identity = ClientIdentity {
+            name: "Cursor".to_owned(),
+            version: String::new(),
+        };
+        let prompt = ApprovalPrompt {
+            namespace: None,
+            tool: "delete_resource",
+            context: "prod",
+            resource: None,
+            name: None,
+            action: ApprovalAction::Delete,
+            replicas: None,
+            command: None,
+            remote_port: None,
+            details: ApprovalDetails::default(),
+            diff: None,
+        };
+        let error = mcp
+            .request_approval(&identity, prompt)
+            .await
+            .expect_err("refused");
+        assert!(error.0.contains("already waiting"));
     }
 
     #[test]

@@ -35,7 +35,9 @@ Access is **denied by default**. The MCP page has three tabs:
 - **Access** selects a cluster/context and edits its policy:
   - an `Enabled` switch;
   - a default rule and namespace rules with four levels:
-    - `disabled` (Blocked): no request may use that scope;
+    - `disabled` (Blocked): no request may name that scope. Listing across all namespaces
+      still reads its objects from the API server, and the server drops them before
+      answering;
     - `read-only`: list, get, pod logs (when the logs flag is on), metrics;
     - `modify`: read plus create, update, patch and scale — **not** delete;
     - `full`: `modify` plus delete.
@@ -159,7 +161,8 @@ the resolved context before access.
   Previews are built from the normalized object that is sent, with the name, namespace,
   kind and apiVersion forced to the requested target.
 - Approval files are published atomically and never replaced, so neither process can read a
-  partial request and the first decision wins. On Unix, approvals and journal writes fail
+  partial request and the first decision wins. A decision made after the 60-second deadline
+  is refused, and one server process waits for at most 16 approvals at a time. On Unix, approvals and journal writes fail
   when their directory or files cannot be restricted to the owner.
 - Approval requests cap manifests at 128 KiB, 32 nesting levels, 50,000 values and 1 MiB of
   strings after YAML alias expansion, exec commands at 64
@@ -167,12 +170,14 @@ the resolved context before access.
   field; activity appends are serialized under a lock, write the full line atomically and
   rotate before crossing the 2 MiB cap.
 - `apply_resource` and `scale_resource` ask for approval when `confirm_writes` is enabled,
-  and Secret writes always ask for approval. `delete_resource` always asks; `exec_pod` and
+  and Secret writes always ask for approval. A Secret whose `data` or `stringData` is not a
+  map is refused before any approval. `delete_resource` always asks; `exec_pod` and
   `port_forward` always ask and additionally require their safeguard flag and a namespace
   rule of at least `modify`.
 - `write_expires_at` is an absolute Unix timestamp. After it passes, every `modify` and
   `full` default/rule level is treated as `read-only` (blocked rules stay blocked) on the
-  server, even when the app is closed. The app shows the remaining time and a `Renew`
+  server, even when the app is closed. The policy is read again right before each write is
+  sent, so revoking or expiring access also stops calls in progress up to that point. The app shows the remaining time and a `Renew`
   action; applying unrelated policy changes does not silently extend an unchanged expiry.
 - Client identity comes from the MCP `initialize` handshake `clientInfo` (name and
   version). Names are **self-declared by the client**, so the `blocked_clients` list and the
@@ -205,7 +210,7 @@ client names.
 | `apply_resource` | `context`, `resource`, `namespace`, `name`, `manifest` (JSON/YAML object) | Creates or replaces one namespaced built-in resource. Requires `modify` or `full`; approval is requested when `confirm_writes` is on, and Secret writes always require approval. Metadata name/namespace and kind/apiVersion are enforced to the requested target; server-owned metadata and create status are stripped, and Secret values are redacted in the returned object while approval previews mark changed/added/removed secret keys without values. Errors if the resource or manifest kind mismatches. |
 | `scale_resource` | `context`, `resource`, `namespace`, `name`, `replicas` | Scales a Deployment, StatefulSet, ReplicaSet or ReplicationController via a merge patch on `spec.replicas` (carrying approved `metadata.uid`/`metadata.resourceVersion` preconditions so concurrent changes fail). Requires `modify` or `full`; approval when `confirm_writes` is on. |
 | `delete_resource` | `context`, `resource`, `namespace`, `name` | Deletes one namespaced resource. Requires `full` and always asks for interactive approval. |
-| `exec_pod` | `context`, `namespace`, `pod`, optional `container`, `command` array | Runs one non-interactive command to completion (20 s timeout for the command itself; connecting and waiting for approval are not included, 512 KiB stdout / 64 KiB stderr caps). Requires `allow_exec`, a namespace level of at least `modify`, and interactive approval on every call; the pod UID is captured before approval and re-verified after it. |
+| `exec_pod` | `context`, `namespace`, `pod`, optional `container`, `command` array | Runs one non-interactive command to completion (20 s timeout covering the pod attach and the command, but not the MCP client connection or the approval wait, 512 KiB stdout / 64 KiB stderr caps). Requires `allow_exec`, a namespace level of at least `modify`, and interactive approval on every call; the pod UID is captured before approval and re-verified after it. |
 | `port_forward` | `context`, `namespace`, `target_kind` (`pod`/`service`), `name`, `remote_port`, optional `local_port` | Opens a loopback-only (`127.0.0.1`) port-forward while the stdio server process runs and returns `{id, local_port, resolved_pod, pod_port}`. Requires `allow_port_forward`, a namespace level of at least `modify`, and interactive approval on every call; approval shows the resolved pod/pod port and requested local port, and target/service and resolved pod UIDs are re-verified after approval. At most 16 active forwards; the policy and the kubeconfig context are re-checked every 5 seconds, so a forward stops when its access expires or is revoked, its client is blocked, the context is removed or points to another server, or either file cannot be read; dead forwards are removed from the registry when their task ends, and all forwards stop when the MCP server process exits. |
 | `stop_port_forward` | `id` | Stops a forward opened by the same declared client name. |
 

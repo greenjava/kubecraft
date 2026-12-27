@@ -222,23 +222,36 @@ fn acquire_lock(path: &Path) -> Result<fs::File, CoreError> {
     Ok(lock)
 }
 
-/// Publishes a new owner-only file atomically, failing when `path` already exists.
+/// Publishes a new owner-only file atomically, failing when `path` already exists or, when
+/// a deadline is given, once it has passed.
 ///
 /// The app and the server poll these files, so a reader must never observe a partially
 /// written request (which would be pruned as malformed) or decision.
-fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(format!(".{}{TEMP_SUFFIX}", new_approval_id()));
-    let temp = PathBuf::from(temp);
-    let result = write_private_file(&temp, bytes).and_then(|()| publish_new(&temp, path));
+fn write_new_private(path: &Path, text: &str, not_after: Option<i64>) -> Result<(), CoreError> {
+    let temp = temp_sibling(path);
+    let result = write_private_file(&temp, format!("{text}\n").as_bytes())
+        .and_then(|()| publish_new(&temp, path, not_after));
     let _ = fs::remove_file(&temp);
     result
 }
 
+fn temp_sibling(path: &Path) -> PathBuf {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}{TEMP_SUFFIX}", new_approval_id()));
+    PathBuf::from(temp)
+}
+
 /// Moves a complete file into place without replacing an existing one. Rename alone would
 /// replace it, so every writer serializes the check and the rename between processes.
-fn publish_new(temp: &Path, path: &Path) -> Result<(), CoreError> {
+fn publish_new(temp: &Path, path: &Path, not_after: Option<i64>) -> Result<(), CoreError> {
     let _lock = acquire_lock(&path.with_file_name(PUBLISH_LOCK_FILE))?;
+    // Waiting for the lock may have outlasted the deadline.
+    if not_after.is_some_and(|deadline| now_unix() >= deadline) {
+        return Err(CoreError::Store(format!(
+            "{}: the approval request has expired",
+            path.display()
+        )));
+    }
     if path.exists() {
         return Err(CoreError::Store(format!(
             "{}: already exists",
@@ -248,20 +261,19 @@ fn publish_new(temp: &Path, path: &Path) -> Result<(), CoreError> {
     fs::rename(temp, path).map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
 }
 
-/// Writes a user-chosen export file, readable by its owner only on Unix.
+/// Writes a user-chosen export file, readable by its owner only on Unix. The complete file
+/// replaces the destination, so a failure keeps the previous export and a symbolic link at
+/// that path is replaced rather than followed.
 pub fn write_private_export(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    let store_error =
-        |error: std::io::Error| CoreError::Store(format!("{}: {error}", path.display()));
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let temp = temp_sibling(path);
+    let result = write_private_file(&temp, bytes).and_then(|()| {
+        fs::rename(&temp, path)
+            .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    let mut file = options.open(path).map_err(store_error)?;
-    restrict_to_owner(path, 0o600)?;
-    file.write_all(bytes).map_err(store_error)
+    result
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -276,7 +288,6 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         .open(path)
         .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
     file.write_all(bytes)
-        .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.sync_all())
         .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
 }
@@ -316,7 +327,7 @@ fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<()
             "approval request exceeds {MAX_APPROVAL_BYTES} bytes"
         )));
     }
-    write_new_private(&request_path(dir, &request.id), text.as_bytes())
+    write_new_private(&request_path(dir, &request.id), &text, None)
 }
 
 /// Writes an approval request file that the desktop app can display.
@@ -350,7 +361,7 @@ fn write_approval_decision_in(dir: &Path, id: &str, approved: bool) -> Result<()
     };
     let text = serde_json::to_string_pretty(&decision)
         .map_err(|error| CoreError::Store(error.to_string()))?;
-    write_new_private(&response_path(dir, id), text.as_bytes())
+    write_new_private(&response_path(dir, id), &text, Some(request.expires_at))
 }
 
 /// Records the user's decision for a pending approval request.
@@ -468,10 +479,15 @@ fn pending_approvals_in(dir: &Path, now: i64) -> Result<Vec<ApprovalRequest>, Co
         if response_exists {
             continue;
         }
-        requests.push(request);
+        // Keep only the oldest requests while scanning, so the list stays bounded.
+        let position = requests.partition_point(|other: &ApprovalRequest| {
+            (other.created_at, &other.id) < (request.created_at, &request.id)
+        });
+        if position < MAX_PENDING_APPROVALS {
+            requests.insert(position, request);
+            requests.truncate(MAX_PENDING_APPROVALS);
+        }
     }
-    requests.sort_by_key(|request| (request.created_at, request.id.clone()));
-    requests.truncate(MAX_PENDING_APPROVALS);
     Ok(requests)
 }
 
@@ -716,8 +732,11 @@ mod tests {
     fn private_files_are_published_whole_and_never_replaced() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("a.response.json");
-        write_new_private(&path, b"first").expect("write");
-        assert!(write_new_private(&path, b"second").is_err());
+        write_new_private(&path, "first", None).expect("write");
+        assert!(write_new_private(&path, "second", None).is_err());
+        let late = dir.path().join("b.response.json");
+        assert!(write_new_private(&late, "late", Some(now_unix())).is_err());
+        assert!(!late.exists());
         assert_eq!(fs::read(&path).expect("read"), b"first\n");
         let leftovers = fs::read_dir(dir.path())
             .expect("dir")
@@ -737,9 +756,7 @@ mod tests {
                     let path = &path;
                     scope.spawn(move || {
                         let text = index.to_string();
-                        write_new_private(path, text.as_bytes())
-                            .is_ok()
-                            .then_some(text)
+                        write_new_private(path, &text, None).is_ok().then_some(text)
                     })
                 })
                 .collect();
@@ -790,6 +807,23 @@ mod tests {
         assert_eq!(fs::read(&path).expect("read"), b"[]");
         let mode = fs::metadata(&path).expect("meta").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+
+        // A link at the chosen path is replaced; the file it points to is left alone.
+        let target = dir.path().join("target");
+        fs::write(&target, "keep").expect("write");
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        write_private_export(&link, b"[]").expect("export");
+        assert_eq!(fs::read(&target).expect("read"), b"keep");
+        assert_eq!(fs::read(&link).expect("read"), b"[]");
+
+        // A failed export leaves the previous content and no temporary file.
+        let blocked = dir.path().join("blocked");
+        fs::create_dir_all(blocked.join("child")).expect("dir");
+        let before = fs::read_dir(dir.path()).expect("dir").count();
+        assert!(write_private_export(&blocked, b"[]").is_err());
+        assert!(blocked.join("child").exists());
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), before);
     }
 
     #[test]
