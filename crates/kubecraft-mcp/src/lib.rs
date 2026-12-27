@@ -23,7 +23,9 @@ use kubecraft_core::mcp_runtime::{
     ApprovalRequest, MAX_PENDING_APPROVALS, append_activity, new_approval_id,
     read_approval_decision, remove_approval_files, write_approval_request,
 };
-use kubecraft_core::portforward::{PortForwardEvent, PortForwardSpec, PortForwardTarget};
+use kubecraft_core::portforward::{
+    PortForwardEvent, PortForwardSpec, PortForwardTarget, ResolvedTarget,
+};
 use kubecraft_core::resources::{
     RawListQuery, ResourceDef, get_raw_resource, get_raw_resource_opt, list_raw_resources,
     resource_def_by_plural,
@@ -678,10 +680,13 @@ impl KubecraftMcp {
             diff: prompt.diff.map(|diff| diff.text),
         };
         let write_id = id.clone();
-        tokio::task::spawn_blocking(move || write_approval_request(&request))
+        let queued = tokio::task::spawn_blocking(move || write_approval_request(&request))
             .await
             .map_err(|error| format!("approval task failed: {error}"))?
             .map_err(|error| format!("could not write approval request: {error}"))?;
+        if !queued {
+            return Err(too_many_approvals());
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS);
         loop {
             let poll_id = write_id.clone();
@@ -2102,6 +2107,7 @@ impl KubecraftMcp {
             found.info.server.clone(),
             stop_tx.clone(),
         ));
+        let spec = pin_to_approved_pod(spec, &resolved);
         tokio::spawn(async move {
             kubecraft_core::portforward::run_port_forward_with_client_resolved(
                 spec,
@@ -2539,6 +2545,16 @@ fn validate_list_access(
     Ok(())
 }
 
+/// A Service forward would follow its selector to pods the approver never saw, so the
+/// forward targets the approved pod and port only.
+fn pin_to_approved_pod(mut spec: PortForwardSpec, resolved: &ResolvedTarget) -> PortForwardSpec {
+    spec.target = PortForwardTarget::Pod {
+        name: resolved.pod.clone(),
+    };
+    spec.remote_port = resolved.port;
+    spec
+}
+
 /// Whether a pod metrics sample is inside the requested and readable namespaces.
 fn metric_sample_readable(
     sample_namespace: Option<&str>,
@@ -2551,7 +2567,8 @@ fn metric_sample_readable(
     }
     match sample_namespace {
         Some(namespace) => policy.access_for_namespace(namespace, now).allows_read(),
-        None => policy.effective_default_mode(now).allows_read(),
+        // Pod metrics are namespaced: without one, the namespace rules cannot be applied.
+        None => false,
     }
 }
 
@@ -2677,7 +2694,7 @@ fn unknown_context(context: &str) -> String {
     format!("context `{context}` was not found in any kubeconfig")
 }
 
-fn compact_json(value: &Value) -> String {
+fn compact_json(value: &Value, truncated: &mut bool) -> String {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "?".to_owned());
     if text.len() <= 240 {
         text
@@ -2686,12 +2703,15 @@ fn compact_json(value: &Value) -> String {
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
+        *truncated = true;
         format!("{}…", &text[..end])
     }
 }
 
 fn build_diff(old: Option<&Value>, new: &Value) -> Option<ApprovalDiff> {
     let mut lines = Vec::new();
+    // Set when a long value is cut, which can hide what changes in it.
+    let mut truncated = false;
     match old {
         None => {
             let text = serde_json::to_string_pretty(new).ok()?;
@@ -2699,10 +2719,10 @@ fn build_diff(old: Option<&Value>, new: &Value) -> Option<ApprovalDiff> {
                 lines.push(format!("+ {line}"));
             }
         }
-        Some(old) => diff_values("", old, new, &mut lines, 0),
+        Some(old) => diff_values("", old, new, &mut lines, &mut truncated, 0),
     }
     // One extra line is collected so the approver is told when changes are hidden.
-    let mut truncated = lines.len() > MAX_APPROVAL_DIFF_LINES;
+    truncated |= lines.len() > MAX_APPROVAL_DIFF_LINES;
     lines.truncate(MAX_APPROVAL_DIFF_LINES);
     let mut text = lines.join("\n");
     if text.len() > MAX_APPROVAL_DIFF_BYTES {
@@ -2716,7 +2736,14 @@ fn build_diff(old: Option<&Value>, new: &Value) -> Option<ApprovalDiff> {
     Some(ApprovalDiff { text, truncated })
 }
 
-fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, depth: usize) {
+fn diff_values(
+    path: &str,
+    old: &Value,
+    new: &Value,
+    lines: &mut Vec<String>,
+    truncated: &mut bool,
+    depth: usize,
+) {
     if lines.len() > MAX_APPROVAL_DIFF_LINES {
         return;
     }
@@ -2727,9 +2754,15 @@ fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, de
             for index in 0..old_items.len().max(new_items.len()) {
                 let child = format!("{path}[{index}]");
                 match (old_items.get(index), new_items.get(index)) {
-                    (Some(old), Some(new)) => diff_values(&child, old, new, lines, depth + 1),
-                    (Some(old), None) => lines.push(format!("- {child}: {}", compact_json(old))),
-                    (None, Some(new)) => lines.push(format!("+ {child}: {}", compact_json(new))),
+                    (Some(old), Some(new)) => {
+                        diff_values(&child, old, new, lines, truncated, depth + 1)
+                    }
+                    (Some(old), None) => {
+                        lines.push(format!("- {child}: {}", compact_json(old, truncated)))
+                    }
+                    (None, Some(new)) => {
+                        lines.push(format!("+ {child}: {}", compact_json(new, truncated)))
+                    }
                     (None, None) => {}
                 }
                 if lines.len() > MAX_APPROVAL_DIFF_LINES {
@@ -2764,9 +2797,15 @@ fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, de
                     format!("{path}.{key}")
                 };
                 match (old_map.get(key), new_map.get(key)) {
-                    (Some(old), Some(new)) => diff_values(&child, old, new, lines, depth + 1),
-                    (Some(old), None) => lines.push(format!("- {child}: {}", compact_json(old))),
-                    (None, Some(new)) => lines.push(format!("+ {child}: {}", compact_json(new))),
+                    (Some(old), Some(new)) => {
+                        diff_values(&child, old, new, lines, truncated, depth + 1)
+                    }
+                    (Some(old), None) => {
+                        lines.push(format!("- {child}: {}", compact_json(old, truncated)))
+                    }
+                    (None, Some(new)) => {
+                        lines.push(format!("+ {child}: {}", compact_json(new, truncated)))
+                    }
                     (None, None) => {}
                 }
                 if lines.len() > MAX_APPROVAL_DIFF_LINES {
@@ -2776,8 +2815,8 @@ fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, de
         }
         _ if old != new => {
             let label = if path.is_empty() { "<root>" } else { path };
-            lines.push(format!("- {label}: {}", compact_json(old)));
-            lines.push(format!("+ {label}: {}", compact_json(new)));
+            lines.push(format!("- {label}: {}", compact_json(old, truncated)));
+            lines.push(format!("+ {label}: {}", compact_json(new, truncated)));
         }
         _ => {}
     }
@@ -3181,6 +3220,13 @@ mod tests {
     }
 
     #[test]
+    fn diffs_report_cut_values() {
+        let value = |end: &str| json!({"data": {"config": format!("{}{end}", "x".repeat(400))}});
+        let diff = build_diff(Some(&value("a")), &value("b")).expect("diff");
+        assert!(diff.truncated);
+    }
+
+    #[test]
     fn diffs_only_hide_server_fields_of_the_object_metadata() {
         let object = |uid: &str| {
             json!({
@@ -3197,10 +3243,38 @@ mod tests {
     }
 
     #[test]
+    fn service_forwards_stay_on_the_approved_pod() {
+        let spec = PortForwardSpec {
+            context: "prod".to_owned(),
+            kubeconfig: None,
+            namespace: "app".to_owned(),
+            target: PortForwardTarget::Service {
+                name: "api".to_owned(),
+            },
+            remote_port: 80,
+            local_port: None,
+            auto_start: true,
+            http_port_hint: None,
+            https_port_hint: None,
+        };
+        let resolved = ResolvedTarget {
+            pod: "api-1".to_owned(),
+            port: 8080,
+            service_port: Some(80),
+            target_uid: None,
+            pod_uid: None,
+        };
+        let pinned = pin_to_approved_pod(spec, &resolved);
+        assert!(matches!(pinned.target, PortForwardTarget::Pod { name } if name == "api-1"));
+        assert_eq!(pinned.remote_port, 8080);
+    }
+
+    #[test]
     fn metric_samples_follow_the_requested_and_readable_namespaces() {
         let policy = configured_policy(McpMode::ReadOnly, &[("blocked", McpMode::Disabled)]);
         assert!(metric_sample_readable(Some("app"), None, &policy, 0));
         assert!(!metric_sample_readable(Some("blocked"), None, &policy, 0));
+        assert!(!metric_sample_readable(None, None, &policy, 0));
         assert!(!metric_sample_readable(
             Some("app"),
             Some("other"),

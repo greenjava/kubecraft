@@ -793,6 +793,8 @@ struct McpApplyConfirm {
     updates: BTreeMap<String, ContextPolicy>,
     blocked_clients: Option<Vec<String>>,
     write_contexts: Vec<String>,
+    /// Drafts as they were when the confirmation opened.
+    drafts: BTreeMap<String, ContextPolicy>,
 }
 
 #[derive(Default)]
@@ -3294,6 +3296,7 @@ impl KubecraftApp {
                 updates,
                 blocked_clients: None,
                 write_contexts,
+                drafts: self.mcp_drafts.clone(),
             });
         } else {
             self.mcp_drafts.extend(updates.clone());
@@ -3312,7 +3315,7 @@ impl KubecraftApp {
             return;
         };
         // Drafts stay untouched until here, so cancelling keeps their deadline.
-        self.mcp_drafts.extend(confirm.updates.clone());
+        adopt_submitted_drafts(&mut self.mcp_drafts, &confirm.drafts, &confirm.updates);
         self.save_mcp_policy_pending(McpPendingSave {
             updates: confirm.updates,
             blocked_clients: confirm.blocked_clients,
@@ -11459,6 +11462,20 @@ impl Drop for KubecraftApp {
 
 // ------------------------------------------------------------------ widgets
 
+/// Gives drafts the submitted values, so a successful save clears them. A draft edited
+/// since `snapshot` is left alone and stays unapplied.
+fn adopt_submitted_drafts(
+    drafts: &mut BTreeMap<String, ContextPolicy>,
+    snapshot: &BTreeMap<String, ContextPolicy>,
+    submitted: &BTreeMap<String, ContextPolicy>,
+) {
+    for (context, update) in submitted {
+        if drafts.get(context) == snapshot.get(context) {
+            drafts.insert(context.clone(), update.clone());
+        }
+    }
+}
+
 fn mcp_write_access_expanded(saved: &ContextPolicy, draft: &ContextPolicy, now: i64) -> bool {
     if !draft.enabled || !draft.has_write_access_at(now) {
         return false;
@@ -16083,5 +16100,17 @@ mod tests {
         let other = mcp_client_snippet_for(McpClientChoice::Cursor, &args);
         let parsed: serde_json::Value = serde_json::from_str(&other).expect("valid JSON");
         assert_eq!(parsed["mcpServers"]["kubecraft"]["command"], "kubecraft");
+    }
+
+    #[test]
+    fn drafts_edited_during_the_confirmation_are_kept() {
+        let policy = |deadline| ContextPolicy {
+            write_expires_at: Some(deadline),
+            ..ContextPolicy::default()
+        };
+        let map = |a, b| BTreeMap::from([("a".to_owned(), policy(a)), ("b".to_owned(), policy(b))]);
+        let mut drafts = map(1, 5);
+        adopt_submitted_drafts(&mut drafts, &map(1, 2), &map(3, 4));
+        assert_eq!(drafts, map(3, 5));
     }
 }

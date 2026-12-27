@@ -316,7 +316,7 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, CoreError> {
     Ok(Some(bytes))
 }
 
-fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<(), CoreError> {
+fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<bool, CoreError> {
     if !is_safe_id(&request.id) {
         return Err(CoreError::Invalid(
             "approval request id contains invalid characters".to_owned(),
@@ -334,15 +334,15 @@ fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<()
     // directory: a request the app would not list must not wait unseen.
     let _lock = acquire_lock(&dir.join(REQUEST_LOCK_FILE))?;
     if pending_approvals_in(dir, now_unix())?.len() >= MAX_PENDING_APPROVALS {
-        return Err(CoreError::Store(format!(
-            "{MAX_PENDING_APPROVALS} requests are already waiting for approval; answer them on the Activity tab of Kubecraft first"
-        )));
+        return Ok(false);
     }
-    write_new_private(&request_path(dir, &request.id), &text, None)
+    write_new_private(&request_path(dir, &request.id), &text, None)?;
+    Ok(true)
 }
 
-/// Writes an approval request file that the desktop app can display.
-pub fn write_approval_request(request: &ApprovalRequest) -> Result<(), CoreError> {
+/// Writes an approval request file that the desktop app can display. Returns `false`,
+/// writing nothing, when the queue shared by all server processes is full.
+pub fn write_approval_request(request: &ApprovalRequest) -> Result<bool, CoreError> {
     write_approval_request_in(&approval_dir()?, request)
 }
 
@@ -801,12 +801,12 @@ mod tests {
             .expect("request")
         };
         for index in 0..MAX_PENDING_APPROVALS {
-            write_approval_request_in(dir.path(), &request(index)).expect("write");
+            assert!(write_approval_request_in(dir.path(), &request(index)).expect("write"));
         }
         let extra = request(MAX_PENDING_APPROVALS);
-        write_approval_request_in(dir.path(), &extra).expect_err("queue is full");
+        assert!(!write_approval_request_in(dir.path(), &extra).expect("queue is full"));
         write_approval_decision_in(dir.path(), "r0", false).expect("decide");
-        write_approval_request_in(dir.path(), &extra).expect("a slot is free again");
+        assert!(write_approval_request_in(dir.path(), &extra).expect("a slot is free again"));
     }
 
     #[test]
@@ -830,6 +830,15 @@ mod tests {
         assert_eq!(pending.len(), MAX_PENDING_APPROVALS);
         assert_eq!(pending[0].created_at, now - 19);
         assert_eq!(pending[15].created_at, now - 4);
+    }
+
+    #[test]
+    fn exports_replace_an_existing_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("export.json");
+        fs::write(&path, "a longer previous export").expect("write");
+        write_private_export(&path, b"[]").expect("export");
+        assert_eq!(fs::read(&path).expect("read"), b"[]");
     }
 
     #[cfg(unix)]
