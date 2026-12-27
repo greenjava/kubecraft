@@ -1,15 +1,44 @@
 //! Helm CLI integration for Releases and Charts pages.
 
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::error::CoreError;
 use crate::resources::{ResourceCell, ResourceList, ResourceRow, Tone};
 
-/// Lists Helm releases in every namespace using the installed `helm` binary.
-pub fn releases(kubeconfig: Option<&Path>, context: &str) -> Result<ResourceList, CoreError> {
+const HELM_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HELM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Lists Helm releases in every namespace using the configured `helm` binary.
+pub fn releases(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    binary: &str,
+) -> Result<ResourceList, CoreError> {
+    releases_impl(kubeconfig, context, binary, None)
+}
+
+/// Lists Helm releases, terminating the child promptly when `cancel` becomes true.
+pub fn releases_with_cancel(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    binary: &str,
+    cancel: &AtomicBool,
+) -> Result<ResourceList, CoreError> {
+    releases_impl(kubeconfig, context, binary, Some(cancel))
+}
+
+fn releases_impl(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    binary: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<ResourceList, CoreError> {
     let args = [
         "list",
         "--all-namespaces",
@@ -19,13 +48,35 @@ pub fn releases(kubeconfig: Option<&Path>, context: &str) -> Result<ResourceList
         "--kube-context",
         context,
     ];
-    let output = run_helm(&args, kubeconfig)?;
+    let output = run_helm_with_cancel(&args, kubeconfig, binary, cancel)?;
     parse_releases_json(&String::from_utf8_lossy(&output))
 }
 
 /// Lists configured Helm repositories for the Charts page.
-pub fn charts(kubeconfig: Option<&Path>) -> Result<ResourceList, CoreError> {
-    let output = run_helm(&["repo", "list", "--output", "json"], kubeconfig)?;
+pub fn charts(kubeconfig: Option<&Path>, binary: &str) -> Result<ResourceList, CoreError> {
+    charts_impl(kubeconfig, binary, None)
+}
+
+/// Lists configured Helm repositories, terminating the child promptly when `cancel` becomes true.
+pub fn charts_with_cancel(
+    kubeconfig: Option<&Path>,
+    binary: &str,
+    cancel: &AtomicBool,
+) -> Result<ResourceList, CoreError> {
+    charts_impl(kubeconfig, binary, Some(cancel))
+}
+
+fn charts_impl(
+    kubeconfig: Option<&Path>,
+    binary: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<ResourceList, CoreError> {
+    let output = run_helm_with_cancel(
+        &["repo", "list", "--output", "json"],
+        kubeconfig,
+        binary,
+        cancel,
+    )?;
     let text = String::from_utf8_lossy(&output);
     if text.trim().is_empty() {
         return Ok(charts_list(Vec::new()));
@@ -33,17 +84,365 @@ pub fn charts(kubeconfig: Option<&Path>) -> Result<ResourceList, CoreError> {
     parse_charts_json(&text)
 }
 
-fn run_helm(args: &[&str], kubeconfig: Option<&Path>) -> Result<Vec<u8>, CoreError> {
-    let mut command = Command::new("helm");
-    command.args(args);
+fn run_helm_with_cancel(
+    args: &[&str],
+    kubeconfig: Option<&Path>,
+    binary: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, CoreError> {
+    run_helm_with_timeout_and_cancel(args, kubeconfig, binary, HELM_TIMEOUT, cancel)
+}
+
+#[cfg(windows)]
+struct HelmJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl HelmJob {
+    fn create() -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+        // SAFETY: null attributes/name create an anonymous job object.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    fn assign(&self, child: &Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: both handles remain valid during the call.
+        unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle() as _) != 0 }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: handle is a live job object created by this type.
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HelmJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: handle is owned by this type and closed once.
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HelmJob;
+
+#[cfg(not(windows))]
+impl HelmJob {
+    fn create() -> Option<Self> {
+        None
+    }
+
+    fn assign(&self, _child: &Child) -> bool {
+        true
+    }
+}
+
+enum HelmPipe {
+    Stdout(ChildStdout),
+    Stderr(ChildStderr),
+}
+
+impl HelmPipe {
+    fn stdout(pipe: ChildStdout) -> Self {
+        Self::Stdout(pipe)
+    }
+
+    fn stderr(pipe: ChildStderr) -> Self {
+        Self::Stderr(pipe)
+    }
+
+    fn set_nonblocking(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = match self {
+                Self::Stdout(pipe) => pipe.as_raw_fd(),
+                Self::Stderr(pipe) => pipe.as_raw_fd(),
+            };
+            // SAFETY: fcntl on a valid owned pipe descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fcntl on a valid owned pipe descriptor.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn read_available(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        #[cfg(unix)]
+        {
+            loop {
+                let result = match self {
+                    Self::Stdout(pipe) => pipe.read(buffer),
+                    Self::Stderr(pipe) => pipe.read(buffer),
+                };
+                match result {
+                    Ok(count) => return Ok(Some(count)),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+            let handle = match self {
+                Self::Stdout(pipe) => pipe.as_raw_handle(),
+                Self::Stderr(pipe) => pipe.as_raw_handle(),
+            };
+            let mut available = 0_u32;
+            // SAFETY: querying the owned pipe handle for available bytes.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle as _,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(109 | 232)) {
+                    return Ok(Some(0));
+                }
+                return Err(error);
+            }
+            if available == 0 {
+                return Ok(None);
+            }
+            let limit = usize::try_from(available)
+                .unwrap_or(buffer.len())
+                .min(buffer.len());
+            let count = match self {
+                Self::Stdout(pipe) => pipe.read(&mut buffer[..limit]),
+                Self::Stderr(pipe) => pipe.read(&mut buffer[..limit]),
+            }?;
+            Ok(Some(count))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: u32) {
+    let Ok(mut taskkill) = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        match taskkill.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = taskkill.kill();
+                let _ = taskkill.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn terminate_helm_child(child: &mut Child, _job: Option<&HelmJob>) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 1 {
+            // SAFETY: kill(2) with a negative pid signals our dedicated process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(job) = _job {
+            job.terminate();
+        }
+        kill_windows_process_tree(child.id());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn append_helm_output(output: &mut Vec<u8>, bytes: &[u8], label: &str) -> Result<(), CoreError> {
+    if output.len().saturating_add(bytes.len()) > MAX_HELM_OUTPUT_BYTES {
+        return Err(CoreError::Helm(format!(
+            "helm {label} exceeded {MAX_HELM_OUTPUT_BYTES} bytes"
+        )));
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn run_helm_with_timeout_and_cancel(
+    args: &[&str],
+    kubeconfig: Option<&Path>,
+    binary: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, CoreError> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(CoreError::Helm("helm command cancelled".to_owned()));
+    }
+    let binary = binary.trim();
+    let binary = if binary.is_empty() { "helm" } else { binary };
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(path) = kubeconfig {
         command.env("KUBECONFIG", path);
     }
-    let output = command
-        .output()
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
         .map_err(|error| CoreError::Helm(format!("could not run helm: {error}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let job = HelmJob::create().filter(|job| job.assign(&child));
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        terminate_helm_child(&mut child, job.as_ref());
+        return Err(CoreError::Helm(
+            "helm output pipes were not captured".to_owned(),
+        ));
+    };
+    let mut stdout = HelmPipe::stdout(stdout);
+    let mut stderr = HelmPipe::stderr(stderr);
+    if let Err(error) = stdout
+        .set_nonblocking()
+        .and_then(|()| stderr.set_nonblocking())
+    {
+        terminate_helm_child(&mut child, job.as_ref());
+        return Err(CoreError::Helm(format!(
+            "could not configure helm output pipes: {error}"
+        )));
+    }
+    let mut stdout_output = Vec::new();
+    let mut stderr_output = Vec::new();
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
+    let mut status = None;
+    let mut buffer = [0_u8; 8192];
+    let deadline = Instant::now() + timeout;
+    while status.is_none() || !stdout_eof || !stderr_eof {
+        if cancelled() {
+            terminate_helm_child(&mut child, job.as_ref());
+            return Err(CoreError::Helm("helm command cancelled".to_owned()));
+        }
+        if Instant::now() >= deadline {
+            terminate_helm_child(&mut child, job.as_ref());
+            return Err(CoreError::Helm(format!(
+                "helm command timed out after {:.1}s",
+                timeout.as_secs_f32()
+            )));
+        }
+        let mut progressed = false;
+        if !stdout_eof {
+            match stdout.read_available(&mut buffer) {
+                Ok(Some(0)) => {
+                    stdout_eof = true;
+                    progressed = true;
+                }
+                Ok(Some(count)) => {
+                    if let Err(error) =
+                        append_helm_output(&mut stdout_output, &buffer[..count], "stdout")
+                    {
+                        terminate_helm_child(&mut child, job.as_ref());
+                        return Err(error);
+                    }
+                    progressed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_helm_child(&mut child, job.as_ref());
+                    return Err(CoreError::Helm(format!(
+                        "could not read helm stdout: {error}"
+                    )));
+                }
+            }
+        }
+        if !stderr_eof {
+            match stderr.read_available(&mut buffer) {
+                Ok(Some(0)) => {
+                    stderr_eof = true;
+                    progressed = true;
+                }
+                Ok(Some(count)) => {
+                    if let Err(error) =
+                        append_helm_output(&mut stderr_output, &buffer[..count], "stderr")
+                    {
+                        terminate_helm_child(&mut child, job.as_ref());
+                        return Err(error);
+                    }
+                    progressed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_helm_child(&mut child, job.as_ref());
+                    return Err(CoreError::Helm(format!(
+                        "could not read helm stderr: {error}"
+                    )));
+                }
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    status = Some(exit);
+                    progressed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_helm_child(&mut child, job.as_ref());
+                    return Err(CoreError::Helm(format!("could not wait for helm: {error}")));
+                }
+            }
+        }
+        if !progressed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+    let Some(status) = status else {
+        terminate_helm_child(&mut child, job.as_ref());
+        return Err(CoreError::Helm(
+            "helm process status was not captured".to_owned(),
+        ));
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_output).trim().to_owned();
         if stderr.contains("no repositories") {
             return Ok(Vec::new());
         }
@@ -53,7 +452,7 @@ fn run_helm(args: &[&str], kubeconfig: Option<&Path>) -> Result<Vec<u8>, CoreErr
             stderr
         }));
     }
-    Ok(output.stdout)
+    Ok(stdout_output)
 }
 
 fn parse_releases_json(text: &str) -> Result<ResourceList, CoreError> {
@@ -176,6 +575,98 @@ mod tests {
         assert_eq!(list.rows[0].cells[2].tone, Tone::Error);
         assert_eq!(list.rows[1].cells[0].text, "3");
         assert_eq!(list.rows[1].cells[3].text, "api-1.2.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_helm_binary_is_terminated_at_deadline() {
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let error = run_helm_with_timeout_and_cancel(
+            &["-c", "sleep 30"],
+            None,
+            "sh",
+            Duration::from_millis(150),
+            None,
+        )
+        .expect_err("slow helm should time out");
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helm_descendant_holding_pipes_is_terminated_at_deadline() {
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let error = run_helm_with_timeout_and_cancel(
+            &["-c", "sleep 30 & exit 0"],
+            None,
+            "sh",
+            Duration::from_millis(150),
+            None,
+        )
+        .expect_err("descendant holding stdout should hit the deadline");
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_helm_command_is_terminated_promptly() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            run_helm_with_timeout_and_cancel(
+                &["-c", "sleep 30"],
+                None,
+                "sh",
+                Duration::from_secs(30),
+                Some(worker_cancel.as_ref()),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        cancel.store(true, Ordering::Relaxed);
+        let error = worker
+            .join()
+            .expect("worker thread should not panic")
+            .expect_err("cancelled helm should fail");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "unexpected error: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pre_cancelled_releases_fails_before_spawning() {
+        let cancel = AtomicBool::new(true);
+        let error = releases_with_cancel(None, "dev", "kubecraft-no-such-helm-binary", &cancel)
+            .expect_err("cancelled helm should fail");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_helm_binary_reports_helm_error() {
+        let error = releases(None, "dev", "kubecraft-no-such-helm-binary")
+            .expect_err("missing helm binary should fail");
+        assert!(matches!(error, CoreError::Helm(_)));
+        assert!(error.to_string().starts_with("Helm:"));
     }
 
     #[test]

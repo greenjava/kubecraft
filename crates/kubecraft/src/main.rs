@@ -21,7 +21,7 @@ Usage: kubecraft [options]
 
 Options:
   --kubeconfig <file>    Use this kubeconfig instead of $KUBECONFIG or ~/.kube/config
-  --language <code>      Interface language (English: en)
+  --language <code>      Interface language (en, fr)
   --page <view>          Start on overview, pods, welcome, add-cluster, extensions, mcp or portforwarding
   --light                Start with the light theme
   --help, -h             Show this help
@@ -42,7 +42,9 @@ fn parse_args() -> Result<Args, String> {
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--help" | "-h" => help = true,
-            "--light" => options.dark = false,
+            "--light" => {
+                options.theme_override = Some(kubecraft_core::preferences::ThemeMode::Light)
+            }
             "--kubeconfig" => {
                 let path = args
                     .next()
@@ -477,11 +479,13 @@ fn main() -> eframe::Result {
     let mut options = args.options;
     options.preferences = preferences;
     options.preferences_error = preferences_error;
-    if let Some(language) = &options.language
-        && !kubecraft_l10n::set_language(language)
-    {
-        eprintln!("Unknown language {language}. Try --help.");
-        std::process::exit(2);
+    if let Some(language) = &options.language {
+        if !kubecraft_l10n::set_language(language) {
+            eprintln!("Unknown language {language}. Try --help.");
+            std::process::exit(2);
+        }
+    } else if !kubecraft_l10n::set_language(&options.preferences.language) {
+        let _ = kubecraft_l10n::set_language("en");
     }
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

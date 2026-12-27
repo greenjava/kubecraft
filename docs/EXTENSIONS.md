@@ -1,8 +1,8 @@
 # Kubecraft extensions
 
 Kubecraft runs WebAssembly extensions in an embedded Wasmi host. An extension is a
-folder under `<config>/extensions/` (Linux: `~/.config/kubecraft/extensions/`,
-override with `KUBECRAFT_EXTENSIONS_DIR`) containing:
+folder under `<config>/extensions/` (Linux: `~/.config/kubecraft/extensions/`; override
+with `KUBECRAFT_EXTENSIONS_DIR` or the Extensions folder in Settings) containing:
 
 - `extension.toml` — manifest (id, name, version, `api_version = 1`, capabilities);
 - `extension.wasm` — WebAssembly module (or `extension.wat` text during development).

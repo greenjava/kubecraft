@@ -35,6 +35,15 @@ pub fn offered_languages() -> Vec<&'static str> {
     languages().iter().map(|(language, _)| *language).collect()
 }
 
+/// Human-readable name of a language code, in that language.
+pub fn language_name(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "fr" => "Français",
+        other => other,
+    }
+}
+
 /// The active language code.
 pub fn current_language() -> String {
     selected()
@@ -177,6 +186,47 @@ mod tests {
     #[test]
     fn unknown_message_falls_back_to_its_id() {
         assert_eq!(text("no-such-message-id"), "no-such-message-id");
+    }
+
+    #[test]
+    fn french_catalog_parses_all_files_and_formats_arguments() {
+        assert_eq!(
+            format_in("fr", "settings-title").as_deref(),
+            Some("Paramètres")
+        );
+        assert_eq!(
+            format_in("fr", "overview-title").as_deref(),
+            Some("Cluster")
+        );
+        assert_eq!(format_in("fr", "col-name").as_deref(), Some("Nom"));
+        assert_eq!(format_in("fr", "mcp-title").as_deref(), Some("Serveur MCP"));
+        assert_eq!(format_in("fr", "nav-favorites").as_deref(), Some("Favoris"));
+        assert_eq!(
+            format_in("fr", "portforward-title").as_deref(),
+            Some("Redirection de ports")
+        );
+        let mut args = FluentArgs::new();
+        args.set("path", "/tmp/ext");
+        assert_eq!(
+            format_in_with_args("fr", "settings-extensions-active", Some(&args)).as_deref(),
+            Some("Dossier actif : /tmp/ext")
+        );
+        let mut count = FluentArgs::new();
+        count.set("count", 2_i64);
+        assert_eq!(
+            format_in_with_args("fr", "portforward-items-count", Some(&count)).as_deref(),
+            Some("2 éléments")
+        );
+    }
+
+    #[test]
+    fn shipped_languages_have_display_names() {
+        let languages = offered_languages();
+        assert!(languages.contains(&"en"));
+        assert!(languages.contains(&"fr"));
+        assert_eq!(language_name("en"), "English");
+        assert_eq!(language_name("fr"), "Français");
+        assert_eq!(language_name("xx"), "xx");
     }
 
     #[test]
