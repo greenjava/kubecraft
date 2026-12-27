@@ -298,6 +298,8 @@ pub fn normalize_apply_manifest(
         .as_object_mut()
         .ok_or_else(|| CoreError::Invalid("the manifest metadata must be an object".to_owned()))?;
     metadata.insert("name".to_owned(), name.into());
+    // The UID comes from the object being replaced, never from the client.
+    metadata.remove("uid");
     match (def.namespaced, namespace) {
         (true, Some(namespace)) => {
             metadata.insert("namespace".to_owned(), namespace.into());
@@ -327,7 +329,7 @@ pub fn normalize_apply_manifest(
 /// Creates or replaces a built-in resource using an already connected client.
 ///
 /// The caller enforces the MCP policy and passes the resourceVersion it approved for an
-/// update (`None` creates a new object). Kubernetes rejects a replace whose approved
+/// update (`None` creates a new object) with the UID of that object. Kubernetes rejects a replace whose approved
 /// resourceVersion is stale or a create whose name already exists, so the approved diff
 /// cannot overwrite a concurrent or recreated object. Server-owned metadata and status
 /// are stripped on create so manifests copied from a fetched object can be re-created.
@@ -337,6 +339,7 @@ pub async fn apply_raw_resource_with_client(
     namespace: Option<&str>,
     name: &str,
     value: serde_json::Value,
+    expected_uid: Option<&str>,
     expected_resource_version: Option<&str>,
 ) -> Result<ApplyOutcome, CoreError> {
     let create = expected_resource_version.is_none();
@@ -346,6 +349,7 @@ pub async fn apply_raw_resource_with_client(
     let api = dynamic_api(client, def, namespace)?;
     let (created, stored) = match expected_resource_version {
         Some(resource_version) => {
+            object.metadata.uid = expected_uid.map(str::to_owned);
             object.metadata.resource_version = Some(resource_version.to_owned());
             let result = api
                 .replace(name, &PostParams::default(), &object)
@@ -494,7 +498,7 @@ mod tests {
         );
         let replaced = normalize_apply_manifest(def, Some("app"), "cfg", manifest.clone(), false)
             .expect("replace");
-        assert_eq!(replaced["metadata"]["uid"], "u");
+        assert!(replaced["metadata"].get("uid").is_none());
         assert_eq!(replaced["metadata"]["name"], "cfg");
         assert!(normalize_apply_manifest(def, None, "cfg", manifest, true).is_err());
         let wrong_kind = serde_json::json!({"kind": "Secret"});

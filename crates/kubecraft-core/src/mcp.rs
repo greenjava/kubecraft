@@ -206,9 +206,9 @@ impl<'de> Deserialize<'de> for ContextPolicy {
             .namespace_rules
             .iter()
             .any(|rule| rule.mode.allows_read());
-        // Legacy v1 files had no `enabled` or `cluster_resources` fields. Keep their
-        // permissive default for readable contexts only: a legacy disabled context, or a
-        // newer entry that omits the flag, must not gain cluster-scoped access.
+        // Legacy v1 files had no `enabled`, `logs` or `cluster_resources` fields. Only they
+        // keep a permissive default (cluster-scoped access for readable contexts only): a
+        // newer entry that omits a flag must not gain the access it guards.
         let cluster_resources = raw
             .cluster_resources
             .unwrap_or(legacy && (mode.allows_read() || has_read_rule));
@@ -218,7 +218,7 @@ impl<'de> Deserialize<'de> for ContextPolicy {
             namespaces: raw.namespaces,
             namespace_rules: raw.namespace_rules,
             server: raw.server,
-            logs: raw.logs.unwrap_or(true),
+            logs: raw.logs.unwrap_or(legacy),
             cluster_resources,
             confirm_writes: raw.confirm_writes.unwrap_or(true),
             allow_exec: raw.allow_exec.unwrap_or(false),
@@ -1333,6 +1333,18 @@ mod tests {
             value["metadata"]["annotations"]["example.com/owner"],
             "platform"
         );
+    }
+
+    #[test]
+    fn omitted_logs_flag_is_only_permissive_for_legacy_entries() {
+        let logs = |json: &str| {
+            serde_json::from_str::<ContextPolicy>(json)
+                .expect("policy")
+                .logs
+        };
+        assert!(logs(r#"{"mode":"read-only"}"#));
+        assert!(!logs(r#"{"enabled":true,"mode":"read-only"}"#));
+        assert!(logs(r#"{"enabled":true,"mode":"read-only","logs":true}"#));
     }
 
     #[test]

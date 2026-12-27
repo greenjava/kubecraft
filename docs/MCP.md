@@ -108,8 +108,8 @@ Legacy v1 policies using `"mode": "read-only"` and a flat `namespaces` allowlist
 migrated on load: the allowlist becomes exact `read-only` namespace rules and the default
 rule becomes `disabled`, preserving the old restriction. Old files missing the newer flags
 default to logs and cluster-scoped resources enabled and write confirmation enabled.
-Entries that already have `enabled` but omit `cluster_resources` do not get cluster-scoped
-access.
+Entries that already have `enabled` but omit `logs` or `cluster_resources` do not get pod
+log or cluster-scoped access.
 
 Contexts are discovered from the main kubeconfig (`--kubeconfig <file>` on the mcp
 subcommand, otherwise `$KUBECONFIG` or `~/.kube/config`) and kubeconfigs added in the app.

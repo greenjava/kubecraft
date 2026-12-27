@@ -1352,6 +1352,7 @@ impl KubecraftMcp {
             .await
             .map_err(|error| error.to_string())?;
         let approved_state = existing.as_ref().map(resource_state);
+        let expected_uid = approved_state.as_ref().and_then(|state| state.uid.clone());
         let expected_resource_version = approved_state
             .as_ref()
             .and_then(|state| state.resource_version.clone());
@@ -1447,6 +1448,7 @@ impl KubecraftMcp {
             Some(namespace),
             &params.name,
             manifest,
+            expected_uid.as_deref(),
             expected_resource_version.as_deref(),
         )
         .await
