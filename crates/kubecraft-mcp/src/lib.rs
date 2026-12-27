@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kubecraft_core::mcp::{
-    ContextPolicy, McpContext, McpContextList, McpMode, McpPolicy, is_valid_namespace, load_policy,
-    locate_context_from, mcp_contexts_from, now_unix, redact_resource,
+    ContextPolicy, MAX_CLIENT_NAME_BYTES, McpContext, McpContextList, McpMode, McpPolicy,
+    is_valid_namespace, load_policy, locate_context_from, mcp_contexts_from, now_unix,
+    redact_resource,
 };
 use kubecraft_core::mcp_runtime::{
     APPROVAL_POLL_INTERVAL, APPROVAL_TIMEOUT_SECS, ActivityEntry, ActivityOutcome, ApprovalAction,
@@ -188,7 +189,7 @@ fn truncated_option(value: Option<&str>, max_bytes: usize) -> Option<String> {
 fn client_identity(peer: &Peer<RoleServer>) -> ClientIdentity {
     match peer.peer_info() {
         Some(info) => {
-            let name = truncate_text(info.client_info.name.trim(), 128);
+            let name = truncate_text(info.client_info.name.trim(), MAX_CLIENT_NAME_BYTES);
             ClientIdentity {
                 name: if name.is_empty() {
                     "unknown".to_owned()
@@ -2246,6 +2247,7 @@ impl KubecraftMcp {
         identity: &ClientIdentity,
         params: &StopPortForwardParams,
     ) -> Result<String, McpToolError> {
+        self.policy_for_client(identity).await?;
         let entry = {
             let mut forwards = self
                 .forwards

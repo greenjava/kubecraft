@@ -42,8 +42,9 @@ Access is **denied by default**. The MCP page has three tabs:
     - `modify`: read plus create, update, patch and scale — **not** delete;
     - `full`: `modify` plus delete.
   - exact namespace rules and `prefix-*` wildcard rules (the prefix must end with `-`
-    before `*`, so `dev*` is rejected and `dev-*` is required). A context accepts at most 1000 rules. The editor offers
-    autocompletion and a picker populated from the selected cluster's namespaces, while
+    before `*`, so `dev*` is rejected and `dev-*` is required). A context accepts at most 1000 rules,
+    and the policy at most 1000 blocked clients with names of up to 128 bytes. The editor
+    offers autocompletion and a picker populated from the selected cluster's namespaces, while
     still accepting hand-written `prefix-*` patterns. The **most specific rule wins**:
     exact namespace first, then longest matching prefix, then the default rule. A new
     context starts disabled.

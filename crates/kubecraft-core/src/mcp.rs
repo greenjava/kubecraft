@@ -26,6 +26,10 @@ const FILE_NAME: &str = "mcp.json";
 pub const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 /// Namespace rules accepted for one context; comparing policies is quadratic in them.
 pub const MAX_NAMESPACE_RULES: usize = 1000;
+/// Blocked client names accepted in a policy; every tool call scans them.
+pub const MAX_BLOCKED_CLIENTS: usize = 1000;
+/// Longest blocked client name in bytes; the server truncates declared names to this.
+pub const MAX_CLIENT_NAME_BYTES: usize = 128;
 
 /// Current Unix time in seconds, saturating at zero before the epoch.
 pub fn now_unix() -> i64 {
@@ -553,6 +557,20 @@ impl McpPolicy {
             .map(|client| client.trim().to_owned())
             .filter(|client| !client.is_empty() && seen.insert(client.clone()))
             .collect();
+        if self.blocked_clients.len() > MAX_BLOCKED_CLIENTS {
+            return Err(CoreError::Invalid(format!(
+                "the policy blocks more than {MAX_BLOCKED_CLIENTS} clients"
+            )));
+        }
+        if self
+            .blocked_clients
+            .iter()
+            .any(|client| client.len() > MAX_CLIENT_NAME_BYTES)
+        {
+            return Err(CoreError::Invalid(format!(
+                "a blocked client name exceeds {MAX_CLIENT_NAME_BYTES} bytes"
+            )));
+        }
         Ok(())
     }
 }
@@ -1444,6 +1462,24 @@ mod tests {
             })
             .collect();
         policy.normalize("prod").expect_err("too many rules");
+    }
+
+    #[test]
+    fn oversized_blocked_client_lists_and_names_are_refused() {
+        let blocking = |clients: Vec<String>| McpPolicy {
+            blocked_clients: clients,
+            ..McpPolicy::default()
+        };
+        let names = |count| (0..count).map(|index| format!("c{index}")).collect();
+        blocking(names(MAX_BLOCKED_CLIENTS))
+            .normalize()
+            .expect("at the limit");
+        blocking(names(MAX_BLOCKED_CLIENTS + 1))
+            .normalize()
+            .expect_err("too many clients");
+        blocking(vec!["x".repeat(MAX_CLIENT_NAME_BYTES + 1)])
+            .normalize()
+            .expect_err("name too long");
     }
 
     #[test]
