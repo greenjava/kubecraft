@@ -48,8 +48,8 @@ Access is **denied by default**. The MCP page has three tabs:
   - quick profiles: **Observation** (default rule `read-only`, logs off, cluster-scoped
     resources off) and **Debugging** (default rule `read-only`, logs on, cluster-scoped
     resources on, still read-only). Both profiles keep blocked (`disabled`) namespace
-    rules, reset every other rule to the default rule and turn all write/exec/port-forward
-    safeguards off after confirmation. Any manual edit switches the displayed profile to
+    rules and, after confirmation, reset every other rule to the default rule, keep
+    `Confirm modifications` on, turn exec and port-forward off and remove any write expiry. Any manual edit switches the displayed profile to
     `Custom`.
   - write safeguards: `Confirm modifications` (interactive approval for `apply_resource`
     and `scale_resource`; deletions and Secret writes are always approved), `Allow exec and
@@ -156,9 +156,13 @@ the resolved context before access.
 - Approval diffs descend into lists, so a change such as a container image is shown on its
   own line. Diffs are limited to 80 lines and 6000 bytes and end with an explicit marker
   when lines are hidden; a single long value is shortened with `…`.
-- Approval files are published atomically, so neither process can read a partial request or
-  decision.
-- Approval requests cap manifests at 128 KiB and 32 nesting levels, exec commands at 64
+  Previews are built from the normalized object that is sent, with the name, namespace,
+  kind and apiVersion forced to the requested target.
+- Approval files are published atomically and never replaced, so neither process can read a
+  partial request and the first decision wins. On Unix, approvals and journal writes fail
+  when their directory or files cannot be restricted to the owner.
+- Approval requests cap manifests at 128 KiB, 32 nesting levels, 50,000 values and 1 MiB of
+  strings after YAML alias expansion, exec commands at 64
   arguments / 512 bytes per argument / 2 KiB total, and audit fields to 160 bytes per
   field; activity appends are serialized under a lock, write the full line atomically and
   rotate before crossing the 2 MiB cap.

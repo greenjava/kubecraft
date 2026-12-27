@@ -7,7 +7,7 @@
 //! without a network listener.
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,6 +32,7 @@ pub const MAX_PENDING_APPROVALS: usize = 16;
 const APPROVAL_DIR: &str = "mcp-approvals";
 const APPROVAL_PRUNE_GRACE_SECS: i64 = 3600;
 const TEMP_SUFFIX: &str = ".tmp";
+const PUBLISH_LOCK_FILE: &str = "publish.lock";
 const ACTIVITY_FILE: &str = "mcp-activity.jsonl";
 const ACTIVITY_OLD_FILE: &str = "mcp-activity.old.jsonl";
 static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -178,12 +179,47 @@ pub fn new_approval_id() -> String {
 fn ensure_private_dir(path: &Path) -> Result<(), CoreError> {
     fs::create_dir_all(path)
         .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+    restrict_to_owner(path, 0o700)
+}
+
+/// Removes group and other access from an existing path, failing when that is impossible:
+/// another user able to write here could answer an approval request.
+fn restrict_to_owner(path: &Path, mode: u32) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        let store_error = |error: std::io::Error| {
+            CoreError::Store(format!(
+                "{}: could not restrict access to the owner: {error}",
+                path.display()
+            ))
+        };
+        let current = fs::metadata(path).map_err(store_error)?.permissions();
+        if current.mode() & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(store_error)?;
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
+}
+
+/// Opens (creating it when needed) and locks an owner-only lock file. The lock is released
+/// when the returned file is dropped.
+fn acquire_lock(path: &Path) -> Result<fs::File, CoreError> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(path)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+    restrict_to_owner(path, 0o600)?;
+    lock_file_with_deadline(&lock, path)?;
+    Ok(lock)
 }
 
 /// Publishes a new owner-only file atomically, failing when `path` already exists.
@@ -206,9 +242,21 @@ fn publish_new(temp: &Path, path: &Path) -> Result<(), CoreError> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(store_error(error)),
         // Some filesystems do not support hard links.
-        Err(_) if !path.exists() => fs::rename(temp, path).map_err(store_error),
-        Err(error) => Err(store_error(error)),
+        Err(_) => publish_new_locked(temp, path),
     }
+}
+
+/// Publishes without hard links. Rename would replace an existing file, so the check and
+/// the rename are serialized between processes.
+fn publish_new_locked(temp: &Path, path: &Path) -> Result<(), CoreError> {
+    let _lock = acquire_lock(&path.with_file_name(PUBLISH_LOCK_FILE))?;
+    if path.exists() {
+        return Err(CoreError::Store(format!(
+            "{}: already exists",
+            path.display()
+        )));
+    }
+    fs::rename(temp, path).map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -436,7 +484,7 @@ fn lock_file_with_deadline(lock: &fs::File, path: &Path) -> Result<(), CoreError
             Err(fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return Err(CoreError::Store(format!(
-                        "timed out waiting for the activity journal lock {}",
+                        "timed out waiting for the lock {}",
                         path.display()
                     )));
                 }
@@ -462,16 +510,8 @@ fn append_activity_in(path: &Path, entry: &ActivityEntry) -> Result<(), CoreErro
             "activity entry exceeds {MAX_ACTIVITY_BYTES} bytes"
         )));
     }
-    let lock_path = path.with_extension("lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| CoreError::Store(format!("{}: {error}", lock_path.display())))?;
-    lock_file_with_deadline(&lock, &lock_path)?;
-    let result = (|| {
+    let _lock = acquire_lock(&path.with_extension("lock"))?;
+    {
         if let Ok(meta) = fs::metadata(path)
             && meta.len().saturating_add(bytes.len() as u64) > MAX_ACTIVITY_BYTES
         {
@@ -492,7 +532,9 @@ fn append_activity_in(path: &Path, entry: &ActivityEntry) -> Result<(), CoreErro
             }
         }
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        // Not append mode: Windows would then refuse to truncate the file. Writers hold
+        // the lock and seek to the end themselves.
+        options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -501,11 +543,40 @@ fn append_activity_in(path: &Path, entry: &ActivityEntry) -> Result<(), CoreErro
         let mut file = options
             .open(path)
             .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
-        file.write_all(&bytes)
+        restrict_to_owner(path, 0o600)?;
+        append_line(&mut file, &bytes)
             .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
-    })();
-    let _ = lock.unlock();
-    result
+    }
+}
+
+/// Appends one complete line, leaving no partial line behind: a failed write is rolled
+/// back, and a tail left by a crashed writer is dropped so it cannot corrupt this entry.
+fn append_line(file: &mut fs::File, line: &[u8]) -> std::io::Result<()> {
+    let length = complete_lines_length(file)?;
+    if length != file.metadata()?.len() {
+        file.set_len(length)?;
+    }
+    file.seek(SeekFrom::Start(length))?;
+    file.write_all(line).inspect_err(|_| {
+        let _ = file.set_len(length);
+    })
+}
+
+/// Length of the file up to and including its last newline.
+fn complete_lines_length(file: &mut fs::File) -> std::io::Result<u64> {
+    let mut end = file.metadata()?.len();
+    let mut buffer = [0_u8; 4096];
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let chunk = &mut buffer[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(index) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + index as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 /// Appends one entry to the user's activity journal.
@@ -536,9 +607,17 @@ fn read_activity_in(path: &Path, limit: usize) -> Result<Vec<ActivityEntry>, Cor
 
 /// Reads up to `limit` most recent activity entries (oldest first).
 pub fn read_activity(limit: usize) -> Result<Vec<ActivityEntry>, CoreError> {
-    let path = activity_path()?;
-    let mut entries = read_activity_in(&path, limit)?;
+    read_journal_in(&activity_path()?, limit)
+}
+
+fn read_journal_in(path: &Path, limit: usize) -> Result<Vec<ActivityEntry>, CoreError> {
     let old = path.with_file_name(ACTIVITY_OLD_FILE);
+    if !path.exists() && !old.exists() {
+        return Ok(Vec::new());
+    }
+    // A rotation between the two reads would duplicate or reorder entries.
+    let _lock = acquire_lock(&path.with_extension("lock"))?;
+    let mut entries = read_activity_in(path, limit)?;
     if entries.len() < limit.min(MAX_ACTIVITY_ENTRIES)
         && let Some(bytes) = read_bounded(&old, MAX_ACTIVITY_BYTES)?
     {
@@ -561,8 +640,16 @@ pub fn read_activity(limit: usize) -> Result<Vec<ActivityEntry>, CoreError> {
 
 /// Removes the activity journal and its rotated predecessor.
 pub fn clear_activity() -> Result<(), CoreError> {
-    let path = activity_path()?;
-    for candidate in [path.clone(), path.with_file_name(ACTIVITY_OLD_FILE)] {
+    clear_journal_in(&activity_path()?)
+}
+
+fn clear_journal_in(path: &Path) -> Result<(), CoreError> {
+    let old = path.with_file_name(ACTIVITY_OLD_FILE);
+    if !path.exists() && !old.exists() {
+        return Ok(());
+    }
+    let _lock = acquire_lock(&path.with_extension("lock"))?;
+    for candidate in [path.to_owned(), old] {
         match fs::remove_file(&candidate) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -629,6 +716,68 @@ mod tests {
         assert!(write_new_private(&path, b"second").is_err());
         assert_eq!(fs::read(&path).expect("read"), b"first\n");
         assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    #[test]
+    fn publishing_without_hard_links_keeps_the_first_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a.response.json");
+        for (name, text) in [("one", "first"), ("two", "second")] {
+            let temp = dir.path().join(name);
+            fs::write(&temp, text).expect("temp");
+            let published = publish_new_locked(&temp, &path);
+            assert_eq!(published.is_ok(), name == "one");
+        }
+        assert_eq!(fs::read(&path).expect("read"), b"first");
+    }
+
+    #[test]
+    fn an_incomplete_journal_tail_does_not_swallow_the_next_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(ACTIVITY_FILE);
+        append_activity_in(&path, &entry("first", ActivityOutcome::Allowed)).expect("append");
+        let mut file = OpenOptions::new().append(true).open(&path).expect("open");
+        file.write_all(b"{\"timestamp\":1").expect("partial");
+        append_activity_in(&path, &entry("second", ActivityOutcome::Allowed)).expect("append");
+        let tools: Vec<String> = read_journal_in(&path, 10)
+            .expect("read")
+            .into_iter()
+            .map(|entry| entry.tool)
+            .collect();
+        assert_eq!(tools, ["first", "second"]);
+        assert_eq!(fs::read_to_string(&path).expect("read").lines().count(), 2);
+    }
+
+    #[test]
+    fn journal_reads_and_clears_wait_for_the_append_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(ACTIVITY_FILE);
+        assert!(read_journal_in(&path, 10).expect("empty").is_empty());
+        append_activity_in(&path, &entry("first", ActivityOutcome::Allowed)).expect("append");
+        let lock = acquire_lock(&path.with_extension("lock")).expect("lock");
+        assert!(read_journal_in(&path, 10).is_err());
+        drop(lock);
+        clear_journal_in(&path).expect("clear");
+        assert!(read_journal_in(&path, 10).expect("read").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_permissive_paths_are_restricted_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("config");
+        fs::create_dir(&dir).expect("dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("chmod");
+        let path = dir.join(ACTIVITY_FILE);
+        fs::write(&path, b"").expect("journal");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        append_activity_in(&path, &entry("first", ActivityOutcome::Allowed)).expect("append");
+        let mode = |path: &Path| fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&path.with_extension("lock")), 0o600);
+        assert!(ensure_private_dir(&root.path().join("config/mcp-activity.jsonl")).is_err());
     }
 
     #[test]

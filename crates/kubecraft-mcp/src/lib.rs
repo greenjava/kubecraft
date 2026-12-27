@@ -7,6 +7,8 @@
 //! the desktop app; Secret data/stringData values are always redacted and every tool
 //! response is bounded in size.
 
+mod manifest;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -64,6 +66,7 @@ const MAX_APPROVAL_DIFF_LINES: usize = 80;
 const MAX_APPROVAL_DIFF_DEPTH: usize = 12;
 const DIFF_TRUNCATION_MARKER: &str = "… diff truncated by Kubecraft";
 const PORT_FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_PORT_FORWARDS: usize = 16;
 /// How often an open port-forward re-checks that the policy still allows it.
 const PORT_FORWARD_POLICY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -724,6 +727,9 @@ impl KubecraftMcp {
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    let cleanup_id = write_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || remove_approval_files(&cleanup_id))
+                        .await;
                     return Err(denied(format!("could not read approval decision: {error}")));
                 }
             }
@@ -1353,7 +1359,7 @@ impl KubecraftMcp {
         )?;
         validate_identifier("resource name", &params.name)?;
         validate_manifest_limits(&params.manifest)?;
-        let manifest: Value = serde_yaml::from_str(&params.manifest)
+        let manifest = manifest::parse(&params.manifest)
             .map_err(|error| format!("invalid YAML/JSON manifest: {error}"))?;
         if !manifest.is_object() {
             return Err("the resource manifest must be a YAML/JSON object".into());
@@ -1386,6 +1392,15 @@ impl KubecraftMcp {
         let expected_resource_version = approved_state
             .as_ref()
             .and_then(|state| state.resource_version.clone());
+        // The preview must describe the object that is actually sent.
+        let manifest = kubecraft_core::actions::normalize_apply_manifest(
+            def,
+            Some(namespace),
+            &params.name,
+            manifest,
+            expected_resource_version.is_none(),
+        )
+        .map_err(|error| error.to_string())?;
         let secret_write = def.kind == "Secret";
         let (old_for_diff, desired_for_diff) = if secret_write {
             (
@@ -1445,6 +1460,16 @@ impl KubecraftMcp {
                 return Err(changed_during_approval(def.plural, namespace, &params.name));
             }
             client = fresh_client;
+        } else {
+            // Write access may have expired while connecting and reading the object.
+            require_namespace_level(
+                &context_policy,
+                &params.context,
+                namespace,
+                McpMode::Modify,
+                "modifying",
+                now_unix(),
+            )?;
         }
         let outcome = kubecraft_core::actions::apply_raw_resource_with_client(
             client,
@@ -1701,6 +1726,15 @@ impl KubecraftMcp {
                 return Err(changed_during_approval(def.plural, namespace, &params.name));
             }
             client = fresh_client;
+        } else {
+            require_namespace_level(
+                &context_policy,
+                &params.context,
+                namespace,
+                McpMode::Modify,
+                "modifying",
+                now_unix(),
+            )?;
         }
         kubecraft_core::actions::scale_raw_resource_with_client(
             client,
@@ -1925,6 +1959,15 @@ impl KubecraftMcp {
                 );
             }
         };
+        // Refuse before asking the user to approve; the cap is enforced again on insert.
+        let active = self
+            .forwards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        if active >= MAX_PORT_FORWARDS {
+            return Err(too_many_port_forwards());
+        }
         let found = self.resolve_context(&params.context).await?;
         check_binding(&context_policy, &found)?;
         let spec = PortForwardSpec {
@@ -2013,8 +2056,8 @@ impl KubecraftMcp {
                 .forwards
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if forwards.len() >= 16 {
-                return Err("too many active MCP port-forwards (maximum 16)".into());
+            if forwards.len() >= MAX_PORT_FORWARDS {
+                return Err(too_many_port_forwards());
             }
             forwards.insert(
                 id.clone(),
@@ -2166,6 +2209,10 @@ impl ServerHandler for KubecraftMcp {
                 "Kubecraft exposes Kubernetes tools for contexts enabled on the MCP page of the desktop app. Pass an explicit context to every tool call. Access is denied by default; namespace rules choose Disabled, read-only, Modify (create/update/patch/scale) or Full (also delete), with optional write expiry and interactive approvals shown in the Kubecraft Activity tab. Secret data and stringData values are always redacted; pod logs, ConfigMap data and other fields are returned as-is. Responses are size-limited.",
             )
     }
+}
+
+fn too_many_port_forwards() -> McpToolError {
+    format!("too many active MCP port-forwards (maximum {MAX_PORT_FORWARDS})").into()
 }
 
 fn mode_name(mode: McpMode) -> &'static str {
@@ -2602,14 +2649,18 @@ fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, de
             let mut keys: BTreeSet<&String> = old_map.keys().collect();
             keys.extend(new_map.keys());
             for key in keys {
-                if matches!(
-                    key.as_str(),
-                    "resourceVersion"
-                        | "uid"
-                        | "creationTimestamp"
-                        | "managedFields"
-                        | "generation"
-                ) {
+                // Only the object's own metadata is server-owned; user data may use the
+                // same key names.
+                if path == "metadata"
+                    && matches!(
+                        key.as_str(),
+                        "resourceVersion"
+                            | "uid"
+                            | "creationTimestamp"
+                            | "managedFields"
+                            | "generation"
+                    )
+                {
                     continue;
                 }
                 if path.is_empty() && key == "status" {
@@ -3043,6 +3094,20 @@ mod tests {
         assert_ne!(
             build_diff(Some(&nested(1)), &nested(2)),
             build_diff(Some(&nested(1)), &nested(1))
+        );
+    }
+
+    #[test]
+    fn diffs_only_hide_server_fields_of_the_object_metadata() {
+        let object = |uid: &str| {
+            json!({
+                "metadata": {"uid": uid, "resourceVersion": uid},
+                "data": {"uid": uid, "generation": "same"}
+            })
+        };
+        assert_eq!(
+            build_diff(Some(&object("a")), &object("b")).as_deref(),
+            Some("- data.uid: \"a\"\n+ data.uid: \"b\"")
         );
     }
 

@@ -250,24 +250,78 @@ fn scale_merge_patch(
     expected_uid: Option<&str>,
     expected_resource_version: Option<&str>,
 ) -> serde_json::Value {
-    let mut patch = serde_json::json!({"spec": {"replicas": replicas}});
     let mut metadata = serde_json::Map::new();
     if let Some(uid) = expected_uid {
-        metadata.insert("uid".to_owned(), serde_json::Value::String(uid.to_owned()));
+        metadata.insert("uid".to_owned(), uid.into());
     }
     if let Some(version) = expected_resource_version {
-        metadata.insert(
-            "resourceVersion".to_owned(),
-            serde_json::Value::String(version.to_owned()),
-        );
+        metadata.insert("resourceVersion".to_owned(), version.into());
     }
-    if !metadata.is_empty() {
-        patch
-            .as_object_mut()
-            .expect("scale patch is an object")
-            .insert("metadata".to_owned(), serde_json::Value::Object(metadata));
+    if metadata.is_empty() {
+        serde_json::json!({"spec": {"replicas": replicas}})
+    } else {
+        serde_json::json!({"metadata": metadata, "spec": {"replicas": replicas}})
     }
-    patch
+}
+
+/// Normalizes a manifest into the object an apply sends: identity fields are forced to
+/// the target and, when creating, server-owned metadata and status are removed.
+///
+/// Approval previews must be built from this value so they match the applied write.
+pub fn normalize_apply_manifest(
+    def: crate::resources::ResourceDef,
+    namespace: Option<&str>,
+    name: &str,
+    mut value: serde_json::Value,
+    create: bool,
+) -> Result<serde_json::Value, CoreError> {
+    let object = value.as_object_mut().ok_or_else(|| {
+        CoreError::Invalid("the resource manifest must be a JSON/YAML object".to_owned())
+    })?;
+    if let Some(kind) = object.get("kind").and_then(|kind| kind.as_str())
+        && kind != def.kind
+    {
+        return Err(CoreError::Invalid(format!(
+            "manifest kind `{kind}` does not match resource `{}`",
+            def.plural
+        )));
+    }
+    object.insert("kind".to_owned(), def.kind.into());
+    object.insert("apiVersion".to_owned(), def.api_version.into());
+    let metadata = object
+        .entry("metadata")
+        .or_insert_with(|| serde_json::json!({}));
+    if metadata.is_null() {
+        *metadata = serde_json::json!({});
+    }
+    let metadata = metadata
+        .as_object_mut()
+        .ok_or_else(|| CoreError::Invalid("the manifest metadata must be an object".to_owned()))?;
+    metadata.insert("name".to_owned(), name.into());
+    match (def.namespaced, namespace) {
+        (true, Some(namespace)) => {
+            metadata.insert("namespace".to_owned(), namespace.into());
+        }
+        (true, None) => {
+            return Err(CoreError::Invalid(format!(
+                "a namespace is required for {}",
+                def.plural
+            )));
+        }
+        (false, Some(_)) => {
+            return Err(CoreError::Invalid(format!(
+                "{} is cluster-scoped and does not take a namespace",
+                def.plural
+            )));
+        }
+        (false, None) => {
+            metadata.remove("namespace");
+        }
+    }
+    if create {
+        strip_create_fields(&mut value);
+    }
+    Ok(value)
 }
 
 /// Creates or replaces a built-in resource using an already connected client.
@@ -282,46 +336,13 @@ pub async fn apply_raw_resource_with_client(
     def: crate::resources::ResourceDef,
     namespace: Option<&str>,
     name: &str,
-    mut value: serde_json::Value,
+    value: serde_json::Value,
     expected_resource_version: Option<&str>,
 ) -> Result<ApplyOutcome, CoreError> {
     let create = expected_resource_version.is_none();
-    let object_value = value.as_object_mut().ok_or_else(|| {
-        CoreError::Invalid("the resource manifest must be a JSON/YAML object".to_owned())
-    })?;
-    if let Some(kind) = object_value.get("kind").and_then(|kind| kind.as_str())
-        && kind != def.kind
-    {
-        return Err(CoreError::Invalid(format!(
-            "manifest kind `{kind}` does not match resource `{}`",
-            def.plural
-        )));
-    }
-    object_value.insert(
-        "kind".to_owned(),
-        serde_json::Value::String(def.kind.to_owned()),
-    );
-    object_value.insert(
-        "apiVersion".to_owned(),
-        serde_json::Value::String(def.api_version.to_owned()),
-    );
-    if create {
-        strip_create_fields(&mut value);
-    }
+    let value = normalize_apply_manifest(def, namespace, name, value, create)?;
     let mut object: DynamicObject = serde_json::from_value(value)
         .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}")))?;
-    object.metadata.name = Some(name.to_owned());
-    if def.namespaced {
-        let namespace = namespace.ok_or_else(|| {
-            CoreError::Invalid(format!("a namespace is required for {}", def.plural))
-        })?;
-        object.metadata.namespace = Some(namespace.to_owned());
-    } else if namespace.is_some() {
-        return Err(CoreError::Invalid(format!(
-            "{} is cluster-scoped and does not take a namespace",
-            def.plural
-        )));
-    }
     let api = dynamic_api(client, def, namespace)?;
     let (created, stored) = match expected_resource_version {
         Some(resource_version) => {
@@ -451,6 +472,33 @@ mod tests {
         assert_eq!(metadata["labels"]["app"], "api");
         assert!(create.get("status").is_none());
         assert_eq!(create["spec"]["replicas"], 1);
+    }
+
+    #[test]
+    fn apply_manifests_are_forced_to_the_requested_target() {
+        let def = crate::resources::resource_def_by_plural("configmaps").expect("def");
+        let manifest = serde_json::json!({
+            "metadata": {"name": "other", "namespace": "elsewhere", "uid": "u"},
+            "data": {"k": "v"}
+        });
+        let created = normalize_apply_manifest(def, Some("app"), "cfg", manifest.clone(), true)
+            .expect("create");
+        assert_eq!(
+            created,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "cfg", "namespace": "app"},
+                "data": {"k": "v"}
+            })
+        );
+        let replaced = normalize_apply_manifest(def, Some("app"), "cfg", manifest.clone(), false)
+            .expect("replace");
+        assert_eq!(replaced["metadata"]["uid"], "u");
+        assert_eq!(replaced["metadata"]["name"], "cfg");
+        assert!(normalize_apply_manifest(def, None, "cfg", manifest, true).is_err());
+        let wrong_kind = serde_json::json!({"kind": "Secret"});
+        assert!(normalize_apply_manifest(def, Some("app"), "cfg", wrong_kind, true).is_err());
     }
 
     #[test]

@@ -898,6 +898,15 @@ enum WorkerEvent {
         error: Option<String>,
     },
     McpDiagnostics(Result<DiagnosticReport, String>),
+    McpApprovalDecided {
+        id: String,
+        result: Result<(), String>,
+    },
+    McpActivityCleared(Result<(), String>),
+    McpActivityExported {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
     McpNamespacesLoaded {
         context: String,
         result: Result<Vec<String>, String>,
@@ -1948,6 +1957,8 @@ pub struct KubecraftApp {
     mcp_profile_confirm: Option<McpProfileConfirm>,
     mcp_apply_confirm: Option<McpApplyConfirm>,
     mcp_pending_approvals: Vec<ApprovalRequest>,
+    /// Approvals whose decision is being written.
+    mcp_deciding: HashSet<String>,
     mcp_activity: Vec<ActivityEntry>,
     mcp_activity_filter_open: bool,
     mcp_activity_filter: String,
@@ -2064,7 +2075,15 @@ fn run_mcp_diagnostics(
                         let client = match connected {
                             Ok(Ok(client)) => client,
                             Ok(Err(error)) => return (false, format!("{name}: {error}")),
-                            Err(_) => return (false, format!("{name}: timed out")),
+                            Err(_) => {
+                                return (
+                                    false,
+                                    text_with_args(
+                                        "mcp-diagnostic-timeout",
+                                        &[("context", name.to_owned())],
+                                    ),
+                                );
+                            }
                         };
                         match tokio::time::timeout(
                             Duration::from_secs(8),
@@ -2081,7 +2100,13 @@ fn run_mcp_diagnostics(
                                 }
                             }
                             Ok(Err(error)) => (false, format!("{name}: {error}")),
-                            Err(_) => (false, format!("{name}: timed out")),
+                            Err(_) => (
+                                false,
+                                text_with_args(
+                                    "mcp-diagnostic-timeout",
+                                    &[("context", name.to_owned())],
+                                ),
+                            ),
                         }
                     }),
                     Err(error) => (false, error.to_string()),
@@ -2108,7 +2133,10 @@ fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
         Err(error) => {
             return (
                 false,
-                format!("cannot resolve kubecraft executable: {error}"),
+                text_with_args(
+                    "mcp-diagnostic-no-executable",
+                    &[("error", error.to_string())],
+                ),
             );
         }
     };
@@ -2123,7 +2151,15 @@ fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
         .stderr(std::process::Stdio::null());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return (false, format!("could not start mcp --stdio: {error}")),
+        Err(error) => {
+            return (
+                false,
+                text_with_args(
+                    "mcp-diagnostic-start-failed",
+                    &[("error", error.to_string())],
+                ),
+            );
+        }
     };
     let initialize = serde_json::json!({
         "jsonrpc": "2.0",
@@ -2154,7 +2190,7 @@ fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
         }
     });
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut outcome = (false, "mcp --stdio did not answer initialize".to_owned());
+    let mut outcome = (false, t("mcp-diagnostic-no-answer"));
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -2179,7 +2215,13 @@ fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
                             format!("{name} {version} · {}", t("mcp-diagnostic-ok")),
                         );
                     } else if value.get("error").is_some() {
-                        outcome = (false, format!("initialize error: {}", value["error"]));
+                        outcome = (
+                            false,
+                            text_with_args(
+                                "mcp-diagnostic-initialize-error",
+                                &[("error", value["error"].to_string())],
+                            ),
+                        );
                     } else {
                         outcome = (true, t("mcp-diagnostic-ok"));
                     }
@@ -2562,6 +2604,7 @@ impl KubecraftApp {
             mcp_profile_confirm: None,
             mcp_apply_confirm: None,
             mcp_pending_approvals: Vec::new(),
+            mcp_deciding: HashSet::new(),
             mcp_activity: Vec::new(),
             mcp_activity_filter_open: false,
             mcp_activity_filter: String::new(),
@@ -3143,6 +3186,12 @@ impl KubecraftApp {
             {
                 update.write_expires_at = Some(now + 3600);
             }
+            // Keep the draft equal to what is submitted, so a successful save clears it.
+            if update == saved {
+                self.mcp_drafts.remove(name);
+                continue;
+            }
+            self.mcp_drafts.insert(name.clone(), update.clone());
             if mcp_write_access_expanded(&saved, &update, now)
                 || mcp_safeguards_weakened(&saved, &update, now)
             {
@@ -3213,25 +3262,50 @@ impl KubecraftApp {
         self.mcp_diagnostics = None;
     }
 
-    fn handle_mcp_approval(&mut self, id: &str, approve: bool) {
-        match kubecraft_core::mcp_runtime::write_approval_decision(id, approve) {
-            Ok(()) => {
-                self.mcp_runtime_error = None;
-                self.mcp_pending_approvals
-                    .retain(|request| request.id != id);
+    /// Runs file I/O for the MCP page off the UI thread and reports its event.
+    fn spawn_mcp_file_task(
+        &mut self,
+        ctx: &egui::Context,
+        task: impl FnOnce() -> WorkerEvent + Send + 'static,
+    ) -> bool {
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mcp-file-task".to_owned())
+            .spawn(move || {
+                let _ = tx.send(task());
+                repaint.request_repaint();
+            });
+        if let Err(error) = &spawned {
+            self.mcp_runtime_error = Some(error.to_string());
+        }
+        spawned.is_ok()
+    }
+
+    fn handle_mcp_approval(&mut self, ctx: &egui::Context, id: String, approve: bool) {
+        if !self.mcp_deciding.insert(id.clone()) {
+            return;
+        }
+        let task_id = id.clone();
+        let spawned = self.spawn_mcp_file_task(ctx, move || {
+            let result = kubecraft_core::mcp_runtime::write_approval_decision(&task_id, approve)
+                .map_err(|error| error.to_string());
+            WorkerEvent::McpApprovalDecided {
+                id: task_id,
+                result,
             }
-            Err(error) => self.mcp_runtime_error = Some(error.to_string()),
+        });
+        if !spawned {
+            self.mcp_deciding.remove(&id);
         }
     }
 
-    fn clear_mcp_activity(&mut self) {
-        match kubecraft_core::mcp_runtime::clear_activity() {
-            Ok(()) => {
-                self.mcp_runtime_error = None;
-                self.mcp_activity.clear();
-            }
-            Err(error) => self.mcp_runtime_error = Some(error.to_string()),
-        }
+    fn clear_mcp_activity(&mut self, ctx: &egui::Context) {
+        self.spawn_mcp_file_task(ctx, || {
+            WorkerEvent::McpActivityCleared(
+                kubecraft_core::mcp_runtime::clear_activity().map_err(|error| error.to_string()),
+            )
+        });
     }
 
     fn open_context(&mut self, ctx: &egui::Context, active: ActiveContext) {
@@ -3699,6 +3773,33 @@ impl KubecraftApp {
                     self.mcp_pending_approvals = approvals;
                     self.mcp_activity = activity;
                     self.mcp_runtime_error = error;
+                }
+                WorkerEvent::McpApprovalDecided { id, result } => {
+                    self.mcp_deciding.remove(&id);
+                    match result {
+                        Ok(()) => {
+                            self.mcp_runtime_error = None;
+                            self.mcp_pending_approvals
+                                .retain(|request| request.id != id);
+                        }
+                        Err(error) => self.mcp_runtime_error = Some(error),
+                    }
+                }
+                WorkerEvent::McpActivityCleared(result) => match result {
+                    Ok(()) => {
+                        self.mcp_runtime_error = None;
+                        self.mcp_activity.clear();
+                    }
+                    Err(error) => self.mcp_runtime_error = Some(error),
+                },
+                WorkerEvent::McpActivityExported { path, result } => {
+                    self.mcp_export_status = Some(match result {
+                        Ok(()) => text_with_args(
+                            "mcp-export-saved",
+                            &[("path", path.display().to_string())],
+                        ),
+                        Err(error) => text_with_args("mcp-export-failed", &[("error", error)]),
+                    });
                 }
                 WorkerEvent::McpDiagnostics(result) => {
                     self.mcp_diagnostics_running = false;
@@ -8452,8 +8553,10 @@ impl KubecraftApp {
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
+                            let undecided = !self.mcp_deciding.contains(&request.id);
                             if ui
-                                .add(
+                                .add_enabled(
+                                    undecided,
                                     egui::Button::new(
                                         RichText::new(t("mcp-approve-once")).color(Color32::WHITE),
                                     )
@@ -8463,7 +8566,10 @@ impl KubecraftApp {
                             {
                                 decisions.push((request.id.clone(), true));
                             }
-                            if ui.button(t("mcp-refuse")).clicked() {
+                            if ui
+                                .add_enabled(undecided, egui::Button::new(t("mcp-refuse")))
+                                .clicked()
+                            {
                                 decisions.push((request.id.clone(), false));
                             }
                             let remaining = (request.expires_at - now).max(0);
@@ -8482,7 +8588,7 @@ impl KubecraftApp {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         for (id, approve) in decisions {
-            self.handle_mcp_approval(&id, approve);
+            self.handle_mcp_approval(ui.ctx(), id, approve);
         }
         let activity = self.mcp_activity.clone();
         let mut export_clicked = false;
@@ -8599,10 +8705,10 @@ impl KubecraftApp {
                 })
                 .cloned()
                 .collect();
-            self.export_mcp_activity(&filtered);
+            self.export_mcp_activity(ui.ctx(), filtered);
         }
         if clear_clicked {
-            self.clear_mcp_activity();
+            self.clear_mcp_activity(ui.ctx());
             self.mcp_export_status = None;
         }
     }
@@ -8947,7 +9053,7 @@ impl KubecraftApp {
         mcp_client_snippet_for(self.mcp_client_choice, &args)
     }
 
-    fn export_mcp_activity(&mut self, entries: &[ActivityEntry]) {
+    fn export_mcp_activity(&mut self, ctx: &egui::Context, entries: Vec<ActivityEntry>) {
         if entries.is_empty() {
             self.mcp_export_status = Some(t("mcp-export-empty"));
             return;
@@ -8960,45 +9066,9 @@ impl KubecraftApp {
         else {
             return;
         };
-        let is_csv = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"));
-        let result = if is_csv {
-            let mut text = String::from(
-                "timestamp,client,client_version,tool,context,namespace,resource,name,outcome,reason\n",
-            );
-            for entry in entries {
-                let outcome = match entry.outcome {
-                    ActivityOutcome::Allowed => "allowed",
-                    ActivityOutcome::Denied => "denied",
-                    ActivityOutcome::Failed => "failed",
-                };
-                let fields = [
-                    entry.timestamp.to_string(),
-                    entry.client.clone(),
-                    entry.client_version.clone(),
-                    entry.tool.clone(),
-                    entry.context.clone().unwrap_or_default(),
-                    entry.namespace.clone().unwrap_or_default(),
-                    entry.resource.clone().unwrap_or_default(),
-                    entry.name.clone().unwrap_or_default(),
-                    outcome.to_owned(),
-                    entry.reason.clone().unwrap_or_default(),
-                ];
-                let row: Vec<String> = fields.iter().map(|field| csv_escape(field)).collect();
-                text.push_str(&row.join(","));
-                text.push('\n');
-            }
-            std::fs::write(&path, text).map_err(|error| error.to_string())
-        } else {
-            serde_json::to_string_pretty(entries)
-                .map_err(|error| error.to_string())
-                .and_then(|text| std::fs::write(&path, text).map_err(|error| error.to_string()))
-        };
-        self.mcp_export_status = Some(match result {
-            Ok(()) => text_with_args("mcp-export-saved", &[("path", path.display().to_string())]),
-            Err(error) => text_with_args("mcp-export-failed", &[("error", error)]),
+        self.spawn_mcp_file_task(ctx, move || {
+            let result = write_mcp_activity_export(&path, &entries);
+            WorkerEvent::McpActivityExported { path, result }
         });
     }
 
@@ -11284,40 +11354,44 @@ fn mcp_write_access_expanded(saved: &ContextPolicy, draft: &ContextPolicy, now: 
     if !saved_modify {
         return true;
     }
-    let mut exact = std::collections::BTreeSet::new();
-    let mut prefixes = Vec::new();
-    for policy in [saved, draft] {
-        for rule in &policy.namespace_rules {
-            if let Some(prefix) = rule.pattern.strip_suffix('*') {
-                if !prefixes.iter().any(|existing| existing == prefix) {
-                    prefixes.push(prefix.to_owned());
-                }
-            } else {
-                exact.insert(rule.pattern.clone());
-            }
-        }
+    // Rules split namespaces into exact names, one region per wildcard prefix and
+    // everything else. Comparing every region leaves no scope unchecked.
+    let mut regions = vec![McpRegion::Default];
+    for rule in saved.namespace_rules.iter().chain(&draft.namespace_rules) {
+        regions.push(match rule.pattern.strip_suffix('*') {
+            Some(prefix) => McpRegion::Prefix(prefix),
+            None => McpRegion::Exact(&rule.pattern),
+        });
     }
-    let mut samples: Vec<String> = exact.iter().cloned().collect();
-    for prefix in &prefixes {
-        if let Some(sample) = wildcard_probe(prefix, &exact, &prefixes) {
-            samples.push(sample);
-        }
-    }
-    if let Some(sample) = default_probe(&exact, &prefixes) {
-        samples.push(sample);
-    }
-    samples.sort();
-    samples.dedup();
-    samples.into_iter().any(|namespace| {
-        let before = if saved.enabled {
-            saved.access_for_namespace(&namespace, now)
-        } else {
-            McpMode::Disabled
-        };
-        let after = draft.access_for_namespace(&namespace, now);
+    regions.into_iter().any(|region| {
+        let before = mcp_region_mode(saved, region, now);
+        let after = mcp_region_mode(draft, region, now);
         (!before.allows_modify() && after.allows_modify())
             || (!before.allows_delete() && after.allows_delete())
     })
+}
+
+/// A set of namespaces that every rule of two compared policies treats alike.
+#[derive(Clone, Copy)]
+enum McpRegion<'a> {
+    Exact(&'a str),
+    /// Namespaces with this prefix that no exact rule or longer prefix matches.
+    Prefix(&'a str),
+    /// Namespaces that no rule matches.
+    Default,
+}
+
+fn mcp_region_mode(policy: &ContextPolicy, region: McpRegion<'_>, now: i64) -> McpMode {
+    match region {
+        McpRegion::Exact(namespace) => policy.access_for_namespace(namespace, now),
+        McpRegion::Default => policy.effective_default_mode(now),
+        McpRegion::Prefix(prefix) => {
+            let mut wildcards = policy.clone();
+            wildcards.namespace_rules.retain(|rule| !rule.is_exact());
+            // The prefix itself matches exactly the wildcards that cover the whole region.
+            wildcards.access_for_namespace(prefix, now)
+        }
+    }
 }
 
 fn mcp_safeguards_weakened(saved: &ContextPolicy, draft: &ContextPolicy, now: i64) -> bool {
@@ -11338,84 +11412,6 @@ fn mcp_safeguards_weakened(saved: &ContextPolicy, draft: &ContextPolicy, now: i6
     // Re-binding a write policy grants that access on a different API server.
     let rebinds_server = saved.enabled && saved.server != draft.server && write_active;
     disables_confirmation || enables_exec || extends_expiry || rebinds_server
-}
-
-fn wildcard_probe(
-    prefix: &str,
-    exact: &std::collections::BTreeSet<String>,
-    prefixes: &[String],
-) -> Option<String> {
-    let longer: Vec<&str> = prefixes
-        .iter()
-        .map(String::as_str)
-        .filter(|candidate| candidate.len() > prefix.len())
-        .collect();
-    let accepted = |candidate: String| {
-        if candidate.len() > 63 || !kubecraft_core::mcp::is_valid_namespace(&candidate) {
-            return false;
-        }
-        !exact.contains(&candidate) && !longer.iter().any(|other| candidate.starts_with(other))
-    };
-    if prefix.len() >= 63 {
-        return accepted(prefix.to_owned()).then(|| prefix.to_owned());
-    }
-    for suffix in [
-        "x",
-        "probe",
-        "zz",
-        "000",
-        "x9",
-        "alpha",
-        "beta",
-        "gamma",
-        "delta",
-        "omega",
-        "kubecraft",
-        "q1",
-    ] {
-        let capacity = 63usize.saturating_sub(prefix.len());
-        let suffix: String = suffix.chars().take(capacity).collect();
-        let candidate = format!("{prefix}{suffix}");
-        if accepted(candidate.clone()) {
-            return Some(candidate);
-        }
-    }
-    for index in 0..1000u32 {
-        let capacity = 63usize.saturating_sub(prefix.len());
-        let suffix = format!("p{index}");
-        let suffix: String = suffix.chars().take(capacity).collect();
-        let candidate = format!("{prefix}{suffix}");
-        if accepted(candidate.clone()) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn default_probe(
-    exact: &std::collections::BTreeSet<String>,
-    prefixes: &[String],
-) -> Option<String> {
-    let mut candidates = Vec::new();
-    for byte in b'a'..=b'z' {
-        candidates.push((byte as char).to_string());
-    }
-    for byte in b'0'..=b'9' {
-        candidates.push((byte as char).to_string());
-    }
-    candidates.extend([
-        "kubecraft-default-probe".to_owned(),
-        "zz-kubecraft".to_owned(),
-        "x-kubecraft-probe".to_owned(),
-    ]);
-    for letter in b'a'..=b'z' {
-        candidates.push(format!("{}-kubecraft-default", letter as char));
-    }
-    candidates.into_iter().find(|candidate| {
-        kubecraft_core::mcp::is_valid_namespace(candidate)
-            && !exact.contains(candidate)
-            && !prefixes.iter().any(|prefix| candidate.starts_with(prefix))
-    })
 }
 
 fn mcp_approval_summary(request: &ApprovalRequest) -> String {
@@ -11736,6 +11732,45 @@ fn activity_target(entry: &ActivityEntry) -> String {
         parts.push(resource);
     }
     parts.join("/")
+}
+
+fn write_mcp_activity_export(path: &Path, entries: &[ActivityEntry]) -> Result<(), String> {
+    let is_csv = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"));
+    if is_csv {
+        let mut text = String::from(
+            "timestamp,client,client_version,tool,context,namespace,resource,name,outcome,reason\n",
+        );
+        for entry in entries {
+            let outcome = match entry.outcome {
+                ActivityOutcome::Allowed => "allowed",
+                ActivityOutcome::Denied => "denied",
+                ActivityOutcome::Failed => "failed",
+            };
+            let fields = [
+                entry.timestamp.to_string(),
+                entry.client.clone(),
+                entry.client_version.clone(),
+                entry.tool.clone(),
+                entry.context.clone().unwrap_or_default(),
+                entry.namespace.clone().unwrap_or_default(),
+                entry.resource.clone().unwrap_or_default(),
+                entry.name.clone().unwrap_or_default(),
+                outcome.to_owned(),
+                entry.reason.clone().unwrap_or_default(),
+            ];
+            let row: Vec<String> = fields.iter().map(|field| csv_escape(field)).collect();
+            text.push_str(&row.join(","));
+            text.push('\n');
+        }
+        std::fs::write(path, text).map_err(|error| error.to_string())
+    } else {
+        serde_json::to_string_pretty(entries)
+            .map_err(|error| error.to_string())
+            .and_then(|text| std::fs::write(path, text).map_err(|error| error.to_string()))
+    }
 }
 
 fn csv_escape(value: &str) -> String {
@@ -15828,6 +15863,31 @@ mod tests {
         let mut draft = no_expiry.clone();
         draft.write_expires_at = Some(now + 1_000);
         assert!(!mcp_safeguards_weakened(&no_expiry, &draft, now));
+
+        // No sample namespace is needed to notice a wildcard hidden by many exact rules.
+        let long_prefix = format!("{}-", "a".repeat(61));
+        let mut crowded = saved.clone();
+        crowded.namespace_rules = std::iter::once("staging".to_owned())
+            .chain("0abdgkopqxz".chars().map(|c| format!("{long_prefix}{c}")))
+            .map(|pattern| kubecraft_core::mcp::NamespaceRule {
+                mode: if pattern == "staging" {
+                    McpMode::Modify
+                } else {
+                    McpMode::Disabled
+                },
+                pattern,
+            })
+            .collect();
+        crowded.mode = McpMode::Disabled;
+        let mut widened = crowded.clone();
+        assert!(!mcp_write_access_expanded(&crowded, &widened, now));
+        widened
+            .namespace_rules
+            .push(kubecraft_core::mcp::NamespaceRule {
+                pattern: format!("{long_prefix}*"),
+                mode: McpMode::Modify,
+            });
+        assert!(mcp_write_access_expanded(&crowded, &widened, now));
 
         let mut rebound = saved.clone();
         rebound.server = Some("https://replacement.example.test:6443".to_owned());
