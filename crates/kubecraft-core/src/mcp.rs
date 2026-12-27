@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -687,15 +687,7 @@ fn merge_policy_parts(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<McpPolicy, CoreError> {
     ensure_parent(path)?;
-    let lock_path = path.with_extension("lock");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| CoreError::Store(format!("{}: {error}", lock_path.display())))?;
-    lock_with_deadline(&lock, &lock_path)?;
+    let lock = crate::mcp_runtime::acquire_lock(&path.with_extension("lock"))?;
     let result = (|| {
         let mut policy = load_policy_from(path)?;
         for (context, update) in updates {
@@ -711,37 +703,15 @@ fn merge_policy_parts(
         save_policy_to(path, &policy)?;
         Ok(policy)
     })();
-    let _ = lock.unlock();
+    drop(lock);
     result
 }
 
-fn lock_with_deadline(lock: &fs::File, path: &Path) -> Result<(), CoreError> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(CoreError::Store(format!(
-                        "timed out waiting for the MCP policy lock {}",
-                        path.display()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(CoreError::Store(format!("{}: {error}", path.display())));
-            }
-        }
-    }
-}
-
 fn ensure_parent(path: &Path) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CoreError::Store(format!("{}: {error}", parent.display())))?;
+    match path.parent() {
+        Some(parent) => crate::mcp_runtime::ensure_private_dir(parent),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Saves a policy file atomically with owner-only permissions on Unix.
@@ -1418,6 +1388,22 @@ mod tests {
     fn null_enabled_is_not_a_legacy_entry() {
         serde_json::from_str::<ContextPolicy>(r#"{"enabled":null,"mode":"read-only"}"#)
             .expect_err("null enabled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_refuses_a_linked_lock_and_restricts_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).expect("chmod");
+        let path = dir.path().join("mcp.json");
+        std::os::unix::fs::symlink(dir.path().join("target"), path.with_extension("lock"))
+            .expect("link");
+        assert!(update_context_policies_at(&path, &BTreeMap::new()).is_err());
+        assert!(!path.exists());
+        assert!(!dir.path().join("target").exists());
+        let mode = fs::metadata(dir.path()).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

@@ -253,7 +253,7 @@ fn restrict_to_owner(path: &Path, mode: u32) -> Result<(), CoreError> {
 
 /// Opens (creating it when needed) and locks an owner-only lock file. The lock is released
 /// when the returned file is dropped.
-fn acquire_lock(path: &Path) -> Result<fs::File, CoreError> {
+pub(crate) fn acquire_lock(path: &Path) -> Result<fs::File, CoreError> {
     refuse_link(path)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
