@@ -14,8 +14,9 @@ compatible with JavaScript extensions written for other applications.
 - `crates/kubecraft-l10n` — interface text as Fluent catalogs under `locales/`.
 - `crates/kubecraft-ext` — extension manifest contract and the WIT interface for the
   future WebAssembly extension host.
-- `crates/kubecraft-mcp` — read-only Model Context Protocol server over stdio, configured
-  from the app's MCP page (`docs/MCP.md`).
+- `crates/kubecraft-mcp` — Model Context Protocol server over stdio with per-context and
+  per-namespace access policy, approvals, activity journal and client diagnostics,
+  configured from the app's MCP page (`docs/MCP.md`).
 
 ## Releases
 
@@ -48,9 +49,10 @@ kubecraft mcp --stdio
 Interface languages: English (`en`) and French (`fr`); select the language in Settings
 or pass `--language <code>` for a one-run override.
 
-The MCP subcommand runs the read-only Model Context Protocol server over stdio; see
-`docs/MCP.md` and the MCP page in the sidebar for per-context permissions. Pass
-`--kubeconfig <path>` to the subcommand when the app uses a custom kubeconfig.
+The MCP subcommand runs the Model Context Protocol server over stdio; see `docs/MCP.md`
+and the MCP page in the sidebar for per-context and per-namespace permissions, write
+safeguards, approvals, activity and client diagnostics. Pass `--kubeconfig <path>` to the
+subcommand when the app uses a custom kubeconfig.
 
 ## Interface
 
@@ -147,14 +149,17 @@ bar is kept.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
   Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
   from the details drawer.
-- **MCP server**: `kubecraft mcp --stdio` exposes read-only cluster tools (`list_contexts`,
-  `list_resources`, `get_resource`, `get_pod_logs`, `list_pod_metrics`) to MCP clients.
-  Contexts are disabled by default; the MCP page enables `read-only` access per context
-  with an optional namespace allowlist (applies to namespaced resources, pod logs and
-  metrics; cluster-scoped kinds such as nodes remain readable), applied on the next tool
-  call after a successful save. Secret `data` and `stringData` values are redacted from
-  resource responses (pod logs and other fields are returned as-is) and responses are
-  size-limited; see `docs/MCP.md`.
+- **MCP server**: `kubecraft mcp --stdio` exposes read and write Kubernetes tools
+  (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`, `list_pod_metrics`,
+  `apply_resource`, `scale_resource`, `delete_resource`, `exec_pod`, `port_forward`,
+  `stop_port_forward`) to MCP clients. Contexts are disabled by default; the MCP page
+  configures each cluster with Disabled / Read-only / Modify / Full namespace rules
+  (exact names and `prefix-*` patterns), Observation and Debug quick profiles, write
+  approvals, write expiry, exec/port-forward safeguards and read-only cluster-scoped
+  resources. Secret `data` and `stringData` values are always redacted, responses are
+  size-limited, and the Access / Activity / Clients tabs show inputs, pending approvals,
+  the local activity journal, recently seen clients, blocking, client snippets and
+  diagnostics; see `docs/MCP.md`.
 - **Navigation**: back/forward history, context switcher, shared namespace and text
   filters, refresh per page, details drawer.
 

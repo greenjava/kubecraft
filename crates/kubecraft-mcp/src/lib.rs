@@ -1,18 +1,30 @@
-//! Model Context Protocol server exposing Kubecraft's read-only Kubernetes tools over stdio.
+//! Model Context Protocol server exposing Kubecraft's Kubernetes tools over stdio.
 //!
 //! The server is started by an MCP client with `kubecraft mcp --stdio`. It reads the shared
-//! policy from `<config>/mcp.json` on every call, so contexts enabled or disabled in the app
-//! apply to a running server without restarting the client. Secret data/stringData values
-//! are redacted and every tool response is bounded in size.
+//! policy from `<config>/mcp.json` on every call, so contexts, namespace rules and
+//! safeguards enabled in the app apply to a running server without restarting the client.
+//! Write operations can require interactive approval through approval files shared with
+//! the desktop app; Secret data/stringData values are always redacted and every tool
+//! response is bounded in size.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use kubecraft_core::mcp::{
-    ContextPolicy, McpContext, McpContextList, McpMode, McpPolicy, load_policy,
-    locate_context_from, mcp_contexts_from, redact_resource,
+    ContextPolicy, McpContext, McpContextList, McpMode, McpPolicy, is_valid_namespace, load_policy,
+    locate_context_from, mcp_contexts_from, now_unix, redact_resource,
 };
+use kubecraft_core::mcp_runtime::{
+    APPROVAL_POLL_INTERVAL, APPROVAL_TIMEOUT_SECS, ActivityEntry, ActivityOutcome, ApprovalAction,
+    ApprovalRequest, append_activity, new_approval_id, read_approval_decision,
+    remove_approval_files, write_approval_request,
+};
+use kubecraft_core::portforward::{PortForwardEvent, PortForwardSpec, PortForwardTarget};
 use kubecraft_core::resources::{
-    RawListQuery, get_raw_resource, list_raw_resources, resource_def_by_plural,
+    RawListQuery, ResourceDef, get_raw_resource, get_raw_resource_opt, list_raw_resources,
+    resource_def_by_plural,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -21,9 +33,12 @@ use rmcp::model::{
     CallToolResponse, CallToolResult, ContentBlock, Implementation, ServerCapabilities,
     ServerConfig,
 };
-use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use rmcp::{
+    Peer, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{oneshot, watch};
 
 /// Upper bound on the UTF-8 text returned by one tool call.
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
@@ -37,8 +52,18 @@ const DEFAULT_LOG_TAIL: u32 = 200;
 const MAX_LOG_TAIL: u32 = 1000;
 const MAX_METRICS_NAMESPACES: usize = 20;
 const MAX_METRICS_SAMPLES: usize = 500;
+const MAX_NAMESPACE_LIST_PAGES: usize = 100;
+const MAX_APPROVAL_DIFF_BYTES: usize = 6000;
+const MAX_MANIFEST_BYTES: usize = 128 * 1024;
+const MAX_MANIFEST_DEPTH: usize = 32;
+const MAX_EXEC_ARGS: usize = 64;
+const MAX_EXEC_ARG_BYTES: usize = 512;
+const MAX_EXEC_COMMAND_BYTES: usize = 2048;
+const MAX_AUDIT_FIELD_BYTES: usize = 160;
+const PORT_FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Tool error text capped at the same 256 KiB limit as successful results.
+#[derive(Debug)]
 struct McpToolError(String);
 
 impl From<String> for McpToolError {
@@ -47,10 +72,20 @@ impl From<String> for McpToolError {
     }
 }
 
+impl From<&str> for McpToolError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
 impl IntoCallToolResult for McpToolError {
     fn into_call_tool_result(self) -> Result<CallToolResponse, rmcp::ErrorData> {
         Ok(CallToolResult::error(vec![ContentBlock::text(self.0)]).into())
     }
+}
+
+fn denied(message: impl Into<String>) -> McpToolError {
+    McpToolError::from(format!("denied: {}", message.into()))
 }
 
 /// Runs the stdio MCP server to completion on a dedicated Tokio runtime.
@@ -80,11 +115,18 @@ async fn serve_stdio(
     Ok(())
 }
 
+#[derive(Clone)]
+struct ForwardEntry {
+    client: String,
+    stop: watch::Sender<bool>,
+}
+
 /// Registry of the Kubecraft MCP tools.
 #[derive(Clone)]
 pub struct KubecraftMcp {
     tool_router: ToolRouter<Self>,
     main_kubeconfig: Option<PathBuf>,
+    forwards: Arc<Mutex<HashMap<String, ForwardEntry>>>,
 }
 
 impl KubecraftMcp {
@@ -92,7 +134,16 @@ impl KubecraftMcp {
         Self {
             tool_router: Self::tool_router(),
             main_kubeconfig,
+            forwards: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn remove_port_forward(&self, id: &str) {
+        let mut forwards = self
+            .forwards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        forwards.remove(id);
     }
 }
 
@@ -102,13 +153,67 @@ impl Default for KubecraftMcp {
     }
 }
 
+#[derive(Clone)]
+struct ClientIdentity {
+    name: String,
+    version: String,
+}
+
+fn truncate_text(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+fn truncated_option(value: Option<&str>, max_bytes: usize) -> Option<String> {
+    value.map(|value| truncate_text(value, max_bytes))
+}
+
+fn client_identity(peer: &Peer<RoleServer>) -> ClientIdentity {
+    match peer.peer_info() {
+        Some(info) => {
+            let name = truncate_text(info.client_info.name.trim(), 128);
+            ClientIdentity {
+                name: if name.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    name
+                },
+                version: truncate_text(info.client_info.version.trim(), 64),
+            }
+        }
+        None => ClientIdentity {
+            name: "unknown".to_owned(),
+            version: String::new(),
+        },
+    }
+}
+
+struct ApprovalPrompt<'a> {
+    namespace: Option<&'a str>,
+    tool: &'a str,
+    context: &'a str,
+    resource: Option<&'a str>,
+    name: Option<&'a str>,
+    action: ApprovalAction,
+    replicas: Option<i32>,
+    command: Option<Vec<String>>,
+    remote_port: Option<u16>,
+    diff: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListResourcesParams {
-    /// Kubeconfig context name; it must be enabled for read-only access in Kubecraft.
+    /// Kubeconfig context name; it must be enabled for MCP access in Kubecraft.
     pub context: String,
     /// Built-in resource plural, for example `pods`, `deployments`, `services`, `nodes` or `events`.
     pub resource: String,
-    /// Namespace to list; required when the context has a namespace allowlist.
+    /// Namespace to list; required when the context has no readable default rule.
     pub namespace: Option<String>,
     /// Optional Kubernetes label selector, for example `app=web`.
     pub label_selector: Option<String>,
@@ -120,7 +225,7 @@ pub struct ListResourcesParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetResourceParams {
-    /// Kubeconfig context name; it must be enabled for read-only access in Kubecraft.
+    /// Kubeconfig context name; it must be enabled for MCP access in Kubecraft.
     pub context: String,
     /// Built-in resource plural, for example `pods`, `deployments`, `services` or `nodes`.
     pub resource: String,
@@ -132,7 +237,7 @@ pub struct GetResourceParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetPodLogsParams {
-    /// Kubeconfig context name; it must be enabled for read-only access in Kubecraft.
+    /// Kubeconfig context name; it must be enabled for MCP access in Kubecraft.
     pub context: String,
     /// Namespace of the pod.
     pub namespace: String,
@@ -146,10 +251,280 @@ pub struct GetPodLogsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListPodMetricsParams {
-    /// Kubeconfig context name; it must be enabled for read-only access in Kubecraft.
+    /// Kubeconfig context name; it must be enabled for MCP access in Kubecraft.
     pub context: String,
-    /// Optional namespace filter; omitted lists every allowed namespace.
+    /// Optional namespace filter; omitted lists every readable namespace.
     pub namespace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ApplyResourceParams {
+    /// Kubeconfig context name; requires Modify or Full access on the target namespace.
+    pub context: String,
+    /// Built-in resource plural, for example `deployments`, `services` or `configmaps`.
+    pub resource: String,
+    /// Target namespace; required for namespaced resources.
+    pub namespace: Option<String>,
+    /// Name of the resource to create or replace.
+    pub name: String,
+    /// Kubernetes object as JSON or YAML. Metadata name/namespace are forced to the target.
+    pub manifest: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteResourceParams {
+    /// Kubeconfig context name; requires Full access on the target namespace.
+    pub context: String,
+    /// Built-in resource plural.
+    pub resource: String,
+    /// Target namespace; required for namespaced resources.
+    pub namespace: Option<String>,
+    /// Name of the resource to delete.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ScaleResourceParams {
+    /// Kubeconfig context name; requires Modify or Full access on the target namespace.
+    pub context: String,
+    /// Built-in workload plural (`deployments`, `statefulsets`, `replicasets`, `replicationcontrollers`).
+    pub resource: String,
+    /// Target namespace.
+    pub namespace: String,
+    /// Name of the workload.
+    pub name: String,
+    /// Desired replica count.
+    pub replicas: i32,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExecPodParams {
+    /// Kubeconfig context name; requires Modify or Full access and the exec safeguard.
+    pub context: String,
+    /// Namespace of the pod.
+    pub namespace: String,
+    /// Name of the pod.
+    pub pod: String,
+    /// Optional container name.
+    pub container: Option<String>,
+    /// Command and arguments to run inside the container.
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PortForwardParams {
+    /// Kubeconfig context name; requires Modify or Full access and the port-forward safeguard.
+    pub context: String,
+    /// Namespace of the target pod or service.
+    pub namespace: String,
+    /// Target kind: `pod` or `service`.
+    pub target_kind: String,
+    /// Name of the target pod or service.
+    pub name: String,
+    /// Remote port on the pod/service.
+    pub remote_port: u16,
+    /// Optional local port on 127.0.0.1; omitted lets the OS choose a free port.
+    pub local_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StopPortForwardParams {
+    /// Identifier returned by `port_forward`.
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ResourceState {
+    uid: Option<String>,
+    resource_version: Option<String>,
+}
+
+fn resource_state(value: &Value) -> ResourceState {
+    let metadata = value.get("metadata");
+    ResourceState {
+        uid: metadata
+            .and_then(|metadata| metadata.get("uid"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        resource_version: metadata
+            .and_then(|metadata| metadata.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
+fn resource_uid(value: &Value) -> Option<String> {
+    value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+async fn verify_resource_uid(
+    client: &kubecraft_core::Client,
+    def: ResourceDef,
+    namespace: &str,
+    name: &str,
+    expected_uid: &str,
+) -> Result<(), McpToolError> {
+    let current = get_raw_resource_opt(client.clone(), def, Some(namespace), name)
+        .await
+        .map_err(|error| error.to_string())?;
+    if current.as_ref().and_then(resource_uid).as_deref() != Some(expected_uid) {
+        return Err(changed_during_approval(def.plural, namespace, name));
+    }
+    Ok(())
+}
+
+fn secret_diff_preview(
+    value: Option<&Value>,
+    counterpart: Option<&Value>,
+    current: bool,
+) -> Option<Value> {
+    let value = value?;
+    let mut preview = value.clone();
+    kubecraft_core::mcp::redact_sensitive(&mut preview);
+    let preview_map = preview.as_object_mut()?;
+    for field in ["data", "stringData"] {
+        let Some(raw_entries) = value.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        let other_entries = counterpart
+            .and_then(|other| other.get(field))
+            .and_then(Value::as_object);
+        let mut entries = serde_json::Map::new();
+        for (key, raw_value) in raw_entries {
+            let other_value = other_entries.and_then(|entries| entries.get(key));
+            let status = match (current, other_value) {
+                (true, None) => "added",
+                (true, Some(other)) if other == raw_value => "unchanged",
+                (true, Some(_)) => "new value",
+                (false, None) => "removed",
+                (false, Some(other)) if other == raw_value => "unchanged",
+                (false, Some(_)) => "previous value",
+            };
+            let bytes = raw_value
+                .as_str()
+                .map(str::len)
+                .unwrap_or_else(|| raw_value.to_string().len());
+            entries.insert(
+                key.clone(),
+                Value::String(format!("<redacted; {status}, {bytes} bytes>")),
+            );
+        }
+        preview_map.insert(field.to_owned(), Value::Object(entries));
+    }
+    Some(preview)
+}
+
+fn changed_during_approval(resource: &str, namespace: &str, name: &str) -> McpToolError {
+    format!(
+        "denied: {resource} `{namespace}/{name}` changed while approval was pending; request the operation again to review the new state"
+    )
+    .into()
+}
+
+fn validate_manifest_limits(manifest: &str) -> Result<(), McpToolError> {
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes").into());
+    }
+    if manifest_nesting_exceeds(manifest, MAX_MANIFEST_DEPTH) {
+        return Err(format!("manifest nesting exceeds {MAX_MANIFEST_DEPTH} levels").into());
+    }
+    Ok(())
+}
+
+fn manifest_nesting_exceeds(text: &str, limit: usize) -> bool {
+    let mut bracket_depth = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for line in text.lines() {
+        let leading = line.len() - line.trim_start_matches(' ').len();
+        if leading > limit * 4 {
+            return true;
+        }
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if in_double {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                continue;
+            }
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '{' | '[' => {
+                    bracket_depth += 1;
+                    if bracket_depth > limit {
+                        return true;
+                    }
+                }
+                '}' | ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn value_nesting_exceeds(value: &Value, limit: usize) -> bool {
+    let mut stack = vec![(value, 1usize)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        match current {
+            Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn validate_command(command: &[String]) -> Result<(), McpToolError> {
+    if command.is_empty() {
+        return Err("exec command must not be empty".into());
+    }
+    if command.len() > MAX_EXEC_ARGS {
+        return Err(format!("exec command exceeds {MAX_EXEC_ARGS} arguments").into());
+    }
+    let mut total = 0usize;
+    for arg in command {
+        if arg.len() > MAX_EXEC_ARG_BYTES {
+            return Err(format!("exec argument exceeds {MAX_EXEC_ARG_BYTES} bytes").into());
+        }
+        if arg.contains('\0') {
+            return Err("exec arguments must not contain NUL bytes".into());
+        }
+        total = total.saturating_add(arg.len()).saturating_add(1);
+    }
+    if total > MAX_EXEC_COMMAND_BYTES {
+        return Err(format!("exec command exceeds {MAX_EXEC_COMMAND_BYTES} bytes").into());
+    }
+    Ok(())
 }
 
 #[tool_router]
@@ -177,19 +552,185 @@ impl KubecraftMcp {
         found.ok_or_else(|| unknown_context(context))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn audit(
+        &self,
+        identity: &ClientIdentity,
+        tool: &str,
+        context: Option<&str>,
+        namespace: Option<&str>,
+        resource: Option<&str>,
+        name: Option<&str>,
+        result: &Result<String, McpToolError>,
+    ) {
+        let (outcome, reason) = match result {
+            Ok(_) => (ActivityOutcome::Allowed, None),
+            Err(error) => {
+                if let Some(reason) = error.0.strip_prefix("denied: ") {
+                    (ActivityOutcome::Denied, Some(reason.to_owned()))
+                } else {
+                    let first_line = error.0.lines().next().unwrap_or("tool failed");
+                    (ActivityOutcome::Failed, Some(first_line.to_owned()))
+                }
+            }
+        };
+        let entry = ActivityEntry {
+            timestamp: now_unix(),
+            client: truncate_text(&identity.name, MAX_AUDIT_FIELD_BYTES),
+            client_version: truncate_text(&identity.version, MAX_AUDIT_FIELD_BYTES),
+            tool: truncate_text(tool, MAX_AUDIT_FIELD_BYTES),
+            context: truncated_option(context, MAX_AUDIT_FIELD_BYTES),
+            namespace: truncated_option(namespace, MAX_AUDIT_FIELD_BYTES),
+            resource: truncated_option(resource, MAX_AUDIT_FIELD_BYTES),
+            name: truncated_option(name, MAX_AUDIT_FIELD_BYTES),
+            outcome,
+            reason: reason
+                .as_deref()
+                .map(|reason| truncate_text(truncate_reason(reason), 320)),
+        };
+        match tokio::task::spawn_blocking(move || append_activity(&entry)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("kubecraft mcp: could not append activity journal entry: {error}");
+            }
+            Err(error) => {
+                eprintln!("kubecraft mcp: activity journal task failed: {error}");
+            }
+        }
+    }
+
+    async fn policy_for_client(
+        &self,
+        identity: &ClientIdentity,
+    ) -> Result<McpPolicy, McpToolError> {
+        let policy = read_policy().await.map_err(McpToolError::from)?;
+        if policy.is_client_blocked(&identity.name) {
+            return Err(denied(format!(
+                "client `{}` is blocked by the MCP policy; remove the block on the Clients tab of Kubecraft",
+                identity.name
+            )));
+        }
+        Ok(policy)
+    }
+
+    async fn authorize_write(
+        &self,
+        identity: &ClientIdentity,
+        context: &str,
+        namespace: &str,
+        required: McpMode,
+        verb: &str,
+    ) -> Result<(ContextPolicy, kubecraft_core::Client), McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, context, now)?;
+        require_namespace_level(&context_policy, context, namespace, required, verb, now)?;
+        let found = self.resolve_context(context).await?;
+        check_binding(&context_policy, &found)?;
+        let client = kubecraft_core::session::connect_verified(
+            context,
+            found.kubeconfig.as_deref(),
+            found.info.server.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok((context_policy, client))
+    }
+
+    async fn request_approval(
+        &self,
+        identity: &ClientIdentity,
+        prompt: ApprovalPrompt<'_>,
+    ) -> Result<(), McpToolError> {
+        let now = now_unix();
+        let id = new_approval_id();
+        let request = ApprovalRequest {
+            id: id.clone(),
+            created_at: now,
+            expires_at: now + APPROVAL_TIMEOUT_SECS as i64,
+            client: identity.name.clone(),
+            client_version: identity.version.clone(),
+            context: prompt.context.to_owned(),
+            namespace: prompt.namespace.map(str::to_owned),
+            tool: prompt.tool.to_owned(),
+            resource: prompt.resource.map(str::to_owned),
+            name: prompt.name.map(str::to_owned),
+            action: prompt.action,
+            replicas: prompt.replicas,
+            command: prompt.command,
+            remote_port: prompt.remote_port,
+            diff: prompt.diff,
+        };
+        let write_id = id.clone();
+        tokio::task::spawn_blocking(move || write_approval_request(&request))
+            .await
+            .map_err(|error| format!("approval task failed: {error}"))?
+            .map_err(|error| format!("could not write approval request: {error}"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(APPROVAL_TIMEOUT_SECS);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                let cleanup_id = write_id.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || remove_approval_files(&cleanup_id)).await;
+                return Err(denied(format!(
+                    "approval for `{}` on `{}` timed out after {APPROVAL_TIMEOUT_SECS}s; open the Kubecraft Activity tab to approve write requests",
+                    prompt.tool, prompt.context
+                )));
+            }
+            let poll_id = write_id.clone();
+            let decision = tokio::task::spawn_blocking(move || read_approval_decision(&poll_id))
+                .await
+                .map_err(|error| format!("approval task failed: {error}"))?;
+            match decision {
+                Ok(Some(decision)) => {
+                    let cleanup_id = write_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || remove_approval_files(&cleanup_id))
+                        .await;
+                    if decision.approved {
+                        return Ok(());
+                    }
+                    return Err(denied(format!(
+                        "the user refused the `{}` request on `{}`",
+                        prompt.tool, prompt.context
+                    )));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(denied(format!("could not read approval decision: {error}")));
+                }
+            }
+            tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
+        }
+    }
+
     #[tool(
         description = "List the Kubernetes contexts known to Kubecraft and whether each one is enabled for MCP access."
     )]
-    async fn list_contexts(&self) -> Result<String, McpToolError> {
-        let policy = read_policy().await?;
+    async fn list_contexts(&self, peer: Peer<RoleServer>) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.list_contexts_inner(&identity).await;
+        self.audit(&identity, "list_contexts", None, None, None, None, &result)
+            .await;
+        result
+    }
+
+    async fn list_contexts_inner(&self, identity: &ClientIdentity) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
         let inventory = self.context_inventory().await;
         let entries: Vec<Value> = inventory
             .contexts
             .into_iter()
             .map(|context| {
                 let access = policy.policy_for(&context.info.name);
-                let enabled = access.mode.allows_read()
+                let enabled = access.enabled
+                    && access.has_any_access_at(now)
                     && access.server_matches(context.info.server.as_deref());
+                let summary = if enabled {
+                    access.summary_mode_at(now)
+                } else {
+                    McpMode::Disabled
+                };
                 json!({
                     "name": context.info.name,
                     "cluster": context.info.cluster,
@@ -198,11 +739,10 @@ impl KubecraftMcp {
                     "current": context.info.is_current,
                     "custom": context.custom,
                     "enabled": enabled,
-                    "mode": if enabled {
-                        mode_name(access.mode)
-                    } else {
-                        "disabled"
-                    },
+                    "mode": mode_name(summary),
+                    "logs": enabled && access.logs,
+                    "cluster_resources": enabled && access.cluster_resources,
+                    "expires_at": if enabled { access.write_expires_at } else { None },
                 })
             })
             .collect();
@@ -217,9 +757,32 @@ impl KubecraftMcp {
     )]
     async fn list_resources(
         &self,
+        peer: Peer<RoleServer>,
         Parameters(params): Parameters<ListResourcesParams>,
     ) -> Result<String, McpToolError> {
-        let policy = readable_policy(&params.context).await?;
+        let identity = client_identity(&peer);
+        let result = self.list_resources_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "list_resources",
+            Some(&params.context),
+            params.namespace.as_deref(),
+            Some(&params.resource),
+            None,
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn list_resources_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &ListResourcesParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
         let def = resource_def_by_plural(&params.resource).ok_or_else(|| {
             format!(
                 "unsupported resource `{}`; use a built-in plural such as pods, deployments, services, nodes, events or secrets",
@@ -236,9 +799,15 @@ impl KubecraftMcp {
             continue_token: params.continue_token.clone(),
             ..RawListQuery::default()
         };
-        validate_list_namespace(&policy, &params.context, def, params.namespace.as_deref())?;
+        validate_list_access(
+            &context_policy,
+            &params.context,
+            def,
+            params.namespace.as_deref(),
+            now,
+        )?;
         let found = self.resolve_context(&params.context).await?;
-        validate_context_binding(&policy, &found)?;
+        check_binding(&context_policy, &found)?;
         let client = kubecraft_core::session::connect_verified(
             &params.context,
             found.kubeconfig.as_deref(),
@@ -265,6 +834,25 @@ impl KubecraftMcp {
                 .map_err(|error| error.to_string())?;
             (page.items, page.continue_token)
         };
+        if def.namespaced && listed_namespace.is_none() {
+            // A default readable rule still allows blocking specific namespaces; remove
+            // items from namespaces the policy denies before applying the size budget.
+            items.retain(|item| {
+                item.get("metadata")
+                    .and_then(|metadata| metadata.get("namespace"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|namespace| {
+                        context_policy
+                            .access_for_namespace(namespace, now)
+                            .allows_read()
+                    })
+            });
+        }
+        if def.plural == "namespaces" && !context_policy.cluster_resources {
+            for item in &mut items {
+                project_namespace_name(item);
+            }
+        }
         let budget = MAX_TOOL_OUTPUT_BYTES.saturating_sub(4096);
         let total = items.len();
         let mut kept = Vec::new();
@@ -335,9 +923,32 @@ impl KubecraftMcp {
     )]
     async fn get_resource(
         &self,
+        peer: Peer<RoleServer>,
         Parameters(params): Parameters<GetResourceParams>,
     ) -> Result<String, McpToolError> {
-        let policy = readable_policy(&params.context).await?;
+        let identity = client_identity(&peer);
+        let result = self.get_resource_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "get_resource",
+            Some(&params.context),
+            params.namespace.as_deref(),
+            Some(&params.resource),
+            Some(&params.name),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn get_resource_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &GetResourceParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
         let def = resource_def_by_plural(&params.resource)
             .ok_or_else(|| format!("unsupported resource `{}`", params.resource))?;
         validate_identifier("resource name", &params.name)?;
@@ -349,16 +960,25 @@ impl KubecraftMcp {
                 .namespace
                 .as_deref()
                 .ok_or_else(|| format!("a namespace is required to get a {}", def.plural))?;
-            require_namespace(&policy, &params.context, namespace)?;
+            require_namespace_level(
+                &context_policy,
+                &params.context,
+                namespace,
+                McpMode::ReadOnly,
+                "reading",
+                now,
+            )?;
         } else if params.namespace.is_some() {
             return Err(format!(
                 "{} is cluster-scoped and does not take a namespace",
                 def.plural
             )
             .into());
+        } else {
+            require_cluster_read(&context_policy, &params.context, def)?;
         }
         let found = self.resolve_context(&params.context).await?;
-        validate_context_binding(&policy, &found)?;
+        check_binding(&context_policy, &found)?;
         let client = kubecraft_core::session::connect_verified(
             &params.context,
             found.kubeconfig.as_deref(),
@@ -369,6 +989,9 @@ impl KubecraftMcp {
         let mut object = get_raw_resource(client, def, params.namespace.as_deref(), &params.name)
             .await
             .map_err(|error| error.to_string())?;
+        if def.plural == "namespaces" && !context_policy.cluster_resources {
+            project_namespace_name(&mut object);
+        }
         redact_resource(&mut object, def.kind);
         Ok(json_output(&object)?)
     }
@@ -376,21 +999,57 @@ impl KubecraftMcp {
     #[tool(description = "Fetch the trailing log lines of one pod in an MCP-enabled context.")]
     async fn get_pod_logs(
         &self,
+        peer: Peer<RoleServer>,
         Parameters(params): Parameters<GetPodLogsParams>,
     ) -> Result<String, McpToolError> {
-        let policy = readable_policy(&params.context).await?;
+        let identity = client_identity(&peer);
+        let result = self.get_pod_logs_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "get_pod_logs",
+            Some(&params.context),
+            Some(&params.namespace),
+            Some("pods"),
+            Some(&params.pod),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn get_pod_logs_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &GetPodLogsParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
+        if !context_policy.logs {
+            return Err(denied(format!(
+                "pod logs are disabled for context `{}`; enable the logs safeguard or use the Debug profile in the MCP page of Kubecraft",
+                params.context
+            )));
+        }
         validate_identifier("namespace", &params.namespace)?;
         validate_identifier("pod", &params.pod)?;
         if let Some(container) = params.container.as_deref() {
             validate_identifier("container", container)?;
         }
-        require_namespace(&policy, &params.context, &params.namespace)?;
+        require_namespace_level(
+            &context_policy,
+            &params.context,
+            &params.namespace,
+            McpMode::ReadOnly,
+            "reading pod logs",
+            now,
+        )?;
         let tail = params
             .tail_lines
             .unwrap_or(DEFAULT_LOG_TAIL)
             .clamp(1, MAX_LOG_TAIL);
         let found = self.resolve_context(&params.context).await?;
-        validate_context_binding(&policy, &found)?;
+        check_binding(&context_policy, &found)?;
         let client = kubecraft_core::session::connect_verified(
             &params.context,
             found.kubeconfig.as_deref(),
@@ -415,30 +1074,45 @@ impl KubecraftMcp {
     )]
     async fn list_pod_metrics(
         &self,
+        peer: Peer<RoleServer>,
         Parameters(params): Parameters<ListPodMetricsParams>,
     ) -> Result<String, McpToolError> {
-        let policy = readable_policy(&params.context).await?;
+        let identity = client_identity(&peer);
+        let result = self.list_pod_metrics_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "list_pod_metrics",
+            Some(&params.context),
+            params.namespace.as_deref(),
+            Some("pods"),
+            None,
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn list_pod_metrics_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &ListPodMetricsParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
         if let Some(namespace) = params.namespace.as_deref() {
             validate_identifier("namespace", namespace)?;
-            require_namespace(&policy, &params.context, namespace)?;
+            require_namespace_level(
+                &context_policy,
+                &params.context,
+                namespace,
+                McpMode::ReadOnly,
+                "reading metrics",
+                now,
+            )?;
         }
         let found = self.resolve_context(&params.context).await?;
-        validate_context_binding(&policy, &found)?;
-        let namespaces: Vec<Option<String>> = match params.namespace.as_deref() {
-            Some(namespace) => vec![Some(namespace.to_owned())],
-            None if policy.namespaces.is_empty() => vec![None],
-            None => policy
-                .namespaces
-                .iter()
-                .map(|namespace| Some(namespace.clone()))
-                .collect(),
-        };
-        if namespaces.len() > MAX_METRICS_NAMESPACES {
-            return Err(format!(
-                "list_pod_metrics can query at most {MAX_METRICS_NAMESPACES} namespaces per call; pass an explicit namespace or narrow the allowlist"
-            )
-            .into());
-        }
+        check_binding(&context_policy, &found)?;
         let client = kubecraft_core::session::connect_verified(
             &params.context,
             found.kubeconfig.as_deref(),
@@ -446,6 +1120,28 @@ impl KubecraftMcp {
         )
         .await
         .map_err(|error| error.to_string())?;
+        let allowed_all = context_policy.effective_default_mode(now).allows_read();
+        let namespaces: Vec<Option<String>> = match params.namespace.as_deref() {
+            Some(namespace) => vec![Some(namespace.to_owned())],
+            None if allowed_all => vec![None],
+            None => readable_namespace_names(client.clone(), &context_policy, now)
+                .await?
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
+        if namespaces.is_empty() {
+            return Err(denied(format!(
+                "context `{}` has no readable namespace rules for metrics",
+                params.context
+            )));
+        }
+        if namespaces.len() > MAX_METRICS_NAMESPACES {
+            return Err(format!(
+                "list_pod_metrics can query at most {MAX_METRICS_NAMESPACES} namespaces per call; pass an explicit namespace or narrow the allowlist"
+            )
+            .into());
+        }
         let mut samples = Vec::new();
         let mut namespace_errors = Vec::new();
         let mut metrics_truncated = false;
@@ -531,8 +1227,10 @@ impl KubecraftMcp {
                     return false;
                 }
                 match sample.namespace.as_deref() {
-                    Some(namespace) => policy.allows_namespace(namespace),
-                    None => policy.namespaces.is_empty(),
+                    Some(namespace) => context_policy
+                        .access_for_namespace(namespace, now)
+                        .allows_read(),
+                    None => allowed_all,
                 }
             })
             .map(|sample| {
@@ -565,6 +1263,835 @@ impl KubecraftMcp {
             "errors": namespace_errors,
         }))?)
     }
+
+    #[tool(
+        description = "Create or replace one namespaced Kubernetes resource using the supplied JSON/YAML manifest. Requires Modify or Full access; may ask for interactive approval."
+    )]
+    async fn apply_resource(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(params): Parameters<ApplyResourceParams>,
+    ) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.apply_resource_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "apply_resource",
+            Some(&params.context),
+            params.namespace.as_deref(),
+            Some(&params.resource),
+            Some(&params.name),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn apply_resource_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &ApplyResourceParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
+        let def = resource_def_by_plural(&params.resource)
+            .ok_or_else(|| format!("unsupported resource `{}`", params.resource))?;
+        let namespace = namespaced_write_target(
+            &context_policy,
+            &params.context,
+            def,
+            params.namespace.as_deref(),
+            &params.name,
+            McpMode::Modify,
+            "modifying",
+            now,
+        )?;
+        validate_identifier("resource name", &params.name)?;
+        validate_manifest_limits(&params.manifest)?;
+        let manifest: Value = serde_yaml::from_str(&params.manifest)
+            .map_err(|error| format!("invalid YAML/JSON manifest: {error}"))?;
+        if !manifest.is_object() {
+            return Err("the resource manifest must be a YAML/JSON object".into());
+        }
+        if value_nesting_exceeds(&manifest, MAX_MANIFEST_DEPTH) {
+            return Err(format!("manifest nesting exceeds {MAX_MANIFEST_DEPTH} levels").into());
+        }
+        if let Some(kind) = manifest.get("kind").and_then(Value::as_str)
+            && kind != def.kind
+        {
+            return Err(format!(
+                "manifest kind `{kind}` does not match resource `{}`",
+                def.plural
+            )
+            .into());
+        }
+        let found = self.resolve_context(&params.context).await?;
+        check_binding(&context_policy, &found)?;
+        let client = kubecraft_core::session::connect_verified(
+            &params.context,
+            found.kubeconfig.as_deref(),
+            found.info.server.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let existing = get_raw_resource_opt(client.clone(), def, Some(namespace), &params.name)
+            .await
+            .map_err(|error| error.to_string())?;
+        let approved_state = existing.as_ref().map(resource_state);
+        let expected_resource_version = approved_state
+            .as_ref()
+            .and_then(|state| state.resource_version.clone());
+        let secret_write = def.kind == "Secret";
+        let (old_for_diff, desired_for_diff) = if secret_write {
+            (
+                secret_diff_preview(existing.as_ref(), Some(&manifest), false),
+                secret_diff_preview(Some(&manifest), existing.as_ref(), true)
+                    .unwrap_or(Value::Null),
+            )
+        } else {
+            let mut desired = manifest.clone();
+            redact_resource(&mut desired, def.kind);
+            let mut old = existing.clone();
+            if let Some(old) = old.as_mut() {
+                redact_resource(old, def.kind);
+            }
+            (old, desired)
+        };
+        let action = if existing.is_some() {
+            ApprovalAction::Modify
+        } else {
+            ApprovalAction::Create
+        };
+        let diff = build_diff(old_for_diff.as_ref(), &desired_for_diff);
+        let mut client = client;
+        if context_policy.confirm_writes || secret_write {
+            self.request_approval(
+                identity,
+                ApprovalPrompt {
+                    namespace: Some(namespace),
+                    tool: "apply_resource",
+                    context: &params.context,
+                    resource: Some(def.plural),
+                    name: Some(&params.name),
+                    action,
+                    replicas: None,
+                    command: None,
+                    remote_port: None,
+                    diff,
+                },
+            )
+            .await?;
+            let (_, fresh_client) = self
+                .authorize_write(
+                    identity,
+                    &params.context,
+                    namespace,
+                    McpMode::Modify,
+                    "modifying",
+                )
+                .await?;
+            let current =
+                get_raw_resource_opt(fresh_client.clone(), def, Some(namespace), &params.name)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let current_state = current.as_ref().map(resource_state);
+            if current_state != approved_state {
+                return Err(changed_during_approval(def.plural, namespace, &params.name));
+            }
+            client = fresh_client;
+        }
+        let outcome = kubecraft_core::actions::apply_raw_resource_with_client(
+            client,
+            def,
+            Some(namespace),
+            &params.name,
+            manifest,
+            expected_resource_version.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut object = outcome.object;
+        redact_resource(&mut object, def.kind);
+        Ok(json_output(&json!({
+            "context": params.context,
+            "resource": def.plural,
+            "namespace": namespace,
+            "name": params.name,
+            "action": if outcome.created { "created" } else { "replaced" },
+            "object": object,
+        }))?)
+    }
+
+    #[tool(
+        description = "Delete one namespaced Kubernetes resource. Requires Full access; always asks for interactive approval."
+    )]
+    async fn delete_resource(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(params): Parameters<DeleteResourceParams>,
+    ) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.delete_resource_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "delete_resource",
+            Some(&params.context),
+            params.namespace.as_deref(),
+            Some(&params.resource),
+            Some(&params.name),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn delete_resource_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &DeleteResourceParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
+        let def = resource_def_by_plural(&params.resource)
+            .ok_or_else(|| format!("unsupported resource `{}`", params.resource))?;
+        let namespace = namespaced_write_target(
+            &context_policy,
+            &params.context,
+            def,
+            params.namespace.as_deref(),
+            &params.name,
+            McpMode::Full,
+            "deleting",
+            now,
+        )?;
+        validate_identifier("resource name", &params.name)?;
+        let found = self.resolve_context(&params.context).await?;
+        check_binding(&context_policy, &found)?;
+        let client = kubecraft_core::session::connect_verified(
+            &params.context,
+            found.kubeconfig.as_deref(),
+            found.info.server.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let existing = get_raw_resource_opt(client, def, Some(namespace), &params.name)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "{} `{namespace}/{}` was not found; nothing to approve for deletion",
+                    def.plural, params.name
+                )
+            })?;
+        let approved_state = resource_state(&existing);
+        self.request_approval(
+            identity,
+            ApprovalPrompt {
+                namespace: Some(namespace),
+                tool: "delete_resource",
+                context: &params.context,
+                resource: Some(def.plural),
+                name: Some(&params.name),
+                action: ApprovalAction::Delete,
+                replicas: None,
+                command: None,
+                remote_port: None,
+                diff: None,
+            },
+        )
+        .await?;
+        let (_, fresh_client) = self
+            .authorize_write(
+                identity,
+                &params.context,
+                namespace,
+                McpMode::Full,
+                "deleting",
+            )
+            .await?;
+        let current =
+            get_raw_resource_opt(fresh_client.clone(), def, Some(namespace), &params.name)
+                .await
+                .map_err(|error| error.to_string())?;
+        let current_state = current.as_ref().map(resource_state);
+        if current_state.as_ref() != Some(&approved_state) {
+            return Err(changed_during_approval(def.plural, namespace, &params.name));
+        }
+        kubecraft_core::actions::delete_raw_resource_with_client(
+            fresh_client,
+            def,
+            Some(namespace),
+            &params.name,
+            approved_state.uid.as_deref(),
+            approved_state.resource_version.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(json_output(&json!({
+            "context": params.context,
+            "resource": def.plural,
+            "namespace": namespace,
+            "name": params.name,
+            "action": "deleted",
+        }))?)
+    }
+
+    #[tool(
+        description = "Scale a namespaced workload such as a Deployment or StatefulSet. Requires Modify or Full access; may ask for interactive approval."
+    )]
+    async fn scale_resource(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(params): Parameters<ScaleResourceParams>,
+    ) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.scale_resource_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "scale_resource",
+            Some(&params.context),
+            Some(&params.namespace),
+            Some(&params.resource),
+            Some(&params.name),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn scale_resource_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &ScaleResourceParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
+        let def = resource_def_by_plural(&params.resource)
+            .ok_or_else(|| format!("unsupported resource `{}`", params.resource))?;
+        let namespace = namespaced_write_target(
+            &context_policy,
+            &params.context,
+            def,
+            Some(&params.namespace),
+            &params.name,
+            McpMode::Modify,
+            "modifying",
+            now,
+        )?;
+        validate_identifier("resource name", &params.name)?;
+        if !matches!(
+            def.kind,
+            "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController"
+        ) {
+            return Err(format!("resource `{}` cannot be scaled through MCP", def.plural).into());
+        }
+        if params.replicas < 0 {
+            return Err("replicas must be zero or greater".into());
+        }
+        let found = self.resolve_context(&params.context).await?;
+        check_binding(&context_policy, &found)?;
+        let client = kubecraft_core::session::connect_verified(
+            &params.context,
+            found.kubeconfig.as_deref(),
+            found.info.server.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let existing = get_raw_resource_opt(client.clone(), def, Some(namespace), &params.name)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "{} `{namespace}/{}` was not found; nothing to approve for scaling",
+                    def.plural, params.name
+                )
+            })?;
+        let approved_state = resource_state(&existing);
+        if approved_state.resource_version.is_none() {
+            return Err("the resource has no resourceVersion; cannot safely scale it".into());
+        }
+        let old_replicas = existing.pointer("/spec/replicas").and_then(Value::as_i64);
+        let diff = Some(match old_replicas {
+            Some(old) => format!("- replicas: {old}\n+ replicas: {}", params.replicas),
+            None => format!("+ replicas: {}", params.replicas),
+        });
+        let mut client = client;
+        if context_policy.confirm_writes {
+            self.request_approval(
+                identity,
+                ApprovalPrompt {
+                    namespace: Some(namespace),
+                    tool: "scale_resource",
+                    context: &params.context,
+                    resource: Some(def.plural),
+                    name: Some(&params.name),
+                    action: ApprovalAction::Scale,
+                    replicas: Some(params.replicas),
+                    command: None,
+                    remote_port: None,
+                    diff,
+                },
+            )
+            .await?;
+            let (_, fresh_client) = self
+                .authorize_write(
+                    identity,
+                    &params.context,
+                    namespace,
+                    McpMode::Modify,
+                    "modifying",
+                )
+                .await?;
+            let current =
+                get_raw_resource_opt(fresh_client.clone(), def, Some(namespace), &params.name)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let current_state = current.as_ref().map(resource_state);
+            if current_state.as_ref() != Some(&approved_state) {
+                return Err(changed_during_approval(def.plural, namespace, &params.name));
+            }
+            client = fresh_client;
+        }
+        kubecraft_core::actions::scale_raw_resource_with_client(
+            client,
+            def,
+            Some(namespace),
+            &params.name,
+            params.replicas,
+            approved_state.uid.as_deref(),
+            approved_state.resource_version.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(json_output(&json!({
+            "context": params.context,
+            "resource": def.plural,
+            "namespace": namespace,
+            "name": params.name,
+            "replicas": params.replicas,
+            "action": "scaled",
+        }))?)
+    }
+
+    #[tool(
+        description = "Run one non-interactive command in a pod container. Requires Modify or Full access, the exec safeguard, and always asks for interactive approval."
+    )]
+    async fn exec_pod(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(params): Parameters<ExecPodParams>,
+    ) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.exec_pod_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "exec_pod",
+            Some(&params.context),
+            Some(&params.namespace),
+            Some("pods"),
+            Some(&params.pod),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn exec_pod_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &ExecPodParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
+        if !context_policy.allow_exec {
+            return Err(denied(format!(
+                "exec is disabled for context `{}`; enable the exec safeguard in the MCP page of Kubecraft",
+                params.context
+            )));
+        }
+        validate_identifier("namespace", &params.namespace)?;
+        validate_identifier("pod", &params.pod)?;
+        if let Some(container) = params.container.as_deref() {
+            validate_identifier("container", container)?;
+        }
+        validate_command(&params.command)?;
+        require_namespace_level(
+            &context_policy,
+            &params.context,
+            &params.namespace,
+            McpMode::Modify,
+            "exec",
+            now,
+        )?;
+        let found = self.resolve_context(&params.context).await?;
+        check_binding(&context_policy, &found)?;
+        let pod_def = resource_def_by_plural("pods")
+            .ok_or_else(|| "pods resource definition missing".to_owned())?;
+        let client = kubecraft_core::session::connect_verified(
+            &params.context,
+            found.kubeconfig.as_deref(),
+            found.info.server.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let pod = get_raw_resource_opt(
+            client.clone(),
+            pod_def,
+            Some(&params.namespace),
+            &params.pod,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "pod `{}/{}` was not found; nothing to approve for exec",
+                params.namespace, params.pod
+            )
+        })?;
+        let approved_uid = resource_uid(&pod)
+            .ok_or_else(|| "the pod has no UID; cannot safely execute a command".to_owned())?;
+        self.request_approval(
+            identity,
+            ApprovalPrompt {
+                namespace: Some(&params.namespace),
+                tool: "exec_pod",
+                context: &params.context,
+                resource: Some("pods"),
+                name: Some(&params.pod),
+                action: ApprovalAction::Exec,
+                replicas: None,
+                command: Some(params.command.clone()),
+                remote_port: None,
+                diff: None,
+            },
+        )
+        .await?;
+        let (post_policy, client) = self
+            .authorize_write(
+                identity,
+                &params.context,
+                &params.namespace,
+                McpMode::Modify,
+                "exec",
+            )
+            .await?;
+        if !post_policy.allow_exec {
+            return Err(denied(format!(
+                "exec was disabled for context `{}` while the approval was pending",
+                params.context
+            )));
+        }
+        verify_resource_uid(
+            &client,
+            pod_def,
+            &params.namespace,
+            &params.pod,
+            &approved_uid,
+        )
+        .await?;
+        let output = kubecraft_core::exec::exec_once_with_client(
+            client,
+            &params.namespace,
+            &params.pod,
+            params.container.as_deref(),
+            params.command.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(cap_output(output))
+    }
+
+    #[tool(
+        description = "Open a local 127.0.0.1 port-forward to a pod or service. Requires Modify or Full access, the port-forward safeguard, and always asks for interactive approval."
+    )]
+    async fn port_forward(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(params): Parameters<PortForwardParams>,
+    ) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.port_forward_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "port_forward",
+            Some(&params.context),
+            Some(&params.namespace),
+            Some(&params.target_kind),
+            Some(&params.name),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn port_forward_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &PortForwardParams,
+    ) -> Result<String, McpToolError> {
+        let policy = self.policy_for_client(identity).await?;
+        let now = now_unix();
+        let context_policy = readable_context_policy(&policy, &params.context, now)?;
+        if !context_policy.allow_port_forward {
+            return Err(denied(format!(
+                "port-forwarding is disabled for context `{}`; enable the exec/port-forward safeguard in the MCP page of Kubecraft",
+                params.context
+            )));
+        }
+        validate_identifier("namespace", &params.namespace)?;
+        validate_identifier("target name", &params.name)?;
+        if params.remote_port == 0 {
+            return Err("remote_port must be between 1 and 65535".into());
+        }
+        if params.local_port == Some(0) {
+            return Err("local_port must be between 1 and 65535".into());
+        }
+        require_namespace_level(
+            &context_policy,
+            &params.context,
+            &params.namespace,
+            McpMode::Modify,
+            "port-forwarding",
+            now,
+        )?;
+        let target = match params.target_kind.as_str() {
+            "pod" => PortForwardTarget::Pod {
+                name: params.name.clone(),
+            },
+            "service" => PortForwardTarget::Service {
+                name: params.name.clone(),
+            },
+            other => {
+                return Err(
+                    format!("unsupported target_kind `{other}`; use `pod` or `service`").into(),
+                );
+            }
+        };
+        let found = self.resolve_context(&params.context).await?;
+        check_binding(&context_policy, &found)?;
+        let spec = PortForwardSpec {
+            context: params.context.clone(),
+            kubeconfig: found.kubeconfig.clone(),
+            namespace: params.namespace.clone(),
+            target,
+            remote_port: params.remote_port,
+            local_port: params.local_port,
+            auto_start: true,
+            http_port_hint: None,
+            https_port_hint: None,
+        };
+        let client = kubecraft_core::session::connect_verified(
+            &params.context,
+            found.kubeconfig.as_deref(),
+            found.info.server.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let resolved = kubecraft_core::portforward::resolve_port_forward_target(&client, &spec)
+            .await
+            .map_err(|error| error.to_string())?;
+        let target_uid = resolved.target_uid.clone().ok_or_else(|| {
+            "the port-forward target has no UID; cannot safely approve it".to_owned()
+        })?;
+        let pod_uid = resolved.pod_uid.clone().ok_or_else(|| {
+            "the resolved port-forward pod has no UID; cannot safely approve it".to_owned()
+        })?;
+        let local_port_text = params
+            .local_port
+            .map(|port| port.to_string())
+            .unwrap_or_else(|| "auto".to_owned());
+        let target_preview = format!(
+            "resolved pod: {}\npod port: {}\nlocal port: {}",
+            resolved.pod, resolved.port, local_port_text
+        );
+        self.request_approval(
+            identity,
+            ApprovalPrompt {
+                namespace: Some(&params.namespace),
+                tool: "port_forward",
+                context: &params.context,
+                resource: Some(&params.target_kind),
+                name: Some(&params.name),
+                action: ApprovalAction::PortForward,
+                replicas: None,
+                command: None,
+                remote_port: Some(params.remote_port),
+                diff: Some(target_preview),
+            },
+        )
+        .await?;
+        let (post_policy, client) = self
+            .authorize_write(
+                identity,
+                &params.context,
+                &params.namespace,
+                McpMode::Modify,
+                "port-forwarding",
+            )
+            .await?;
+        if !post_policy.allow_port_forward {
+            return Err(denied(format!(
+                "port-forwarding was disabled for context `{}` while the approval was pending",
+                params.context
+            )));
+        }
+        let pod_def = resource_def_by_plural("pods")
+            .ok_or_else(|| "pods resource definition missing".to_owned())?;
+        verify_resource_uid(&client, pod_def, &params.namespace, &resolved.pod, &pod_uid).await?;
+        if params.target_kind == "service" {
+            let service_def = resource_def_by_plural("services")
+                .ok_or_else(|| "services resource definition missing".to_owned())?;
+            verify_resource_uid(
+                &client,
+                service_def,
+                &params.namespace,
+                &params.name,
+                &target_uid,
+            )
+            .await?;
+        }
+        let id = new_approval_id();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        {
+            let mut forwards = self
+                .forwards
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if forwards.len() >= 16 {
+                return Err("too many active MCP port-forwards (maximum 16)".into());
+            }
+            forwards.insert(
+                id.clone(),
+                ForwardEntry {
+                    client: identity.name.clone(),
+                    stop: stop_tx.clone(),
+                },
+            );
+        }
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let notify_tx = Arc::clone(&started_tx);
+        let forwards_cleanup = Arc::clone(&self.forwards);
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            kubecraft_core::portforward::run_port_forward_with_client_resolved(
+                spec,
+                client,
+                resolved,
+                stop_rx,
+                move |event| match event {
+                    PortForwardEvent::Started {
+                        local_port,
+                        pod,
+                        pod_port,
+                    } => {
+                        if let Ok(mut guard) = notify_tx.lock()
+                            && let Some(tx) = guard.take()
+                        {
+                            let _ = tx.send(Ok((local_port, pod, pod_port)));
+                        }
+                    }
+                    PortForwardEvent::Failed(message) | PortForwardEvent::Stopped(message) => {
+                        if let Ok(mut guard) = notify_tx.lock()
+                            && let Some(tx) = guard.take()
+                        {
+                            let _ = tx.send(Err(message));
+                        }
+                    }
+                    PortForwardEvent::ConnectionFailed(_)
+                    | PortForwardEvent::ConnectionSucceeded { .. } => {}
+                },
+            )
+            .await;
+            let mut forwards = forwards_cleanup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            forwards.remove(&task_id);
+        });
+        let started = match tokio::time::timeout(PORT_FORWARD_START_TIMEOUT, started_rx).await {
+            Ok(Ok(Ok(started))) => started,
+            Ok(Ok(Err(message))) => {
+                self.remove_port_forward(&id);
+                return Err(format!("port-forward failed: {message}").into());
+            }
+            Ok(Err(_)) => {
+                self.remove_port_forward(&id);
+                return Err("port-forward task stopped before starting".into());
+            }
+            Err(_) => {
+                let _ = stop_tx.send(true);
+                self.remove_port_forward(&id);
+                return Err("port-forward timed out before the local listener started".into());
+            }
+        };
+        let (local_port, pod, pod_port) = started;
+        Ok(json_output(&json!({
+            "id": id,
+            "context": params.context,
+            "namespace": params.namespace,
+            "target_kind": params.target_kind,
+            "target": params.name,
+            "local_port": local_port,
+            "resolved_pod": pod,
+            "pod_port": pod_port,
+        }))?)
+    }
+
+    #[tool(description = "Stop a port-forward opened by this MCP client.")]
+    async fn stop_port_forward(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(params): Parameters<StopPortForwardParams>,
+    ) -> Result<String, McpToolError> {
+        let identity = client_identity(&peer);
+        let result = self.stop_port_forward_inner(&identity, &params).await;
+        self.audit(
+            &identity,
+            "stop_port_forward",
+            None,
+            None,
+            None,
+            Some(&params.id),
+            &result,
+        )
+        .await;
+        result
+    }
+
+    async fn stop_port_forward_inner(
+        &self,
+        identity: &ClientIdentity,
+        params: &StopPortForwardParams,
+    ) -> Result<String, McpToolError> {
+        let entry = {
+            let mut forwards = self
+                .forwards
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match forwards.get(&params.id) {
+                Some(entry) if entry.client == identity.name => forwards.remove(&params.id),
+                Some(_) => {
+                    return Err(denied(format!(
+                        "port-forward `{}` belongs to another client",
+                        params.id
+                    )));
+                }
+                None => None,
+            }
+        };
+        let Some(entry) = entry else {
+            return Err(format!("no active port-forward with id `{}`", params.id).into());
+        };
+        let _ = entry.stop.send(true);
+        Ok(json_output(&json!({
+            "id": params.id,
+            "action": "stopped",
+        }))?)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -576,7 +2103,7 @@ impl ServerHandler for KubecraftMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Kubecraft exposes read-only Kubernetes tools for contexts enabled on the MCP page of the desktop app. Pass an explicit context to every tool call. Secret data and stringData values are redacted from resource responses; pod logs, ConfigMap data and other fields are returned as-is. Responses are size-limited.",
+                "Kubecraft exposes Kubernetes tools for contexts enabled on the MCP page of the desktop app. Pass an explicit context to every tool call. Access is denied by default; namespace rules choose Disabled, read-only, Modify (create/update/patch/scale) or Full (also delete), with optional write expiry and interactive approvals shown in the Kubecraft Activity tab. Secret data and stringData values are always redacted; pod logs, ConfigMap data and other fields are returned as-is. Responses are size-limited.",
             )
     }
 }
@@ -585,6 +2112,7 @@ fn mode_name(mode: McpMode) -> &'static str {
     match mode {
         McpMode::Disabled => "disabled",
         McpMode::ReadOnly => "read-only",
+        McpMode::Modify | McpMode::Full => "read-write",
     }
 }
 
@@ -595,71 +2123,236 @@ async fn read_policy() -> Result<McpPolicy, String> {
         .map_err(|error| format!("could not read the MCP policy: {error}"))
 }
 
-fn ensure_context_readable(policy: &McpPolicy, context: &str) -> Result<ContextPolicy, String> {
+fn readable_context_policy(
+    policy: &McpPolicy,
+    context: &str,
+    now: i64,
+) -> Result<ContextPolicy, McpToolError> {
     let context_policy = policy.policy_for(context);
-    if !context_policy.mode.allows_read() {
-        return Err(format!(
-            "context `{context}` is disabled for MCP; enable read-only access for it on the MCP page of Kubecraft"
-        ));
+    if !context_policy.enabled || !context_policy.has_any_access_at(now) {
+        return Err(denied(format!(
+            "context `{context}` is disabled for MCP; enable access for it on the MCP page of Kubecraft"
+        )));
     }
     Ok(context_policy)
 }
 
-async fn readable_policy(context: &str) -> Result<ContextPolicy, String> {
-    let policy = read_policy().await?;
-    ensure_context_readable(&policy, context)
+fn check_binding(policy: &ContextPolicy, context: &McpContext) -> Result<(), McpToolError> {
+    if policy.server_matches(context.info.server.as_deref()) {
+        Ok(())
+    } else {
+        Err(denied(format!(
+            "context `{}` server does not match the server recorded in the MCP policy; re-apply access in the MCP page of Kubecraft",
+            context.info.name
+        )))
+    }
 }
 
-fn validate_list_namespace(
+fn require_namespace_level(
     policy: &ContextPolicy,
     context: &str,
-    def: kubecraft_core::ResourceDef,
+    namespace: &str,
+    required: McpMode,
+    verb: &str,
+    now: i64,
+) -> Result<McpMode, McpToolError> {
+    let level = policy.access_for_namespace(namespace, now);
+    let allowed = match required {
+        McpMode::Disabled => true,
+        McpMode::ReadOnly => level.allows_read(),
+        McpMode::Modify => level.allows_modify(),
+        McpMode::Full => level.allows_delete(),
+    };
+    if allowed {
+        return Ok(level);
+    }
+    let expiry_hint = if required.is_write() && policy.is_expired_at(now) {
+        " (write access expired; renew it in Kubecraft)"
+    } else {
+        ""
+    };
+    Err(denied(format!(
+        "namespace `{namespace}` in context `{context}` is `{}`; {verb} requires `{}`{expiry_hint}",
+        level.as_str(),
+        required.as_str()
+    )))
+}
+
+fn project_namespace_name(item: &mut Value) {
+    let name = item
+        .get("metadata")
+        .and_then(|metadata| metadata.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    *item = match name {
+        Some(name) => json!({"metadata": {"name": name}}),
+        None => json!({}),
+    };
+}
+
+fn require_cluster_read(
+    policy: &ContextPolicy,
+    context: &str,
+    def: ResourceDef,
+) -> Result<(), McpToolError> {
+    // Namespace names are metadata needed to discover readable scopes, even when other
+    // cluster-scoped resources are disabled; list/get still project them to name-only.
+    if def.plural == "namespaces" {
+        return Ok(());
+    }
+    if !policy.cluster_resources {
+        return Err(denied(format!(
+            "cluster-scoped resource `{}` is disabled for context `{context}`; enable reading cluster-scoped resources (read-only) in the MCP page of Kubecraft",
+            def.plural
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn namespaced_write_target<'a>(
+    policy: &ContextPolicy,
+    context: &str,
+    def: ResourceDef,
+    namespace: Option<&'a str>,
+    name: &str,
+    required: McpMode,
+    verb: &str,
+    now: i64,
+) -> Result<&'a str, McpToolError> {
+    if !def.namespaced {
+        return Err(denied(format!(
+            "{} is cluster-scoped; cluster-scoped resources are read-only for MCP",
+            def.plural
+        )));
+    }
+    let namespace =
+        namespace.ok_or_else(|| format!("a namespace is required to modify a {}", def.plural))?;
+    validate_identifier("namespace", namespace)?;
+    let _ = name;
+    require_namespace_level(policy, context, namespace, required, verb, now)?;
+    Ok(namespace)
+}
+
+fn validate_list_access(
+    policy: &ContextPolicy,
+    context: &str,
+    def: ResourceDef,
     namespace: Option<&str>,
-) -> Result<(), String> {
+    now: i64,
+) -> Result<(), McpToolError> {
     if let Some(namespace) = namespace {
         validate_identifier("namespace", namespace)?;
-        require_namespace(policy, context, namespace)?;
     }
     if def.namespaced {
-        if namespace.is_none() && !policy.namespaces.is_empty() {
-            return Err(format!(
-                "namespace is required for context `{context}` because it has a namespace allowlist (allowed: {})",
-                policy.namespaces.join(", ")
-            ));
+        if let Some(namespace) = namespace {
+            require_namespace_level(
+                policy,
+                context,
+                namespace,
+                McpMode::ReadOnly,
+                "listing",
+                now,
+            )?;
+        } else if !policy.effective_default_mode(now).allows_read() {
+            let allowed: Vec<&str> = policy
+                .namespace_rules
+                .iter()
+                .filter(|rule| rule.mode.allows_read())
+                .map(|rule| rule.pattern.as_str())
+                .collect();
+            return Err(denied(format!(
+                "namespace is required for context `{context}` because its default rule is `{}` (readable rules: {})",
+                policy.effective_default_mode(now).as_str(),
+                if allowed.is_empty() {
+                    "none".to_owned()
+                } else {
+                    allowed.join(", ")
+                }
+            )));
         }
     } else if namespace.is_some() {
         return Err(format!(
             "{} is cluster-scoped and does not take a namespace",
             def.plural
-        ));
+        )
+        .into());
+    } else {
+        require_cluster_read(policy, context, def)?;
     }
     Ok(())
 }
 
-fn require_namespace(policy: &ContextPolicy, context: &str, namespace: &str) -> Result<(), String> {
-    if policy.allows_namespace(namespace) {
-        Ok(())
-    } else {
-        Err(denied_namespace(context, namespace))
+async fn readable_namespace_names(
+    client: kubecraft_core::Client,
+    policy: &ContextPolicy,
+    now: i64,
+) -> Result<Vec<String>, McpToolError> {
+    let mut namespaces = BTreeSet::new();
+    let has_wildcard = policy
+        .namespace_rules
+        .iter()
+        .any(|rule| !rule.is_exact() && rule.mode.allows_read());
+    for rule in &policy.namespace_rules {
+        if rule.is_exact() && rule.mode.allows_read() {
+            namespaces.insert(rule.pattern.clone());
+        }
     }
-}
-
-fn validate_context_binding(policy: &ContextPolicy, context: &McpContext) -> Result<(), String> {
-    if policy.server_matches(context.info.server.as_deref()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "context `{}` server does not match the server recorded in the MCP policy; refusing access",
-            context.info.name
-        ))
+    if has_wildcard {
+        let def = resource_def_by_plural("namespaces")
+            .ok_or_else(|| "namespaces resource definition missing".to_owned())?;
+        let mut continue_token: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            if pages >= MAX_NAMESPACE_LIST_PAGES {
+                if continue_token.is_some() {
+                    return Err(format!(
+                        "namespace enumeration exceeded {MAX_NAMESPACE_LIST_PAGES} pages; pass an explicit namespace or narrow the namespace rules"
+                    )
+                    .into());
+                }
+                break;
+            }
+            pages += 1;
+            let page = list_raw_resources(
+                client.clone(),
+                def,
+                None,
+                &RawListQuery {
+                    limit: Some(500),
+                    continue_token: continue_token.clone(),
+                    ..RawListQuery::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            for item in page.items {
+                if let Some(name) = item
+                    .get("metadata")
+                    .and_then(|metadata| metadata.get("name"))
+                    .and_then(Value::as_str)
+                    && policy.access_for_namespace(name, now).allows_read()
+                {
+                    namespaces.insert(name.to_owned());
+                }
+            }
+            if namespaces.len() > MAX_METRICS_NAMESPACES {
+                return Ok(namespaces.into_iter().collect());
+            }
+            match page.continue_token {
+                Some(token) if !token.is_empty() => continue_token = Some(token),
+                _ => break,
+            }
+        }
     }
+    Ok(namespaces.into_iter().collect())
 }
 
 /// Validates MCP-supplied Kubernetes identifiers before they enter API URL paths.
 fn validate_identifier(label: &str, value: &str) -> Result<(), String> {
     let valid = match label {
         "namespace" | "container" => is_dns_label(value),
-        "pod" => is_dns_subdomain(value),
+        "pod" | "target name" => is_dns_subdomain(value),
         _ => is_resource_name(value),
     };
     if valid {
@@ -670,19 +2363,7 @@ fn validate_identifier(label: &str, value: &str) -> Result<(), String> {
 }
 
 fn is_dns_label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 63
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
+    is_valid_namespace(value)
 }
 
 fn is_dns_subdomain(value: &str) -> bool {
@@ -720,12 +2401,106 @@ fn is_resource_name(value: &str) -> bool {
             .is_some_and(u8::is_ascii_alphanumeric)
 }
 
-fn denied_namespace(context: &str, namespace: &str) -> String {
-    format!("namespace `{namespace}` is not allowed for context `{context}` by the MCP policy")
-}
-
 fn unknown_context(context: &str) -> String {
     format!("context `{context}` was not found in any kubeconfig")
+}
+
+fn compact_json(value: &Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "?".to_owned());
+    if text.len() <= 240 {
+        text
+    } else {
+        let mut end = 240;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &text[..end])
+    }
+}
+
+fn build_diff(old: Option<&Value>, new: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    match old {
+        None => {
+            let text = serde_json::to_string_pretty(new).ok()?;
+            for line in text.lines().take(80) {
+                lines.push(format!("+ {line}"));
+            }
+        }
+        Some(old) => diff_values("", old, new, &mut lines, 0),
+    }
+    if lines.is_empty() {
+        return Some("(no visible object-level changes)".to_owned());
+    }
+    let mut text = lines.join("\n");
+    if text.len() > MAX_APPROVAL_DIFF_BYTES {
+        let mut end = MAX_APPROVAL_DIFF_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n… diff truncated by Kubecraft");
+    }
+    Some(text)
+}
+
+fn diff_values(path: &str, old: &Value, new: &Value, lines: &mut Vec<String>, depth: usize) {
+    if lines.len() >= 80 || depth > 12 {
+        return;
+    }
+    match (old, new) {
+        (Value::Object(old_map), Value::Object(new_map)) => {
+            let mut keys: BTreeSet<&String> = old_map.keys().collect();
+            keys.extend(new_map.keys());
+            for key in keys {
+                if matches!(
+                    key.as_str(),
+                    "resourceVersion"
+                        | "uid"
+                        | "creationTimestamp"
+                        | "managedFields"
+                        | "generation"
+                ) {
+                    continue;
+                }
+                if path.is_empty() && key == "status" {
+                    continue;
+                }
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match (old_map.get(key), new_map.get(key)) {
+                    (Some(old), Some(new)) => diff_values(&child, old, new, lines, depth + 1),
+                    (Some(old), None) => lines.push(format!("- {child}: {}", compact_json(old))),
+                    (None, Some(new)) => lines.push(format!("+ {child}: {}", compact_json(new))),
+                    (None, None) => {}
+                }
+                if lines.len() >= 80 {
+                    return;
+                }
+            }
+        }
+        _ if old != new => {
+            let label = if path.is_empty() { "<root>" } else { path };
+            lines.push(format!("- {label}: {}", compact_json(old)));
+            lines.push(format!("+ {label}: {}", compact_json(new)));
+        }
+        _ => {}
+    }
+}
+
+fn truncate_reason(reason: &str) -> &str {
+    let limit = 300;
+    if reason.len() <= limit {
+        return reason;
+    }
+    let mut end = limit;
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reason[..end]
 }
 
 fn json_output<T: serde::Serialize>(value: &T) -> Result<String, String> {
@@ -785,8 +2560,27 @@ fn cap_output(mut text: String) -> String {
 mod tests {
     use super::*;
 
+    fn configured_policy(mode: McpMode, namespaces: &[(&str, McpMode)]) -> ContextPolicy {
+        let mut policy = ContextPolicy::new(Some("https://prod:6443".to_owned()));
+        policy.enabled = true;
+        policy.mode = mode;
+        policy.logs = true;
+        policy.cluster_resources = true;
+        policy.confirm_writes = false;
+        policy.allow_exec = true;
+        policy.allow_port_forward = true;
+        policy.namespace_rules = namespaces
+            .iter()
+            .map(|(pattern, mode)| kubecraft_core::mcp::NamespaceRule {
+                pattern: (*pattern).to_owned(),
+                mode: *mode,
+            })
+            .collect();
+        policy
+    }
+
     #[test]
-    fn tool_router_exposes_the_read_only_tools() {
+    fn tool_router_exposes_read_and_write_tools() {
         let router = KubecraftMcp::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -797,11 +2591,17 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "apply_resource",
+                "delete_resource",
+                "exec_pod",
                 "get_pod_logs",
                 "get_resource",
                 "list_contexts",
                 "list_pod_metrics",
                 "list_resources",
+                "port_forward",
+                "scale_resource",
+                "stop_port_forward",
             ]
         );
     }
@@ -839,19 +2639,13 @@ mod tests {
     }
 
     #[test]
-    fn authorization_gates_are_explicit() {
-        use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy};
-        use kubecraft_core::{ContextInfo, mcp::McpContext};
-        let default_read = McpPolicy {
-            default_mode: McpMode::ReadOnly,
-            ..McpPolicy::default()
-        };
-
-        let context = |server: Option<&str>| McpContext {
-            info: ContextInfo {
+    fn policy_gates_modes_namespaces_and_cluster_resources() {
+        let now = 100;
+        let context = McpContext {
+            info: kubecraft_core::ContextInfo {
                 name: "prod".to_owned(),
                 cluster: "prod-cluster".to_owned(),
-                server: server.map(str::to_owned),
+                server: Some("https://prod:6443".to_owned()),
                 user: None,
                 namespace: None,
                 is_current: true,
@@ -859,62 +2653,287 @@ mod tests {
             custom: false,
             kubeconfig: None,
         };
-
-        // Disabled contexts are refused by the mode gate.
-        let policy = McpPolicy::default();
-        assert!(ensure_context_readable(&policy, "prod").is_err());
-
-        // Entry-less contexts are refused by the binding gate even with default_mode=read-only.
-        let entry_less = ensure_context_readable(&default_read, "prod").expect("mode readable");
-        assert!(
-            validate_context_binding(&entry_less, &context(Some("https://prod:6443"))).is_err()
+        let policy = configured_policy(
+            McpMode::ReadOnly,
+            &[
+                ("payments", McpMode::Modify),
+                ("kube-system", McpMode::Disabled),
+            ],
         );
-
-        // Server binding requires the exact sanitized server.
-        let bound = ContextPolicy {
-            mode: McpMode::ReadOnly,
-            namespaces: Vec::new(),
-            server: Some("https://prod:6443".to_owned()),
-        };
-        assert!(validate_context_binding(&bound, &context(Some("https://prod:6443"))).is_ok());
-        assert!(validate_context_binding(&bound, &context(Some("https://other:6443"))).is_err());
-        assert!(validate_context_binding(&bound, &context(None)).is_err());
-
-        // Namespace allowlist denies outside the list and allows inside (empty list = all).
-        let restricted = ContextPolicy {
-            mode: McpMode::ReadOnly,
-            namespaces: vec!["payments".to_owned()],
-            server: Some("https://prod:6443".to_owned()),
-        };
-        assert!(require_namespace(&restricted, "prod", "payments").is_ok());
-        assert!(require_namespace(&restricted, "prod", "default").is_err());
-        assert!(require_namespace(&bound, "prod", "default").is_ok());
+        assert!(
+            require_namespace_level(&policy, "prod", "payments", McpMode::ReadOnly, "r", now)
+                .is_ok()
+        );
+        assert!(
+            require_namespace_level(&policy, "prod", "payments", McpMode::Modify, "m", now).is_ok()
+        );
+        assert!(
+            require_namespace_level(&policy, "prod", "payments", McpMode::Full, "d", now).is_err()
+        );
+        assert!(
+            require_namespace_level(&policy, "prod", "kube-system", McpMode::ReadOnly, "r", now)
+                .is_err()
+        );
+        assert!(
+            require_namespace_level(&policy, "prod", "default", McpMode::ReadOnly, "r", now)
+                .is_ok()
+        );
 
         let pods = kubecraft_core::resource_def("nav-pods").expect("pods def");
         let nodes = kubecraft_core::resource_def("nav-nodes").expect("nodes def");
-        assert!(validate_list_namespace(&restricted, "prod", pods, Some("payments")).is_ok());
-        assert!(validate_list_namespace(&restricted, "prod", pods, Some("default")).is_err());
-        assert!(validate_list_namespace(&restricted, "prod", pods, None).is_err());
-        assert!(validate_list_namespace(&restricted, "prod", nodes, None).is_ok());
-        assert!(validate_list_namespace(&restricted, "prod", nodes, Some("payments")).is_err());
+        let namespaces = kubecraft_core::resource_def("nav-namespaces").expect("ns def");
+        assert!(validate_list_access(&policy, "prod", pods, Some("payments"), now).is_ok());
+        assert!(validate_list_access(&policy, "prod", pods, Some("kube-system"), now).is_err());
+        assert!(validate_list_access(&policy, "prod", nodes, None, now).is_ok());
+        assert!(validate_list_access(&policy, "prod", nodes, Some("payments"), now).is_err());
+        let mut no_cluster = policy.clone();
+        no_cluster.cluster_resources = false;
+        assert!(validate_list_access(&no_cluster, "prod", nodes, None, now).is_err());
+        assert!(validate_list_access(&no_cluster, "prod", namespaces, None, now).is_ok());
+
+        // Disabled default with explicit namespace rules requires an explicit namespace.
+        let mut restricted =
+            configured_policy(McpMode::Disabled, &[("payments", McpMode::ReadOnly)]);
+        restricted.enabled = true;
+        assert!(validate_list_access(&restricted, "prod", pods, None, now).is_err());
+        assert!(validate_list_access(&restricted, "prod", pods, Some("payments"), now).is_ok());
+
+        assert!(check_binding(&policy, &context).is_ok());
+        let other = McpContext {
+            info: kubecraft_core::ContextInfo {
+                server: Some("https://other:6443".to_owned()),
+                ..context.info.clone()
+            },
+            ..context.clone()
+        };
+        assert!(check_binding(&policy, &other).is_err());
     }
 
-    #[tokio::test]
-    async fn oversized_context_errors_are_bounded() {
-        let server = KubecraftMcp::new(None);
-        let huge = "x".repeat(MAX_TOOL_OUTPUT_BYTES + 4096);
-        let error = server
-            .list_resources(Parameters(ListResourcesParams {
-                context: huge,
-                resource: "pods".to_owned(),
-                namespace: None,
-                label_selector: None,
-                limit: None,
-                continue_token: None,
-            }))
-            .await
-            .expect_err("oversized context is not enabled");
-        assert!(error.0.len() <= MAX_TOOL_OUTPUT_BYTES);
+    #[test]
+    fn write_targets_require_namespaced_modify_and_allow_exec_port_forward_flags() {
+        let now = 100;
+        let policy = configured_policy(
+            McpMode::ReadOnly,
+            &[
+                ("payments", McpMode::Full),
+                ("kube-system", McpMode::Disabled),
+            ],
+        );
+        let deployments = kubecraft_core::resource_def("nav-deployments").expect("dep def");
+        let nodes = kubecraft_core::resource_def("nav-nodes").expect("nodes def");
+        assert_eq!(
+            namespaced_write_target(
+                &policy,
+                "prod",
+                deployments,
+                Some("payments"),
+                "api",
+                McpMode::Full,
+                "delete",
+                now
+            )
+            .expect("full"),
+            "payments"
+        );
+        // Modify is implied by Full.
+        assert!(
+            namespaced_write_target(
+                &policy,
+                "prod",
+                deployments,
+                Some("payments"),
+                "api",
+                McpMode::Modify,
+                "modify",
+                now
+            )
+            .is_ok()
+        );
+        assert!(
+            namespaced_write_target(
+                &policy,
+                "prod",
+                deployments,
+                Some("kube-system"),
+                "api",
+                McpMode::Modify,
+                "modify",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            namespaced_write_target(
+                &policy,
+                "prod",
+                deployments,
+                Some("default"),
+                "api",
+                McpMode::Modify,
+                "modify",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            namespaced_write_target(
+                &policy,
+                "prod",
+                nodes,
+                None,
+                "node-1",
+                McpMode::Modify,
+                "modify",
+                now
+            )
+            .is_err()
+        );
+
+        // Write expiry downgrades Full to ReadOnly everywhere.
+        let mut expired = policy.clone();
+        expired.write_expires_at = Some(now);
+        assert!(
+            namespaced_write_target(
+                &expired,
+                "prod",
+                deployments,
+                Some("payments"),
+                "api",
+                McpMode::Modify,
+                "modify",
+                now
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_and_command_limits_reject_oversized_or_deep_inputs() {
+        assert!(validate_manifest_limits("kind: Deployment").is_ok());
+        assert!(validate_manifest_limits(&"x".repeat(MAX_MANIFEST_BYTES + 1)).is_err());
+        let mut deep = String::new();
+        for _ in 0..=MAX_MANIFEST_DEPTH {
+            deep.push('[');
+        }
+        deep.push('0');
+        for _ in 0..=MAX_MANIFEST_DEPTH {
+            deep.push(']');
+        }
+        assert!(validate_manifest_limits(&deep).is_err());
+        let deep_value: Value = serde_json::from_str(&deep).expect("deep JSON");
+        assert!(value_nesting_exceeds(&deep_value, MAX_MANIFEST_DEPTH));
+        assert!(validate_command(&["kubectl".to_owned(), "get".to_owned()]).is_ok());
+        assert!(validate_command(&[]).is_err());
+        assert!(validate_command(&vec!["x".to_owned(); MAX_EXEC_ARGS + 1]).is_err());
+        assert!(validate_command(&["x".repeat(MAX_EXEC_ARG_BYTES + 1)]).is_err());
+        assert!(validate_command(&["a\0b".to_owned()]).is_err());
+        let mut large_total = vec!["x".repeat(MAX_EXEC_ARG_BYTES); 5];
+        assert!(validate_command(&large_total).is_err());
+        large_total.clear();
+        assert!(validate_command(&large_total).is_err());
+    }
+
+    #[test]
+    fn truncated_audit_fields_stay_on_character_boundaries() {
+        let text = "é".repeat(200);
+        let truncated = truncate_text(&text, 161);
+        assert!(truncated.len() <= 161);
+        assert!(truncated.is_char_boundary(truncated.len()));
+        assert_eq!(truncated.chars().count(), 80);
+        assert!(truncated_option(Some(&text), 10).expect("value").len() <= 10);
+    }
+
+    #[test]
+    fn policy_mode_names_and_denied_prefix_classification() {
+        assert_eq!(mode_name(McpMode::Disabled), "disabled");
+        assert_eq!(mode_name(McpMode::ReadOnly), "read-only");
+        assert_eq!(mode_name(McpMode::Modify), "read-write");
+        assert_eq!(mode_name(McpMode::Full), "read-write");
+        assert!(denied("x").0.starts_with("denied: "));
+    }
+
+    #[test]
+    fn diffs_redact_nothing_but_skip_noisy_fields_and_bound_length() {
+        let old =
+            json!({"metadata": {"resourceVersion": "1", "name": "api"}, "spec": {"replicas": 2}});
+        let new =
+            json!({"metadata": {"resourceVersion": "2", "name": "api"}, "spec": {"replicas": 4}});
+        let diff = build_diff(Some(&old), &new).expect("diff");
+        assert!(diff.contains("- spec.replicas: 2"));
+        assert!(diff.contains("+ spec.replicas: 4"));
+        assert!(!diff.contains("resourceVersion"));
+        let create = build_diff(None, &new).expect("create diff");
+        assert!(create.starts_with("+ {"));
+    }
+
+    #[test]
+    fn secret_diff_preview_marks_key_changes_without_values() {
+        let old = json!({
+            "kind": "Secret",
+            "metadata": {"name": "db"},
+            "data": {
+                "keep": "a2VlcA==",
+                "rotate": "b2xk",
+                "remove": "eA=="
+            }
+        });
+        let new = json!({
+            "kind": "Secret",
+            "metadata": {"name": "db"},
+            "data": {
+                "keep": "a2VlcA==",
+                "rotate": "bmV3",
+                "add": "eQ=="
+            }
+        });
+        let old_preview = secret_diff_preview(Some(&old), Some(&new), false).expect("preview");
+        let new_preview = secret_diff_preview(Some(&new), Some(&old), true).expect("preview");
+        assert_eq!(
+            old_preview["data"]["keep"],
+            "<redacted; unchanged, 8 bytes>"
+        );
+        assert_eq!(
+            old_preview["data"]["rotate"],
+            "<redacted; previous value, 4 bytes>"
+        );
+        assert_eq!(
+            old_preview["data"]["remove"],
+            "<redacted; removed, 4 bytes>"
+        );
+        assert_eq!(
+            new_preview["data"]["rotate"],
+            "<redacted; new value, 4 bytes>"
+        );
+        assert_eq!(new_preview["data"]["add"], "<redacted; added, 4 bytes>");
+        let diff = build_diff(Some(&old_preview), &new_preview).expect("diff");
+        assert!(diff.contains("previous value"));
+        assert!(diff.contains("new value"));
+        assert!(diff.contains("removed"));
+        assert!(diff.contains("added"));
+        assert!(!diff.contains("b2xk"));
+        assert!(!diff.contains("bmV3"));
+        let create = build_diff(None, &new_preview).expect("create diff");
+        assert!(create.contains("added"));
+        assert!(!create.contains("bmV3"));
+    }
+
+    #[test]
+    fn namespace_projection_keeps_only_the_name() {
+        let mut item = json!({
+            "metadata": {
+                "name": "payments",
+                "uid": "uid-1",
+                "labels": {"env": "prod"},
+                "annotations": {"note": "secret"}
+            },
+            "status": {"phase": "Active"}
+        });
+        project_namespace_name(&mut item);
+        assert_eq!(item, json!({"metadata": {"name": "payments"}}));
+
+        let mut missing = json!({"metadata": {"labels": {"env": "prod"}}});
+        project_namespace_name(&mut missing);
+        assert_eq!(missing, json!({}));
     }
 
     #[test]

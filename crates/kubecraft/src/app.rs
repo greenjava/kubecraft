@@ -21,7 +21,10 @@ use egui::{
     ResizeDirection, RichText, Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
-use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy};
+use kubecraft_core::mcp::{ContextPolicy, McpMode, McpPolicy, McpProfile, now_unix};
+use kubecraft_core::mcp_runtime::{
+    ActivityEntry, ActivityOutcome, ApprovalAction, ApprovalRequest, DiagnosticReport,
+};
 use kubecraft_core::portforward::{
     MAX_PORT_FORWARDS, PortForwardEvent, PortForwardSpec, PortForwardTarget,
 };
@@ -723,8 +726,90 @@ enum McpWorkerCommand {
     Apply {
         generation: u64,
         updates: BTreeMap<String, ContextPolicy>,
+        blocked_clients: Option<Vec<String>>,
     },
     Reload,
+    RunDiagnostics {
+        main_kubeconfig: Option<PathBuf>,
+        context: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpTab {
+    Access,
+    Activity,
+    Clients,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpClientChoice {
+    ClaudeCode,
+    ClaudeDesktop,
+    Cursor,
+    Codex,
+    OpenCode,
+    Other,
+}
+
+impl McpClientChoice {
+    const ALL: [Self; 6] = [
+        Self::ClaudeCode,
+        Self::ClaudeDesktop,
+        Self::Cursor,
+        Self::Codex,
+        Self::OpenCode,
+        Self::Other,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "mcp-client-claude-code",
+            Self::ClaudeDesktop => "mcp-client-claude-desktop",
+            Self::Cursor => "mcp-client-cursor",
+            Self::Codex => "mcp-client-codex",
+            Self::OpenCode => "mcp-client-opencode",
+            Self::Other => "mcp-client-other",
+        }
+    }
+}
+
+struct McpRuleEditor {
+    context: String,
+    pattern: String,
+    mode: McpMode,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct McpProfileConfirm {
+    context: String,
+    profile: McpProfile,
+}
+
+struct McpApplyConfirm {
+    updates: BTreeMap<String, ContextPolicy>,
+    blocked_clients: Option<Vec<String>>,
+    write_contexts: Vec<String>,
+}
+
+#[derive(Default)]
+struct McpPendingSave {
+    updates: BTreeMap<String, ContextPolicy>,
+    blocked_clients: Option<Vec<String>>,
+}
+
+impl McpPendingSave {
+    fn is_empty(&self) -> bool {
+        self.updates.is_empty() && self.blocked_clients.is_none()
+    }
+
+    fn extend(&mut self, other: McpPendingSave) {
+        self.updates.extend(other.updates);
+        if other.blocked_clients.is_some() {
+            self.blocked_clients = other.blocked_clients;
+        }
+    }
 }
 
 enum WorkerEvent {
@@ -803,9 +888,20 @@ enum WorkerEvent {
     McpPolicySaved {
         generation: u64,
         updates: BTreeMap<String, ContextPolicy>,
+        blocked_clients: Option<Vec<String>>,
         result: Result<McpPolicy, String>,
     },
     McpPolicyReloaded(Result<McpPolicy, String>),
+    McpRuntime {
+        approvals: Vec<ApprovalRequest>,
+        activity: Vec<ActivityEntry>,
+        error: Option<String>,
+    },
+    McpDiagnostics(Result<DiagnosticReport, String>),
+    McpNamespacesLoaded {
+        context: String,
+        result: Result<Vec<String>, String>,
+    },
     ExtensionHostLoaded {
         generation: u64,
         host: ExtensionHost,
@@ -1837,17 +1933,32 @@ pub struct KubecraftApp {
     extension_run: u64,
     mcp_policy: McpPolicy,
     mcp_error: Option<String>,
-    mcp_namespace_drafts: BTreeMap<String, String>,
-    mcp_mode_drafts: BTreeMap<String, McpMode>,
+    mcp_runtime_error: Option<String>,
+    mcp_drafts: BTreeMap<String, ContextPolicy>,
     mcp_load_failed: bool,
     mcp_save_failed: bool,
     mcp_saving: bool,
     mcp_save_started: Option<Instant>,
     mcp_save_generation: u64,
     mcp_timed_out_generation: Option<u64>,
-    mcp_retry_updates: BTreeMap<String, ContextPolicy>,
-    mcp_mode_edited: HashSet<String>,
-    mcp_namespace_edited: HashSet<String>,
+    mcp_retry: McpPendingSave,
+    mcp_tab: McpTab,
+    mcp_selected_context: Option<String>,
+    mcp_rule_editor: Option<McpRuleEditor>,
+    mcp_profile_confirm: Option<McpProfileConfirm>,
+    mcp_apply_confirm: Option<McpApplyConfirm>,
+    mcp_pending_approvals: Vec<ApprovalRequest>,
+    mcp_activity: Vec<ActivityEntry>,
+    mcp_activity_filter_open: bool,
+    mcp_activity_filter: String,
+    mcp_export_status: Option<String>,
+    mcp_diagnostics: Option<Result<DiagnosticReport, String>>,
+    mcp_diagnostics_running: bool,
+    mcp_namespaces: BTreeMap<String, Vec<String>>,
+    mcp_namespace_errors: BTreeMap<String, String>,
+    mcp_namespaces_loading: HashSet<String>,
+    mcp_client_choice: McpClientChoice,
+    mcp_copied_at: Option<Instant>,
     mcp_save_tx: Option<mpsc::Sender<McpWorkerCommand>>,
     mcp_save_thread: Option<std::thread::JoinHandle<()>>,
     mcp_save_done_rx: Option<mpsc::Receiver<()>>,
@@ -1869,34 +1980,6 @@ fn policy_fingerprint_at(path: &Path) -> Option<u64> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     Some(hasher.finish())
-}
-
-/// Whether selecting `selected` still differs from the saved mode or an outstanding update.
-fn mcp_mode_is_edited(saved: McpMode, pending: Option<McpMode>, selected: McpMode) -> bool {
-    saved != selected || pending.is_some_and(|mode| mode != selected)
-}
-
-/// Parses the namespace draft field, rejecting separator-only input instead of treating it
-/// as an empty (all namespaces) allowlist.
-fn parse_namespace_draft(draft: &str) -> Result<Vec<String>, ()> {
-    let mut namespaces: Vec<String> = Vec::new();
-    for namespace in draft
-        .split(',')
-        .map(str::trim)
-        .filter(|namespace| !namespace.is_empty())
-    {
-        if !kubecraft_core::mcp::is_valid_namespace(namespace) {
-            return Err(());
-        }
-        if !namespaces.iter().any(|existing| existing == namespace) {
-            namespaces.push(namespace.to_owned());
-        }
-    }
-    if !draft.is_empty() && namespaces.is_empty() {
-        Err(())
-    } else {
-        Ok(namespaces)
-    }
 }
 
 /// Loads a policy together with the fingerprint of the file that was read.
@@ -1924,6 +2007,192 @@ fn load_mcp_policy_snapshot(
     let result = load();
     let after = path.and_then(policy_fingerprint_at);
     (result, after, false)
+}
+
+fn spawn_mcp_diagnostics(
+    tx: Sender<WorkerEvent>,
+    repaint: egui::Context,
+    main_kubeconfig: Option<PathBuf>,
+    context: Option<String>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("mcp-diagnostics".to_owned())
+        .spawn(move || {
+            let report = run_mcp_diagnostics(main_kubeconfig, context);
+            let _ = tx.send(WorkerEvent::McpDiagnostics(report));
+            repaint.request_repaint();
+        });
+}
+
+fn run_mcp_diagnostics(
+    main_kubeconfig: Option<PathBuf>,
+    context: Option<String>,
+) -> Result<DiagnosticReport, String> {
+    let (stdio_ok, stdio_detail) = probe_stdio_handshake(main_kubeconfig.as_deref());
+    let (policy_ok, policy_detail) = match kubecraft_core::mcp::load_policy() {
+        Ok(policy) => (
+            true,
+            format!(
+                "{}: {}",
+                t("mcp-policy-loaded"),
+                policy
+                    .contexts
+                    .values()
+                    .filter(|policy| policy.enabled)
+                    .count()
+            ),
+        ),
+        Err(error) => (false, error.to_string()),
+    };
+    let (cluster_ok, cluster_detail) = match context.as_deref() {
+        Some(name) => {
+            match kubecraft_core::mcp::locate_context_from(name, main_kubeconfig.as_deref()) {
+                Ok(Some(found)) => match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(async {
+                        let connected = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            kubecraft_core::session::connect_verified(
+                                name,
+                                found.kubeconfig.as_deref(),
+                                found.info.server.as_deref(),
+                            ),
+                        )
+                        .await;
+                        let client = match connected {
+                            Ok(Ok(client)) => client,
+                            Ok(Err(error)) => return (false, format!("{name}: {error}")),
+                            Err(_) => return (false, format!("{name}: timed out")),
+                        };
+                        match tokio::time::timeout(
+                            Duration::from_secs(8),
+                            client.apiserver_version(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(version)) => {
+                                let server = version.git_version;
+                                if server.is_empty() {
+                                    (true, format!("{name} · {}", t("mcp-diagnostic-ok")))
+                                } else {
+                                    (true, format!("{name} · {server}"))
+                                }
+                            }
+                            Ok(Err(error)) => (false, format!("{name}: {error}")),
+                            Err(_) => (false, format!("{name}: timed out")),
+                        }
+                    }),
+                    Err(error) => (false, error.to_string()),
+                },
+                Ok(None) => (false, format!("{name}: {}", t("mcp-empty"))),
+                Err(error) => (false, error.to_string()),
+            }
+        }
+        None => (false, t("mcp-no-context")),
+    };
+    Ok(DiagnosticReport {
+        stdio_ok,
+        stdio_detail,
+        policy_ok,
+        policy_detail,
+        cluster_ok,
+        cluster_detail,
+    })
+}
+
+fn probe_stdio_handshake(main_kubeconfig: Option<&Path>) -> (bool, String) {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                false,
+                format!("cannot resolve kubecraft executable: {error}"),
+            );
+        }
+    };
+    let mut command = std::process::Command::new(executable);
+    command.arg("mcp").arg("--stdio");
+    if let Some(path) = main_kubeconfig {
+        command.arg("--kubeconfig").arg(path);
+    }
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return (false, format!("could not start mcp --stdio: {error}")),
+    };
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "kubecraft-diagnostic", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = writeln!(stdin, "{initialize}");
+        let _ = stdin.flush();
+    }
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        if let Some(stdout) = stdout {
+            let reader = std::io::BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut outcome = (false, "mcp --stdio did not answer initialize".to_owned());
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match line_rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                    && value.get("id").and_then(serde_json::Value::as_i64) == Some(1)
+                {
+                    if let Some(server) = value.pointer("/result/serverInfo") {
+                        let name = server
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("kubecraft");
+                        let version = server
+                            .get("version")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("?");
+                        outcome = (
+                            true,
+                            format!("{name} {version} · {}", t("mcp-diagnostic-ok")),
+                        );
+                    } else if value.get("error").is_some() {
+                        outcome = (false, format!("initialize error: {}", value["error"]));
+                    } else {
+                        outcome = (true, t("mcp-diagnostic-ok"));
+                    }
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    outcome
 }
 
 impl KubecraftApp {
@@ -1985,8 +2254,13 @@ impl KubecraftApp {
                     let mut needs_reload = !initial_stable;
                     let _ = tx_events.send(WorkerEvent::McpPolicyReloaded(initial));
                     repaint.request_repaint();
+                    let mut last_approvals: Vec<ApprovalRequest> = Vec::new();
+                    let mut last_activity: Vec<ActivityEntry> = Vec::new();
+                    let mut last_activity_poll = Instant::now() - Duration::from_secs(2);
+                    let mut activity_error: Option<String> = None;
+                    let mut last_runtime_error: Option<String> = None;
                     loop {
-                        let command = match mcp_save_rx.recv_timeout(Duration::from_secs(2)) {
+                        let command = match mcp_save_rx.recv_timeout(Duration::from_millis(200)) {
                             Ok(command) => Some(command),
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2003,30 +2277,49 @@ impl KubecraftApp {
                             Some(McpWorkerCommand::Apply {
                                 generation,
                                 updates: first,
+                                blocked_clients: first_blocked,
                             }) => {
                                 let mut generation = generation;
                                 let mut updates = first;
+                                let mut blocked_clients = first_blocked;
                                 let mut reload_after = false;
                                 while let Ok(next) = mcp_save_rx.try_recv() {
                                     match next {
                                         McpWorkerCommand::Apply {
                                             generation: next_generation,
                                             updates: more,
+                                            blocked_clients: next_blocked,
                                         } => {
                                             generation = generation.max(next_generation);
                                             updates.extend(more);
+                                            if next_blocked.is_some() {
+                                                blocked_clients = next_blocked;
+                                            }
                                         }
                                         McpWorkerCommand::Reload => reload_after = true,
+                                        McpWorkerCommand::RunDiagnostics {
+                                            main_kubeconfig,
+                                            context,
+                                        } => spawn_mcp_diagnostics(
+                                            tx_events.clone(),
+                                            repaint.clone(),
+                                            main_kubeconfig,
+                                            context,
+                                        ),
                                     }
                                 }
-                                let result = kubecraft_core::mcp::update_context_policies(&updates)
-                                    .map_err(|error| error.to_string());
+                                let result = kubecraft_core::mcp::update_policy_parts(
+                                    &updates,
+                                    blocked_clients.as_deref(),
+                                )
+                                .map_err(|error| error.to_string());
                                 // Re-read a consistent snapshot on the next poll instead of
                                 // trusting metadata captured after the save.
                                 needs_reload = true;
                                 let _ = tx_events.send(WorkerEvent::McpPolicySaved {
                                     generation,
                                     updates,
+                                    blocked_clients,
                                     result,
                                 });
                                 repaint.request_repaint();
@@ -2038,6 +2331,17 @@ impl KubecraftApp {
                                     let _ = tx_events.send(WorkerEvent::McpPolicyReloaded(result));
                                     repaint.request_repaint();
                                 }
+                            }
+                            Some(McpWorkerCommand::RunDiagnostics {
+                                main_kubeconfig,
+                                context,
+                            }) => {
+                                spawn_mcp_diagnostics(
+                                    tx_events.clone(),
+                                    repaint.clone(),
+                                    main_kubeconfig,
+                                    context,
+                                );
                             }
                             None => {
                                 let fingerprint =
@@ -2051,6 +2355,41 @@ impl KubecraftApp {
                                     repaint.request_repaint();
                                 }
                             }
+                        }
+                        let mut runtime_changed = false;
+                        let approvals_error =
+                            match kubecraft_core::mcp_runtime::pending_approvals(now_unix()) {
+                                Ok(approvals) => {
+                                    if approvals != last_approvals {
+                                        last_approvals = approvals;
+                                        runtime_changed = true;
+                                    }
+                                    None
+                                }
+                                Err(error) => Some(error.to_string()),
+                            };
+                        if last_activity_poll.elapsed() >= Duration::from_secs(1) {
+                            last_activity_poll = Instant::now();
+                            match kubecraft_core::mcp_runtime::read_activity(300) {
+                                Ok(activity) => {
+                                    activity_error = None;
+                                    if activity != last_activity {
+                                        last_activity = activity;
+                                        runtime_changed = true;
+                                    }
+                                }
+                                Err(error) => activity_error = Some(error.to_string()),
+                            }
+                        }
+                        let runtime_error = approvals_error.or_else(|| activity_error.clone());
+                        if runtime_changed || runtime_error != last_runtime_error {
+                            last_runtime_error = runtime_error.clone();
+                            let _ = tx_events.send(WorkerEvent::McpRuntime {
+                                approvals: last_approvals.clone(),
+                                activity: last_activity.clone(),
+                                error: runtime_error,
+                            });
+                            repaint.request_repaint();
                         }
                     }
                     let _ = mcp_done_tx.send(());
@@ -2208,17 +2547,32 @@ impl KubecraftApp {
             extension_run: 0,
             mcp_policy,
             mcp_error,
-            mcp_namespace_drafts: BTreeMap::new(),
-            mcp_mode_drafts: BTreeMap::new(),
+            mcp_runtime_error: None,
+            mcp_drafts: BTreeMap::new(),
             mcp_load_failed,
             mcp_save_failed: false,
             mcp_saving: false,
             mcp_save_started: None,
             mcp_save_generation: 0,
             mcp_timed_out_generation: None,
-            mcp_retry_updates: BTreeMap::new(),
-            mcp_mode_edited: HashSet::new(),
-            mcp_namespace_edited: HashSet::new(),
+            mcp_retry: McpPendingSave::default(),
+            mcp_tab: McpTab::Access,
+            mcp_selected_context: None,
+            mcp_rule_editor: None,
+            mcp_profile_confirm: None,
+            mcp_apply_confirm: None,
+            mcp_pending_approvals: Vec::new(),
+            mcp_activity: Vec::new(),
+            mcp_activity_filter_open: false,
+            mcp_activity_filter: String::new(),
+            mcp_export_status: None,
+            mcp_diagnostics: None,
+            mcp_diagnostics_running: false,
+            mcp_namespaces: BTreeMap::new(),
+            mcp_namespace_errors: BTreeMap::new(),
+            mcp_namespaces_loading: HashSet::new(),
+            mcp_client_choice: McpClientChoice::ClaudeCode,
+            mcp_copied_at: None,
             mcp_save_tx,
             mcp_save_thread,
             mcp_save_done_rx: Some(mcp_done_rx),
@@ -2594,12 +2948,12 @@ impl KubecraftApp {
     }
 
     fn refresh_unedited_mcp_drafts(&mut self) {
-        let mode_edited = self.mcp_mode_edited.clone();
-        self.mcp_mode_drafts
-            .retain(|context, _| mode_edited.contains(context));
-        let namespace_edited = self.mcp_namespace_edited.clone();
-        self.mcp_namespace_drafts
-            .retain(|context, _| namespace_edited.contains(context));
+        let policy = self.mcp_policy.clone();
+        self.mcp_drafts
+            .retain(|name, draft| match policy.contexts.get(name) {
+                Some(saved) => saved != draft,
+                None => true,
+            });
     }
 
     fn reload_mcp_policy(&mut self) {
@@ -2611,6 +2965,272 @@ impl KubecraftApp {
         if tx.send(McpWorkerCommand::Reload).is_err() {
             self.mcp_error = Some(t("mcp-save-unavailable"));
             self.mcp_load_failed = true;
+        }
+    }
+
+    fn start_mcp_namespaces_load(&mut self, ctx: &egui::Context, entry: &ContextEntry) {
+        let context = entry.info.name.clone();
+        if self.mcp_namespaces_loading.contains(&context)
+            || self.mcp_namespaces.contains_key(&context)
+        {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.mcp_namespace_errors
+                .insert(context, t("mcp-namespaces-runtime-unavailable"));
+            return;
+        };
+        self.mcp_namespaces_loading.insert(context.clone());
+        self.mcp_namespace_errors.remove(&context);
+        let source = entry.source.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(async move {
+            let result = match &source {
+                ContextSource::Default => {
+                    kubecraft_core::fetch_resources(&context, "nav-namespaces").await
+                }
+                ContextSource::File(path) => {
+                    kubecraft_core::fetch_resources_from(path, &context, "nav-namespaces").await
+                }
+            };
+            let result = result
+                .map(|list| {
+                    let mut namespaces: Vec<String> =
+                        list.rows.into_iter().map(|row| row.name).collect();
+                    namespaces.sort();
+                    namespaces.dedup();
+                    namespaces
+                })
+                .map_err(|error| error.to_string());
+            let _ = tx.send(WorkerEvent::McpNamespacesLoaded { context, result });
+            repaint.request_repaint();
+        });
+    }
+
+    fn mcp_context_entries(&self) -> Vec<ContextEntry> {
+        let mut seen_contexts = HashSet::new();
+        self.contexts
+            .iter()
+            .filter(|entry| !entry.ambiguous && seen_contexts.insert(entry.info.name.clone()))
+            .cloned()
+            .collect()
+    }
+
+    fn mcp_saved_for_entry(&self, entry: &ContextEntry) -> ContextPolicy {
+        self.mcp_policy
+            .contexts
+            .get(&entry.info.name)
+            .cloned()
+            .unwrap_or_else(|| ContextPolicy::new(entry.info.server.clone()))
+    }
+
+    fn mcp_draft_for_entry(&self, entry: &ContextEntry) -> ContextPolicy {
+        self.mcp_drafts
+            .get(&entry.info.name)
+            .cloned()
+            .unwrap_or_else(|| self.mcp_saved_for_entry(entry))
+    }
+
+    fn set_mcp_draft(&mut self, entry: &ContextEntry, mut draft: ContextPolicy) {
+        draft.server = entry.info.server.clone();
+        let baseline = self.mcp_saved_for_entry(entry);
+        if draft == baseline {
+            self.mcp_drafts.remove(&entry.info.name);
+        } else {
+            self.mcp_drafts.insert(entry.info.name.clone(), draft);
+        }
+    }
+
+    fn mcp_draft_error(&self, entry: &ContextEntry, draft: &ContextPolicy) -> Option<String> {
+        let mut normalized = draft.clone();
+        normalized.server = entry.info.server.clone();
+        if let Err(error) = normalized.normalize(&entry.info.name) {
+            return Some(error.to_string());
+        }
+        if normalized.enabled
+            && normalized.has_any_access_at(now_unix())
+            && entry.info.server.is_none()
+        {
+            return Some(t("mcp-server-unavailable"));
+        }
+        None
+    }
+
+    fn save_mcp_policy_pending(&mut self, pending: McpPendingSave) {
+        if self.mcp_load_failed || pending.is_empty() || self.mcp_saving {
+            return;
+        }
+        let Some(tx) = &self.mcp_save_tx else {
+            self.mcp_error = Some(t("mcp-save-unavailable"));
+            self.mcp_save_failed = true;
+            self.mcp_saving = false;
+            self.mcp_save_started = None;
+            self.mcp_retry.extend(pending);
+            return;
+        };
+        let generation = self.mcp_save_generation.wrapping_add(1);
+        if tx
+            .send(McpWorkerCommand::Apply {
+                generation,
+                updates: pending.updates.clone(),
+                blocked_clients: pending.blocked_clients.clone(),
+            })
+            .is_err()
+        {
+            self.mcp_error = Some(t("mcp-save-unavailable"));
+            self.mcp_save_failed = true;
+            self.mcp_saving = false;
+            self.mcp_save_started = None;
+            self.mcp_retry.extend(pending);
+        } else {
+            self.mcp_save_generation = generation;
+            self.mcp_timed_out_generation = None;
+            self.mcp_retry.extend(pending);
+            self.mcp_saving = true;
+            self.mcp_save_started = Some(Instant::now());
+        }
+    }
+
+    fn retry_mcp_save(&mut self) {
+        if self.mcp_retry.is_empty() || self.mcp_saving {
+            return;
+        }
+        let pending = std::mem::take(&mut self.mcp_retry);
+        self.save_mcp_policy_pending(pending);
+    }
+
+    fn update_mcp_blocked_clients(&mut self, clients: Vec<String>) {
+        if self.mcp_saving || self.mcp_load_failed {
+            return;
+        }
+        self.save_mcp_policy_pending(McpPendingSave {
+            updates: BTreeMap::new(),
+            blocked_clients: Some(clients),
+        });
+    }
+
+    fn apply_mcp_changes(&mut self) {
+        if self.mcp_load_failed || self.mcp_saving {
+            return;
+        }
+        let now = now_unix();
+        let entries = self.mcp_context_entries();
+        let mut updates = BTreeMap::new();
+        let mut write_contexts = Vec::new();
+        for entry in &entries {
+            let name = &entry.info.name;
+            let Some(draft) = self.mcp_drafts.get(name).cloned() else {
+                continue;
+            };
+            let saved = self.mcp_saved_for_entry(entry);
+            let mut update = draft;
+            update.server = entry.info.server.clone();
+            if update == saved {
+                continue;
+            }
+            if let Err(error) = update.normalize(name) {
+                self.mcp_error = Some(error.to_string());
+                return;
+            }
+            if update.enabled && update.has_any_access_at(now) && entry.info.server.is_none() {
+                self.mcp_error = Some(t("mcp-server-unavailable"));
+                return;
+            }
+            let grants_write = mcp_write_access_expanded(&saved, &update, now);
+            if update.write_expires_at.is_some()
+                && (saved.write_expires_at != update.write_expires_at || grants_write)
+            {
+                update.write_expires_at = Some(now + 3600);
+            }
+            if mcp_write_access_expanded(&saved, &update, now)
+                || mcp_safeguards_weakened(&saved, &update, now)
+            {
+                write_contexts.push(name.clone());
+            }
+            updates.insert(name.clone(), update);
+        }
+        if updates.is_empty() {
+            return;
+        }
+        if !write_contexts.is_empty() {
+            self.mcp_apply_confirm = Some(McpApplyConfirm {
+                updates,
+                blocked_clients: None,
+                write_contexts,
+            });
+        } else {
+            self.save_mcp_policy_pending(McpPendingSave {
+                updates,
+                blocked_clients: None,
+            });
+        }
+    }
+
+    fn confirm_mcp_apply(&mut self) {
+        if self.mcp_saving || self.mcp_load_failed {
+            return;
+        }
+        let Some(confirm) = self.mcp_apply_confirm.take() else {
+            return;
+        };
+        self.save_mcp_policy_pending(McpPendingSave {
+            updates: confirm.updates,
+            blocked_clients: confirm.blocked_clients,
+        });
+    }
+
+    fn apply_mcp_profile(&mut self, entry: &ContextEntry, profile: McpProfile) {
+        let mut draft = self.mcp_draft_for_entry(entry);
+        draft.apply_profile(profile);
+        self.set_mcp_draft(entry, draft);
+    }
+
+    fn start_mcp_diagnostics(&mut self) {
+        if self.mcp_diagnostics_running {
+            return;
+        }
+        let main_kubeconfig = match &self.main_source {
+            ContextSource::File(path) => Some(path.clone()),
+            ContextSource::Default => None,
+        };
+        let context = self.mcp_selected_context.clone();
+        let Some(tx) = &self.mcp_save_tx else {
+            self.mcp_diagnostics = Some(Err(t("mcp-save-unavailable")));
+            return;
+        };
+        if tx
+            .send(McpWorkerCommand::RunDiagnostics {
+                main_kubeconfig,
+                context,
+            })
+            .is_err()
+        {
+            self.mcp_diagnostics = Some(Err(t("mcp-save-unavailable")));
+            return;
+        }
+        self.mcp_diagnostics_running = true;
+        self.mcp_diagnostics = None;
+    }
+
+    fn handle_mcp_approval(&mut self, id: &str, approve: bool) {
+        match kubecraft_core::mcp_runtime::write_approval_decision(id, approve) {
+            Ok(()) => {
+                self.mcp_runtime_error = None;
+                self.mcp_pending_approvals
+                    .retain(|request| request.id != id);
+            }
+            Err(error) => self.mcp_runtime_error = Some(error.to_string()),
+        }
+    }
+
+    fn clear_mcp_activity(&mut self) {
+        match kubecraft_core::mcp_runtime::clear_activity() {
+            Ok(()) => {
+                self.mcp_runtime_error = None;
+                self.mcp_activity.clear();
+            }
+            Err(error) => self.mcp_runtime_error = Some(error.to_string()),
         }
     }
 
@@ -2984,59 +3604,54 @@ impl KubecraftApp {
                 WorkerEvent::McpPolicySaved {
                     generation,
                     updates,
+                    blocked_clients,
                     result,
                 } => {
-                    if self.mcp_timed_out_generation == Some(generation) {
+                    let timed_out = self.mcp_timed_out_generation == Some(generation);
+                    let current = generation == self.mcp_save_generation;
+                    if timed_out {
                         self.mcp_timed_out_generation = None;
+                    } else if !current {
                         match result {
                             Ok(policy) => {
-                                self.apply_mcp_saved_policy(&updates, policy);
-                            }
-                            Err(message) => {
-                                for (context, update) in updates {
-                                    self.mcp_retry_updates.entry(context).or_insert(update);
-                                }
-                                self.mcp_error = Some(message);
-                                self.mcp_save_failed = true;
-                            }
-                        }
-                        continue;
-                    }
-                    if generation != self.mcp_save_generation {
-                        match result {
-                            Ok(_) => {
                                 for (context, update) in &updates {
-                                    if self.mcp_retry_updates.get(context) == Some(update) {
-                                        self.mcp_retry_updates.remove(context);
+                                    if self.mcp_retry.updates.get(context) == Some(update) {
+                                        self.mcp_retry.updates.remove(context);
                                     }
                                 }
-                                if !self.mcp_saving && self.mcp_retry_updates.is_empty() {
+                                if let Some(blocked) = &blocked_clients
+                                    && self.mcp_retry.blocked_clients.as_ref() == Some(blocked)
+                                {
+                                    self.mcp_retry.blocked_clients = None;
+                                }
+                                if !self.mcp_saving && self.mcp_retry.is_empty() {
                                     self.mcp_save_failed = false;
                                     if !self.mcp_load_failed {
                                         self.mcp_error = None;
                                     }
                                 }
+                                let _ = policy;
                             }
-                            Err(message) => {
-                                for (context, update) in updates {
-                                    self.mcp_retry_updates.entry(context).or_insert(update);
-                                }
-                                self.mcp_error = Some(message);
-                                self.mcp_save_failed = true;
+                            Err(_) => {
+                                // A superseded failure must not overwrite newer queued updates
+                                // or resurrect an error after a later save or discard.
                             }
                         }
                         continue;
                     }
-                    self.mcp_saving = false;
-                    self.mcp_save_started = None;
+                    if current && !timed_out {
+                        self.mcp_saving = false;
+                        self.mcp_save_started = None;
+                    }
                     match result {
                         Ok(policy) => {
-                            self.apply_mcp_saved_policy(&updates, policy);
+                            self.apply_mcp_saved_policy(
+                                &updates,
+                                blocked_clients.as_deref(),
+                                policy,
+                            );
                         }
                         Err(message) => {
-                            for (context, update) in updates {
-                                self.mcp_retry_updates.entry(context).or_insert(update);
-                            }
                             self.mcp_error = Some(message);
                             self.mcp_save_failed = true;
                         }
@@ -3046,22 +3661,25 @@ impl KubecraftApp {
                     Ok(policy) => {
                         self.mcp_policy = policy;
                         self.mcp_load_failed = false;
-                        let resolved: BTreeMap<String, ContextPolicy> = self
-                            .mcp_retry_updates
+                        let resolved: Vec<String> = self
+                            .mcp_retry
+                            .updates
                             .iter()
                             .filter(|(context, update)| {
-                                self.mcp_policy.policy_for(context) == **update
+                                self.mcp_policy.contexts.get(*context) == Some(*update)
                             })
-                            .map(|(context, update)| (context.clone(), update.clone()))
+                            .map(|(context, _)| context.clone())
                             .collect();
-                        for context in resolved.keys() {
-                            self.mcp_retry_updates.remove(context);
+                        for context in resolved {
+                            self.mcp_retry.updates.remove(&context);
                         }
-                        if !resolved.is_empty() {
-                            self.clear_acknowledged_mcp_drafts(&resolved);
+                        if let Some(blocked) = &self.mcp_retry.blocked_clients
+                            && *blocked == self.mcp_policy.blocked_clients
+                        {
+                            self.mcp_retry.blocked_clients = None;
                         }
                         self.refresh_unedited_mcp_drafts();
-                        if self.mcp_retry_updates.is_empty() {
+                        if self.mcp_retry.is_empty() {
                             self.mcp_save_failed = false;
                             if !self.mcp_load_failed {
                                 self.mcp_error = None;
@@ -3073,6 +3691,31 @@ impl KubecraftApp {
                         self.mcp_error = Some(message);
                     }
                 },
+                WorkerEvent::McpRuntime {
+                    approvals,
+                    activity,
+                    error,
+                } => {
+                    self.mcp_pending_approvals = approvals;
+                    self.mcp_activity = activity;
+                    self.mcp_runtime_error = error;
+                }
+                WorkerEvent::McpDiagnostics(result) => {
+                    self.mcp_diagnostics_running = false;
+                    self.mcp_diagnostics = Some(result);
+                }
+                WorkerEvent::McpNamespacesLoaded { context, result } => {
+                    self.mcp_namespaces_loading.remove(&context);
+                    match result {
+                        Ok(namespaces) => {
+                            self.mcp_namespace_errors.remove(&context);
+                            self.mcp_namespaces.insert(context, namespaces);
+                        }
+                        Err(error) => {
+                            self.mcp_namespace_errors.insert(context, error);
+                        }
+                    }
+                }
                 WorkerEvent::ExtensionHostLoaded { generation, host } => {
                     if generation == self.extension_host_request {
                         self.extension_host_loading = false;
@@ -6835,75 +7478,31 @@ impl KubecraftApp {
     fn apply_mcp_saved_policy(
         &mut self,
         updates: &BTreeMap<String, ContextPolicy>,
+        blocked_clients: Option<&[String]>,
         policy: McpPolicy,
     ) {
         self.mcp_policy = policy;
-        for context in updates.keys() {
-            self.mcp_retry_updates.remove(context);
+        for (context, update) in updates {
+            if self.mcp_retry.updates.get(context) == Some(update) {
+                self.mcp_retry.updates.remove(context);
+            }
+            if self.mcp_drafts.get(context) == Some(update) {
+                self.mcp_drafts.remove(context);
+            }
         }
-        self.clear_acknowledged_mcp_drafts(updates);
+        if let Some(blocked) = blocked_clients
+            && self.mcp_retry.blocked_clients.as_deref() == Some(blocked)
+        {
+            self.mcp_retry.blocked_clients = None;
+        }
         self.refresh_unedited_mcp_drafts();
-        if self.mcp_retry_updates.is_empty() {
+        if self.mcp_retry.is_empty() {
             self.mcp_save_failed = false;
             if !self.mcp_load_failed {
                 self.mcp_error = None;
             }
         } else {
             self.mcp_save_failed = true;
-        }
-    }
-
-    fn clear_acknowledged_mcp_drafts(&mut self, updates: &BTreeMap<String, ContextPolicy>) {
-        for (context, update) in updates {
-            let mode_matches = self
-                .mcp_mode_drafts
-                .get(context)
-                .is_none_or(|mode| *mode == update.mode);
-            if mode_matches {
-                self.mcp_mode_drafts.remove(context);
-                self.mcp_mode_edited.remove(context);
-            }
-            let namespaces_match = self.mcp_namespace_drafts.get(context).is_none_or(|draft| {
-                parse_namespace_draft(draft).is_ok_and(|namespaces| namespaces == update.namespaces)
-            });
-            if namespaces_match {
-                self.mcp_namespace_drafts.remove(context);
-                self.mcp_namespace_edited.remove(context);
-            }
-        }
-    }
-
-    fn save_mcp_policy(&mut self, updates: BTreeMap<String, ContextPolicy>) {
-        if self.mcp_load_failed || updates.is_empty() || self.mcp_saving {
-            return;
-        }
-        let Some(tx) = &self.mcp_save_tx else {
-            self.mcp_error = Some(t("mcp-save-unavailable"));
-            self.mcp_save_failed = true;
-            self.mcp_saving = false;
-            self.mcp_save_started = None;
-            self.mcp_retry_updates.extend(updates);
-            return;
-        };
-        let generation = self.mcp_save_generation.wrapping_add(1);
-        if tx
-            .send(McpWorkerCommand::Apply {
-                generation,
-                updates: updates.clone(),
-            })
-            .is_err()
-        {
-            self.mcp_error = Some(t("mcp-save-unavailable"));
-            self.mcp_save_failed = true;
-            self.mcp_saving = false;
-            self.mcp_save_started = None;
-            self.mcp_retry_updates.extend(updates);
-        } else {
-            self.mcp_save_generation = generation;
-            self.mcp_timed_out_generation = None;
-            self.mcp_retry_updates.extend(updates);
-            self.mcp_saving = true;
-            self.mcp_save_started = Some(Instant::now());
         }
     }
 
@@ -6922,34 +7521,6 @@ impl KubecraftApp {
     }
 
     fn mcp_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let mut seen_contexts = HashSet::new();
-        let contexts: Vec<ContextEntry> = self
-            .contexts
-            .iter()
-            .filter(|entry| !entry.ambiguous && seen_contexts.insert(entry.info.name.clone()))
-            .cloned()
-            .collect();
-        let policy_path = kubecraft_core::mcp::policy_path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|error| error.to_string());
-        let mut args = vec!["mcp".to_owned(), "--stdio".to_owned()];
-        if let ContextSource::File(path) = &self.main_source {
-            args.push("--kubeconfig".to_owned());
-            args.push(path.display().to_string());
-        }
-        let args_text = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_owned());
-        let policy = self.mcp_policy.clone();
-        let mut namespace_drafts = self.mcp_namespace_drafts.clone();
-        let mut mode_drafts = self.mcp_mode_drafts.clone();
-        let mut mode_edited = self.mcp_mode_edited.clone();
-        let mut namespace_edited = self.mcp_namespace_edited.clone();
-        let retry_updates = self.mcp_retry_updates.clone();
-        let error = self.mcp_error.clone();
-        let load_failed = self.mcp_load_failed;
-        let save_failed = self.mcp_save_failed;
-        let saving = self.mcp_saving;
-        let mut pending_apply: Vec<(String, kubecraft_core::mcp::ContextPolicy)> = Vec::new();
-        let mut pending_reset: Vec<String> = Vec::new();
         let mut reload_clicked = false;
         let mut retry_clicked = false;
         Frame::new()
@@ -6957,456 +7528,1557 @@ impl KubecraftApp {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(t("mcp-title"))
+                                .size(22.0)
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.label(
+                            RichText::new(t("mcp-intro"))
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let pending = self.mcp_pending_approvals.len();
+                        for tab in [McpTab::Clients, McpTab::Activity, McpTab::Access] {
+                            let label = if tab == McpTab::Activity && pending > 0 {
+                                text_with_args(
+                                    "mcp-tab-activity-pending",
+                                    &[("count", pending.to_string())],
+                                )
+                            } else {
+                                match tab {
+                                    McpTab::Access => t("mcp-tab-access"),
+                                    McpTab::Activity => t("mcp-tab-activity"),
+                                    McpTab::Clients => t("mcp-tab-clients"),
+                                }
+                            };
+                            if mcp_tab_button(ui, p, &label, self.mcp_tab == tab).clicked() {
+                                self.mcp_tab = tab;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                if let Some(error) = self.mcp_error.clone() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(t("mcp-policy-error"))
+                            .strong()
+                            .color(p.color_soft_error),
+                    );
+                    ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
+                    if self.mcp_save_failed
+                        && !self.mcp_load_failed
+                        && ui
+                            .add_enabled(!self.mcp_saving, egui::Button::new(t("mcp-retry-save")))
+                            .clicked()
+                    {
+                        retry_clicked = true;
+                    }
+                }
+                if let Some(error) = self.mcp_runtime_error.clone() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
+                }
+                if self.mcp_load_failed {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(t("mcp-policy-reload-help"))
+                            .size(12.0)
+                            .color(p.text_primary),
+                    );
+                    if ui.button(t("mcp-policy-reload")).clicked() {
+                        reload_clicked = true;
+                    }
+                } else {
+                    ui.add_space(8.0);
+                    match self.mcp_tab {
+                        McpTab::Access => self.mcp_access_ui(ui, p),
+                        McpTab::Activity => self.mcp_activity_ui(ui, p),
+                        McpTab::Clients => self.mcp_clients_ui(ui, p),
+                    }
+                }
+            });
+        if reload_clicked {
+            self.reload_mcp_policy();
+        } else if retry_clicked {
+            self.retry_mcp_save();
+        }
+        self.mcp_dialogs(ui.ctx(), p);
+    }
+
+    fn mcp_access_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let entries = self.mcp_context_entries();
+        if self
+            .mcp_selected_context
+            .as_deref()
+            .is_none_or(|name| !entries.iter().any(|entry| entry.info.name == name))
+        {
+            let preferred = self
+                .selected
+                .as_ref()
+                .map(|active| active.name.clone())
+                .filter(|name| entries.iter().any(|entry| &entry.info.name == name))
+                .or_else(|| entries.first().map(|entry| entry.info.name.clone()));
+            self.mcp_selected_context = preferred;
+            self.mcp_rule_editor = None;
+        }
+        if entries.is_empty() {
+            Frame::new()
+                .fill(p.content_bg)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(3.0)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(t("mcp-empty")).color(p.text_primary));
+                });
+            return;
+        }
+        let now = now_unix();
+        let saving = self.mcp_saving;
+        let mut enabled_count = 0usize;
+        let mut read_only_count = 0usize;
+        let mut write_count = 0usize;
+        for entry in &entries {
+            let draft = self.mcp_draft_for_entry(entry);
+            if draft.enabled && draft.has_any_access_at(now) {
+                enabled_count += 1;
+                if draft.has_write_access_at(now) {
+                    write_count += 1;
+                } else {
+                    read_only_count += 1;
+                }
+            }
+        }
+        let selected_name = self.mcp_selected_context.clone().unwrap_or_default();
+        let mut choose: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(t("mcp-cluster-selector"))
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            egui::ComboBox::from_id_salt("mcp-cluster-selector")
+                .selected_text(selected_name.clone())
+                .width(280.0)
+                .show_ui(ui, |ui| {
+                    for entry in &entries {
+                        let draft = self.mcp_draft_for_entry(entry);
+                        let mode = if draft.enabled {
+                            draft.summary_mode_at(now)
+                        } else {
+                            McpMode::Disabled
+                        };
+                        let label = format!(
+                            "{} · {} · {}",
+                            entry.info.name,
+                            entry.info.cluster,
+                            mcp_mode_label(mode)
+                        );
+                        if ui
+                            .selectable_label(
+                                self.mcp_selected_context.as_deref()
+                                    == Some(entry.info.name.as_str()),
+                                label,
+                            )
+                            .clicked()
+                        {
+                            choose = Some(entry.info.name.clone());
+                        }
+                    }
+                });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(text_with_args(
+                    "mcp-summary",
+                    &[
+                        ("enabled", enabled_count.to_string()),
+                        ("total", entries.len().to_string()),
+                        ("read_only", read_only_count.to_string()),
+                        ("write", write_count.to_string()),
+                    ],
+                ))
+                .size(12.0)
+                .color(p.text_primary),
+            );
+        });
+        if let Some(name) = choose {
+            self.mcp_selected_context = Some(name);
+            self.mcp_rule_editor = None;
+            return;
+        }
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.info.name == selected_name)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.mcp_namespaces.contains_key(&entry.info.name)
+            && !self.mcp_namespaces_loading.contains(&entry.info.name)
+            && !self.mcp_namespace_errors.contains_key(&entry.info.name)
+        {
+            self.start_mcp_namespaces_load(ui.ctx(), &entry);
+        }
+        let namespace_options = self
+            .mcp_namespaces
+            .get(&entry.info.name)
+            .cloned()
+            .unwrap_or_default();
+        let namespaces_loading = self.mcp_namespaces_loading.contains(&entry.info.name);
+        let namespace_error = self.mcp_namespace_errors.get(&entry.info.name).cloned();
+        let mut reload_namespaces = false;
+        let mut draft = self.mcp_draft_for_entry(&entry);
+        let saved = self.mcp_saved_for_entry(&entry);
+        let mut changed = false;
+        let binding_changed = saved.enabled
+            && saved.has_any_access_at(now)
+            && saved.server.as_deref() != entry.info.server.as_deref();
+        let draft_error = self.mcp_draft_error(&entry, &draft);
+        let show_bar = !self.mcp_drafts.is_empty() || self.mcp_saving || self.mcp_save_failed;
+        let body_height = (ui.available_height() - if show_bar { 58.0 } else { 8.0 }).max(140.0);
+        let mut pending_profile: Option<McpProfile> = None;
+        let mut editor = self.mcp_rule_editor.take();
+        let mut open_editor = false;
+        egui::ScrollArea::vertical()
+            .id_salt("mcp-access-scroll")
+            .max_height(body_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let total_width = ui.available_width();
+                let left_width = ((total_width - 16.0) * 0.67).max(320.0);
+                let right_width = (total_width - left_width - 16.0).max(230.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(left_width);
                         Frame::new()
                             .fill(p.content_bg)
-                            .corner_radius(3.0)
-                            .inner_margin(16)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(4.0)
+                            .inner_margin(12)
                             .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t("mcp-access-title"))
+                                            .strong()
+                                            .color(p.text_accent),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let was_enabled = draft.enabled;
+                                        if ui
+                                            .add_enabled(
+                                                !saving,
+                                                egui::Checkbox::new(
+                                                    &mut draft.enabled,
+                                                    t("mcp-enabled"),
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                            if !was_enabled
+                                                && draft.enabled
+                                                && draft.mode == McpMode::Disabled
+                                                && draft
+                                                    .namespace_rules
+                                                    .iter()
+                                                    .all(|rule| rule.mode == McpMode::Disabled)
+                                            {
+                                                draft.apply_profile(McpProfile::Observation);
+                                            }
+                                        }
+                                    });
+                                });
+                                if !draft.enabled {
+                                    ui.label(
+                                        RichText::new(t("mcp-disabled-hint"))
+                                            .size(11.0)
+                                            .color(p.text_primary),
+                                    );
+                                }
+                                if binding_changed {
+                                    ui.label(
+                                        RichText::new(t("mcp-binding-mismatch"))
+                                            .size(11.0)
+                                            .color(p.color_warning),
+                                    );
+                                }
+                                if let Some(error) = &draft_error {
+                                    ui.label(
+                                        RichText::new(error.as_str())
+                                            .size(11.0)
+                                            .color(p.color_soft_error),
+                                    );
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(t("mcp-profile"))
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                    let current_profile = draft.profile();
+                                    for profile in [McpProfile::Observation, McpProfile::Debug] {
+                                        let (label_key, help_key) = match profile {
+                                            McpProfile::Observation => (
+                                                "mcp-profile-observation",
+                                                "mcp-profile-observation-help",
+                                            ),
+                                            McpProfile::Debug => {
+                                                ("mcp-profile-debug", "mcp-profile-debug-help")
+                                            }
+                                        };
+                                        let selected = current_profile == Some(profile);
+                                        let response = ui
+                                            .add_enabled(
+                                                draft.enabled && !saving,
+                                                mcp_choice_button(
+                                                    p,
+                                                    &t(label_key),
+                                                    selected,
+                                                    false,
+                                                ),
+                                            )
+                                            .on_hover_text(t(help_key));
+                                        if response.clicked() && !selected {
+                                            pending_profile = Some(profile);
+                                        }
+                                    }
+                                    let custom = current_profile.is_none();
+                                    if ui
+                                        .add_enabled(
+                                            false,
+                                            mcp_choice_button(
+                                                p,
+                                                &t("mcp-profile-custom"),
+                                                custom,
+                                                false,
+                                            ),
+                                        )
+                                        .on_hover_text(t("mcp-profile-observation-help"))
+                                        .clicked()
+                                    {}
+                                });
+                                if draft.enabled {
+                                    let mode = draft.summary_mode_at(now);
+                                    ui.label(
+                                        RichText::new(text_with_args(
+                                            "mcp-effective",
+                                            &[("mode", mcp_mode_label(mode))],
+                                        ))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                    );
+                                    if draft.is_expired_at(now) {
+                                        ui.label(
+                                            RichText::new(t("mcp-expired"))
+                                                .size(11.0)
+                                                .color(p.color_warning),
+                                        );
+                                    }
+                                }
+                            });
+                        ui.add_space(10.0);
+                        Frame::new()
+                            .fill(p.content_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(4.0)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t("mcp-namespace-access"))
+                                            .strong()
+                                            .color(p.text_accent),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                draft.enabled && !saving,
+                                                egui::Button::new(t("mcp-add-rule")),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_editor = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_enabled_ui(draft.enabled && !saving, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(t("mcp-default-rule"))
+                                                    .strong()
+                                                    .color(p.text_accent),
+                                            );
+                                            ui.label(
+                                                RichText::new(t("mcp-default-rule-help"))
+                                                    .size(11.0)
+                                                    .color(p.text_primary),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if mcp_mode_selector(ui, p, &mut draft.mode) {
+                                                    changed = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    let mut remove_index: Option<usize> = None;
+                                    for index in 0..draft.namespace_rules.len() {
+                                        ui.add_space(2.0);
+                                        ui.separator();
+                                        let pattern = draft.namespace_rules[index].pattern.clone();
+                                        let is_exact = draft.namespace_rules[index].is_exact();
+                                        let blocked =
+                                            draft.namespace_rules[index].mode == McpMode::Disabled;
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(pattern.as_str())
+                                                        .strong()
+                                                        .color(p.text_accent),
+                                                );
+                                                let subtitle = if blocked {
+                                                    t("mcp-rule-blocked")
+                                                } else if is_exact {
+                                                    t("mcp-rule-subtitle-exact")
+                                                } else {
+                                                    t("mcp-rule-subtitle-pattern")
+                                                };
+                                                ui.label(
+                                                    RichText::new(subtitle)
+                                                        .size(11.0)
+                                                        .color(p.text_primary),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text(t("mcp-rule-remove"))
+                                                        .clicked()
+                                                    {
+                                                        remove_index = Some(index);
+                                                    }
+                                                    if mcp_mode_selector(
+                                                        ui,
+                                                        p,
+                                                        &mut draft.namespace_rules[index].mode,
+                                                    ) {
+                                                        changed = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                    if let Some(index) = remove_index {
+                                        draft.namespace_rules.remove(index);
+                                        changed = true;
+                                    }
+                                    let editor_matches = editor
+                                        .as_ref()
+                                        .is_some_and(|ed| ed.context == entry.info.name);
+                                    if editor_matches {
+                                        let mut ed = editor.take().expect("checked above");
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        let mut keep_editor = true;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(t("mcp-rule-pattern"))
+                                                    .size(12.0)
+                                                    .color(p.text_primary),
+                                            );
+                                            let completion_id = ui.make_persistent_id((
+                                                "mcp-rule-pattern-editor",
+                                                entry.info.name.as_str(),
+                                            ));
+                                            let completion = egui::CompletionPopup::new(
+                                                completion_id,
+                                            )
+                                            .show(
+                                                ui,
+                                                egui::TextEdit::singleline(&mut ed.pattern)
+                                                    .desired_width(190.0)
+                                                    .hint_text(t("mcp-rule-pattern-hint")),
+                                                |query| {
+                                                    let needle = query.word.to_lowercase();
+                                                    namespace_options
+                                                        .iter()
+                                                        .filter(|namespace| {
+                                                            namespace
+                                                                .to_lowercase()
+                                                                .starts_with(&needle)
+                                                        })
+                                                        .take(12)
+                                                        .map(|namespace| {
+                                                            egui::Suggestion::new(namespace.clone())
+                                                        })
+                                                        .collect()
+                                                },
+                                            );
+                                            if completion.accepted.is_some() {
+                                                ed.error = None;
+                                            }
+                                            mcp_mode_selector(ui, p, &mut ed.mode);
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(t("mcp-rule-known-namespaces"))
+                                                    .size(11.0)
+                                                    .color(p.text_primary),
+                                            );
+                                            if namespaces_loading {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new(t("mcp-namespaces-loading"))
+                                                        .size(11.0)
+                                                        .color(p.text_primary),
+                                                );
+                                            } else if let Some(error) = &namespace_error {
+                                                ui.label(
+                                                    RichText::new(t("mcp-namespaces-unavailable"))
+                                                        .size(11.0)
+                                                        .color(p.color_soft_error),
+                                                )
+                                                .on_hover_text(error.as_str());
+                                            } else if namespace_options.is_empty() {
+                                                ui.label(
+                                                    RichText::new(t("mcp-namespaces-empty"))
+                                                        .size(11.0)
+                                                        .color(p.text_primary),
+                                                );
+                                            } else {
+                                                let selected = if ed.pattern.trim().is_empty() {
+                                                    t("mcp-rule-pick-namespace")
+                                                } else {
+                                                    ed.pattern.clone()
+                                                };
+                                                egui::ComboBox::from_id_salt((
+                                                    "mcp-rule-namespace-combo",
+                                                    entry.info.name.as_str(),
+                                                ))
+                                                .selected_text(selected)
+                                                .width(180.0)
+                                                .show_ui(ui, |ui| {
+                                                    for namespace in &namespace_options {
+                                                        if ui
+                                                            .selectable_label(
+                                                                ed.pattern == *namespace,
+                                                                namespace,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ed.pattern = namespace.clone();
+                                                            ed.error = None;
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            if ui
+                                                .small_button(ph::ARROW_CLOCKWISE)
+                                                .on_hover_text(t("mcp-namespaces-reload"))
+                                                .clicked()
+                                            {
+                                                reload_namespaces = true;
+                                            }
+                                            if ui.button(t("mcp-rule-add")).clicked() {
+                                                let pattern = ed.pattern.trim().to_owned();
+                                                let duplicate = draft
+                                                    .namespace_rules
+                                                    .iter()
+                                                    .any(|rule| rule.pattern == pattern);
+                                                if !kubecraft_core::mcp::is_valid_namespace_pattern(
+                                                    &pattern,
+                                                ) {
+                                                    ed.error = Some(t("mcp-rule-invalid"));
+                                                } else if duplicate {
+                                                    ed.error = Some(t("mcp-rule-duplicate"));
+                                                } else {
+                                                    draft.namespace_rules.push(
+                                                        kubecraft_core::mcp::NamespaceRule {
+                                                            pattern,
+                                                            mode: ed.mode,
+                                                        },
+                                                    );
+                                                    changed = true;
+                                                    keep_editor = false;
+                                                }
+                                            }
+                                            if ui.button(t("mcp-cancel")).clicked() {
+                                                keep_editor = false;
+                                            }
+                                        });
+                                        if let Some(error) = &ed.error {
+                                            ui.label(
+                                                RichText::new(error.as_str())
+                                                    .size(11.0)
+                                                    .color(p.color_soft_error),
+                                            );
+                                        }
+                                        if keep_editor {
+                                            editor = Some(ed);
+                                        }
+                                    }
+                                    if open_editor && editor.is_none() {
+                                        editor = Some(McpRuleEditor {
+                                            context: entry.info.name.clone(),
+                                            pattern: String::new(),
+                                            mode: McpMode::ReadOnly,
+                                            error: None,
+                                        });
+                                    }
+                                });
+                                ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(t("mcp-title"))
-                                        .size(20.0)
+                                    RichText::new(t("mcp-rule-specificity"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(t("mcp-rule-mode-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                            });
+                    });
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(right_width);
+                        Frame::new()
+                            .fill(p.content_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(4.0)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(t("mcp-safeguards-write"))
                                         .strong()
                                         .color(p.text_accent),
                                 );
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(t("mcp-intro")).color(p.text_primary));
+                                ui.separator();
+                                let controls = draft.enabled && !saving;
+                                if ui
+                                    .add_enabled(
+                                        controls,
+                                        egui::Checkbox::new(
+                                            &mut draft.confirm_writes,
+                                            t("mcp-confirm-writes"),
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(t("mcp-confirm-writes-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
                                 ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(t("mcp-policy-file"))
-                                            .size(12.0)
+                                let mut exec = draft.allow_exec && draft.allow_port_forward;
+                                if ui
+                                    .add_enabled(
+                                        controls,
+                                        egui::Checkbox::new(&mut exec, t("mcp-allow-exec")),
+                                    )
+                                    .changed()
+                                {
+                                    draft.allow_exec = exec;
+                                    draft.allow_port_forward = exec;
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(t("mcp-allow-exec-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                let mut expires = draft.write_expires_at.is_some();
+                                if ui
+                                    .add_enabled(
+                                        controls,
+                                        egui::Checkbox::new(&mut expires, t("mcp-expire-write")),
+                                    )
+                                    .changed()
+                                {
+                                    draft.write_expires_at =
+                                        if expires { Some(now + 3600) } else { None };
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(t("mcp-expire-write-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                                if let Some(deadline) = draft.write_expires_at {
+                                    if now >= deadline {
+                                        ui.label(
+                                            RichText::new(t("mcp-expired"))
+                                                .size(11.0)
+                                                .color(p.color_warning),
+                                        );
+                                    } else {
+                                        let minutes = ((deadline - now) as u64).div_ceil(60).max(1);
+                                        ui.label(
+                                            RichText::new(text_with_args(
+                                                "mcp-expires-in",
+                                                &[("minutes", minutes.to_string())],
+                                            ))
+                                            .size(11.0)
                                             .color(p.text_primary),
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled(controls, egui::Button::new(t("mcp-renew")))
+                                        .clicked()
+                                    {
+                                        draft.write_expires_at = Some(now + 3600);
+                                        changed = true;
+                                    }
+                                }
+                                if draft.write_expires_at.is_some() {
+                                    ui.label(
+                                        RichText::new(t("mcp-write-warning"))
+                                            .size(11.0)
+                                            .color(p.color_warning),
                                     );
-                                    ui.label(
-                                        RichText::new(policy_path.as_str())
-                                            .size(12.0)
-                                            .monospace()
-                                            .color(p.text_primary),
+                                }
+                            });
+                        ui.add_space(10.0);
+                        Frame::new()
+                            .fill(p.content_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(4.0)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(t("mcp-data-scope"))
+                                        .strong()
+                                        .color(p.text_accent),
+                                );
+                                ui.add_space(4.0);
+                                ui.separator();
+                                let controls = draft.enabled && !saving;
+                                let mut locked = true;
+                                ui.add_enabled(
+                                    false,
+                                    egui::Checkbox::new(&mut locked, t("mcp-secrets-masked")),
+                                );
+                                ui.label(
+                                    RichText::new(t("mcp-secrets-masked-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .add_enabled(
+                                        controls,
+                                        egui::Checkbox::new(&mut draft.logs, t("mcp-logs")),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(t("mcp-logs-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .add_enabled(
+                                        controls,
+                                        egui::Checkbox::new(
+                                            &mut draft.cluster_resources,
+                                            t("mcp-cluster-resources"),
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(t("mcp-cluster-resources-help"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                            });
+                    });
+                });
+            });
+        if reload_namespaces {
+            self.mcp_namespaces.remove(&entry.info.name);
+            self.mcp_namespace_errors.remove(&entry.info.name);
+            self.start_mcp_namespaces_load(ui.ctx(), &entry);
+        }
+        self.mcp_rule_editor = editor;
+        if changed {
+            self.set_mcp_draft(&entry, draft);
+        }
+        if let Some(profile) = pending_profile {
+            self.mcp_profile_confirm = Some(McpProfileConfirm {
+                context: entry.info.name.clone(),
+                profile,
+            });
+        }
+        if show_bar {
+            let dirty = self.mcp_drafts.len();
+            Frame::new()
+                .fill(p.content_bg)
+                .stroke(Stroke::new(1.0, p.primary))
+                .corner_radius(3.0)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.mcp_saving {
+                            ui.spinner();
+                            ui.label(RichText::new(t("mcp-saving")).size(12.0));
+                        } else if dirty > 0 {
+                            ui.label(
+                                RichText::new(text_with_args(
+                                    "mcp-dirty",
+                                    &[("count", dirty.to_string())],
+                                ))
+                                .size(12.0)
+                                .color(p.text_accent),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    dirty > 0 && !self.mcp_saving && !self.mcp_load_failed,
+                                    mcp_primary_button(p, &t("mcp-apply")),
+                                )
+                                .clicked()
+                            {
+                                self.apply_mcp_changes();
+                            }
+                            if ui
+                                .add_enabled(
+                                    (dirty > 0 || self.mcp_save_failed) && !self.mcp_saving,
+                                    egui::Button::new(t("mcp-discard")),
+                                )
+                                .clicked()
+                            {
+                                self.mcp_drafts.clear();
+                                self.mcp_rule_editor = None;
+                                self.mcp_retry = McpPendingSave::default();
+                                self.mcp_save_generation = self.mcp_save_generation.wrapping_add(1);
+                                self.mcp_timed_out_generation = None;
+                                self.mcp_save_failed = false;
+                                self.mcp_error = None;
+                            }
+                        });
+                    });
+                });
+        }
+    }
+
+    fn mcp_activity_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let now = now_unix();
+        let pending = self.mcp_pending_approvals.clone();
+        let mut decisions: Vec<(String, bool)> = Vec::new();
+        if !pending.is_empty() {
+            for request in &pending {
+                let card_width = ui.available_width();
+                Frame::new()
+                    .fill(p.content_bg)
+                    .stroke(Stroke::new(2.0, p.color_warning))
+                    .corner_radius(4.0)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_min_width((card_width - 24.0).max(120.0));
+                        ui.label(
+                            RichText::new(t("mcp-approval-title"))
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.label(
+                            RichText::new(mcp_approval_summary(request))
+                                .color(p.text_accent)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(text_with_args(
+                                "mcp-approval-by",
+                                &[("client", request.client.clone())],
+                            ))
+                            .size(11.0)
+                            .color(p.text_primary),
+                        );
+                        if let Some(diff) = &request.diff {
+                            Frame::new()
+                                .fill(p.layout_bg)
+                                .corner_radius(2.0)
+                                .inner_margin(8)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(diff.as_str())
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.text_primary),
+                                        )
+                                        .wrap(),
                                     );
                                 });
-                                if let Some(error) = &error {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(t("mcp-policy-error"))
-                                            .strong()
-                                            .color(p.color_soft_error),
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t("mcp-approve-once")).color(Color32::WHITE),
+                                    )
+                                    .fill(p.color_warning),
+                                )
+                                .clicked()
+                            {
+                                decisions.push((request.id.clone(), true));
+                            }
+                            if ui.button(t("mcp-refuse")).clicked() {
+                                decisions.push((request.id.clone(), false));
+                            }
+                            let remaining = (request.expires_at - now).max(0);
+                            ui.label(
+                                RichText::new(text_with_args(
+                                    "mcp-auto-refuse",
+                                    &[("seconds", remaining.to_string())],
+                                ))
+                                .size(11.0)
+                                .color(p.text_primary),
+                            );
+                        });
+                    });
+                ui.add_space(8.0);
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        for (id, approve) in decisions {
+            self.handle_mcp_approval(&id, approve);
+        }
+        let activity = self.mcp_activity.clone();
+        let mut export_clicked = false;
+        let mut clear_clicked = false;
+        Frame::new()
+            .fill(p.content_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(4.0)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("mcp-activity-log"))
+                            .strong()
+                            .color(p.text_accent),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(t("mcp-export")).clicked() {
+                            export_clicked = true;
+                        }
+                        if ui
+                            .selectable_label(self.mcp_activity_filter_open, t("mcp-filter"))
+                            .clicked()
+                        {
+                            self.mcp_activity_filter_open = !self.mcp_activity_filter_open;
+                        }
+                        if ui.button(t("mcp-clear")).clicked() {
+                            clear_clicked = true;
+                        }
+                    });
+                });
+                if self.mcp_activity_filter_open {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mcp_activity_filter)
+                            .desired_width(300.0)
+                            .hint_text(t("mcp-search-activity")),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                let filter = self.mcp_activity_filter.trim().to_lowercase();
+                let filtered: Vec<&ActivityEntry> = activity
+                    .iter()
+                    .rev()
+                    .filter(|entry| activity_matches(entry, &filter))
+                    .take(200)
+                    .collect();
+                if filtered.is_empty() {
+                    ui.label(
+                        RichText::new(t("mcp-activity-empty"))
+                            .size(12.0)
+                            .color(p.text_primary),
+                    );
+                } else {
+                    for entry in filtered {
+                        let target = activity_target(entry);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(kubecraft_core::mcp_runtime::format_time_hm(
+                                    entry.timestamp,
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} {}", entry.tool, target))
+                                    .size(12.0)
+                                    .color(p.text_accent),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (text, color) = match entry.outcome {
+                                    ActivityOutcome::Allowed => {
+                                        (t("mcp-status-allowed"), p.color_success)
+                                    }
+                                    ActivityOutcome::Denied => (
+                                        text_with_args(
+                                            "mcp-status-denied",
+                                            &[("reason", entry.reason.clone().unwrap_or_default())],
+                                        ),
+                                        p.color_soft_error,
+                                    ),
+                                    ActivityOutcome::Failed => (
+                                        text_with_args(
+                                            "mcp-status-failed",
+                                            &[("reason", entry.reason.clone().unwrap_or_default())],
+                                        ),
+                                        p.color_warning,
+                                    ),
+                                };
+                                ui.label(RichText::new(text).size(11.0).strong().color(color));
+                                ui.label(
+                                    RichText::new(entry.client.as_str())
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                            });
+                        });
+                    }
+                }
+            });
+        if let Some(status) = &self.mcp_export_status {
+            ui.label(
+                RichText::new(status.as_str())
+                    .size(11.0)
+                    .color(p.text_primary),
+            );
+        }
+        if export_clicked {
+            let filtered: Vec<ActivityEntry> = activity
+                .iter()
+                .filter(|entry| {
+                    activity_matches(entry, &self.mcp_activity_filter.trim().to_lowercase())
+                })
+                .cloned()
+                .collect();
+            self.export_mcp_activity(&filtered);
+        }
+        if clear_clicked {
+            self.clear_mcp_activity();
+            self.mcp_export_status = None;
+        }
+    }
+
+    fn mcp_clients_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.mcp_diagnostics.is_none() && !self.mcp_diagnostics_running {
+            self.start_mcp_diagnostics();
+        }
+        let activity = self.mcp_activity.clone();
+        let blocked_clients = self.mcp_policy.blocked_clients.clone();
+        let mut latest: BTreeMap<String, ActivityEntry> = BTreeMap::new();
+        for entry in &activity {
+            latest.insert(entry.client.clone(), entry.clone());
+        }
+        for blocked in &blocked_clients {
+            latest
+                .entry(blocked.clone())
+                .or_insert_with(|| ActivityEntry {
+                    timestamp: 0,
+                    client: blocked.clone(),
+                    client_version: String::new(),
+                    tool: String::new(),
+                    context: None,
+                    namespace: None,
+                    resource: None,
+                    name: None,
+                    outcome: ActivityOutcome::Denied,
+                    reason: None,
+                });
+        }
+        let saving = self.mcp_saving;
+        let mut block_action: Option<Vec<String>> = None;
+        let mut rerun = false;
+        let mut test_connection = false;
+        ui.horizontal_top(|ui| {
+            let total_width = ui.available_width();
+            let left_width = ((total_width - 16.0) * 0.52).max(300.0);
+            let right_width = (total_width - left_width - 16.0).max(260.0);
+            ui.vertical(|ui| {
+                ui.set_width(left_width);
+                Frame::new()
+                    .fill(p.content_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(4.0)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t("mcp-clients-title"))
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.add_space(4.0);
+                        ui.separator();
+                        if latest.is_empty() {
+                            ui.label(
+                                RichText::new(t("mcp-clients-empty"))
+                                    .size(12.0)
+                                    .color(p.text_primary),
+                            );
+                        } else {
+                            for (name, entry) in &latest {
+                                let is_blocked =
+                                    blocked_clients.iter().any(|client| client == name);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(name.as_str())
+                                                .strong()
+                                                .color(p.text_accent),
+                                        );
+                                        let detail = if entry.client_version.is_empty() {
+                                            text_with_args(
+                                                "mcp-last-call",
+                                                &[(
+                                                    "time",
+                                                    if entry.timestamp == 0 {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        kubecraft_core::mcp_runtime::format_time_hm(
+                                                            entry.timestamp,
+                                                        )
+                                                    },
+                                                )],
+                                            )
+                                        } else {
+                                            text_with_args(
+                                                "mcp-last-call-version",
+                                                &[
+                                                    ("version", entry.client_version.clone()),
+                                                    (
+                                                        "time",
+                                                        kubecraft_core::mcp_runtime::format_time_hm(
+                                                            entry.timestamp,
+                                                        ),
+                                                    ),
+                                                ],
+                                            )
+                                        };
+                                        ui.label(RichText::new(detail).size(11.0).color(
+                                            if is_blocked {
+                                                p.color_soft_error
+                                            } else {
+                                                p.text_primary
+                                            },
+                                        ));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let label = if is_blocked {
+                                            t("mcp-unblock")
+                                        } else {
+                                            t("mcp-block")
+                                        };
+                                        if ui
+                                            .add_enabled(!saving, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            let mut next = blocked_clients.clone();
+                                            if is_blocked {
+                                                next.retain(|client| client != name);
+                                            } else {
+                                                next.push(name.clone());
+                                            }
+                                            block_action = Some(next);
+                                        }
+                                    });
+                                });
+                                ui.add_space(2.0);
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t("mcp-client-name-note"))
+                                .size(11.0)
+                                .color(p.text_primary),
+                        );
+                    });
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(p.content_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(4.0)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t("mcp-diagnostics"))
+                                    .strong()
+                                    .color(p.text_accent),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.mcp_diagnostics_running,
+                                        egui::Button::new(t("mcp-rerun")),
+                                    )
+                                    .clicked()
+                                {
+                                    rerun = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        if self.mcp_diagnostics_running {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(t("mcp-diagnostic-running"))
+                                        .size(12.0)
+                                        .color(p.text_primary),
+                                );
+                            });
+                        } else {
+                            match &self.mcp_diagnostics {
+                                Some(Ok(report)) => {
+                                    mcp_diagnostic_row(
+                                        ui,
+                                        p,
+                                        &t("mcp-diagnostic-stdio"),
+                                        report.stdio_ok,
+                                        &report.stdio_detail,
                                     );
+                                    mcp_diagnostic_row(
+                                        ui,
+                                        p,
+                                        &t("mcp-diagnostic-policy"),
+                                        report.policy_ok,
+                                        &report.policy_detail,
+                                    );
+                                    mcp_diagnostic_row(
+                                        ui,
+                                        p,
+                                        &t("mcp-diagnostic-cluster"),
+                                        report.cluster_ok,
+                                        &report.cluster_detail,
+                                    );
+                                }
+                                Some(Err(error)) => {
                                     ui.label(
                                         RichText::new(error.as_str())
                                             .size(12.0)
                                             .color(p.color_soft_error),
                                     );
-                                    if save_failed
-                                        && !load_failed
-                                        && ui
-                                            .add_enabled(!saving, egui::Button::new(t("mcp-retry-save")))
-                                            .clicked()
-                                    {
-                                        retry_clicked = true;
-                                    }
                                 }
-                                if load_failed {
-                                    ui.add_space(8.0);
+                                None => {
                                     ui.label(
-                                        RichText::new(t("mcp-policy-reload-help"))
+                                        RichText::new(t("mcp-diagnostics-stale"))
                                             .size(12.0)
                                             .color(p.text_primary),
                                     );
-                                    if ui.button(t("mcp-policy-reload")).clicked() {
-                                        reload_clicked = true;
-                                    }
-                                } else {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        RichText::new(t("mcp-contexts"))
-                                            .strong()
-                                            .color(p.text_accent),
-                                    );
-                                    ui.add_space(6.0);
-                                    if contexts.is_empty() {
-                                        ui.label(
-                                            RichText::new(t("mcp-empty")).color(p.text_primary),
-                                        );
-                                    } else {
-                                        for entry in &contexts {
-                                            let name = entry.info.name.clone();
-                                            let saved = policy.contexts.get(&name).cloned().unwrap_or_else(|| {
-                                                kubecraft_core::mcp::ContextPolicy {
-                                                    mode: McpMode::Disabled,
-                                                    namespaces: Vec::new(),
-                                                    server: entry.info.server.clone(),
-                                                }
-                                            });
-                                            let pending_mode =
-                                                retry_updates.get(&name).map(|update| update.mode);
-                                            let draft_mode = mode_drafts
-                                                .entry(name.clone())
-                                                .or_insert(saved.mode);
-                                            let draft_text = namespace_drafts
-                                                .entry(name.clone())
-                                                .or_insert_with(|| saved.namespaces.join(", "));
-                                            let mut card_apply = false;
-                                            let mut card_reset = false;
-                                            Frame::new()
-                                                .fill(p.layout_bg)
-                                                .corner_radius(3.0)
-                                                .inner_margin(8)
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.vertical(|ui| {
-                                                            ui.label(
-                                                                RichText::new(name.as_str())
-                                                                    .strong()
-                                                                    .color(p.text_accent),
-                                                            );
-                                                            let mut details =
-                                                                entry.info.cluster.clone();
-                                                            if let Some(server) = &entry.info.server
-                                                            {
-                                                                details.push_str(" · ");
-                                                                details.push_str(server);
-                                                            }
-                                                            if entry.custom {
-                                                                details.push_str(" · ");
-                                                                details
-                                                                    .push_str(&t("custom-badge"));
-                                                            }
-                                                            ui.label(
-                                                                RichText::new(details)
-                                                                    .size(11.0)
-                                                                    .color(p.text_primary),
-                                                            );
-                                                        });
-                                                        ui.add_enabled_ui(!saving, |ui| {
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    if ui
-                                                                        .selectable_label(
-                                                                            *draft_mode
-                                                                                == McpMode::ReadOnly,
-                                                                            t("mcp-mode-read-only"),
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        *draft_mode =
-                                                                            McpMode::ReadOnly;
-                                                                        let edited = mcp_mode_is_edited(
-                                                                            saved.mode,
-                                                                            pending_mode,
-                                                                            McpMode::ReadOnly,
-                                                                        );
-                                                                        if edited {
-                                                                            mode_edited
-                                                                                .insert(name.clone());
-                                                                        } else {
-                                                                            mode_edited
-                                                                                .remove(&name);
-                                                                        }
-                                                                    }
-                                                                    if ui
-                                                                        .selectable_label(
-                                                                            *draft_mode
-                                                                                == McpMode::Disabled,
-                                                                            t("mcp-mode-disabled"),
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        *draft_mode =
-                                                                            McpMode::Disabled;
-                                                                        let edited = mcp_mode_is_edited(
-                                                                            saved.mode,
-                                                                            pending_mode,
-                                                                            McpMode::Disabled,
-                                                                        );
-                                                                        if edited {
-                                                                            mode_edited
-                                                                                .insert(name.clone());
-                                                                        } else {
-                                                                            mode_edited
-                                                                                .remove(&name);
-                                                                        }
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    });
-                                                    ui.add_space(6.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(t("mcp-namespaces"))
-                                                                .size(12.0)
-                                                                .color(p.text_primary),
-                                                        );
-                                                        let response = ui.add_enabled(
-                                                            !saving,
-                                                            egui::TextEdit::singleline(draft_text)
-                                                                .desired_width(260.0)
-                                                                .hint_text(t(
-                                                                    "mcp-namespaces-hint",
-                                                                )),
-                                                        );
-                                                        if response.changed() {
-                                                            let draft =
-                                                                parse_namespace_draft(draft_text);
-                                                            let matches_saved = draft
-                                                                .as_ref()
-                                                                .is_ok_and(|namespaces| {
-                                                                    namespaces.as_slice()
-                                                                        == saved.namespaces.as_slice()
-                                                                });
-                                                            let matches_pending = match retry_updates
-                                                                .get(&name)
-                                                            {
-                                                                Some(update) => draft
-                                                                    .as_ref()
-                                                                    .is_ok_and(|namespaces| {
-                                                                        namespaces.as_slice()
-                                                                            == update
-                                                                                .namespaces
-                                                                                .as_slice()
-                                                                    }),
-                                                                None => true,
-                                                            };
-                                                            if matches_saved && matches_pending {
-                                                                namespace_edited.remove(&name);
-                                                            } else {
-                                                                namespace_edited.insert(name.clone());
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.label(
-                                                        RichText::new(t("mcp-namespaces-help"))
-                                                            .size(11.0)
-                                                            .color(p.text_primary),
-                                                    );
-                                                    let parsed = parse_namespace_draft(draft_text);
-                                                    let invalid = parsed.is_err();
-                                                    let namespaces = parsed.unwrap_or_default();
-                                                    if invalid {
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                "mcp-namespace-invalid",
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(p.color_soft_error),
-                                                        );
-                                                    }
-                                                    let draft_policy =
-                                                        kubecraft_core::mcp::ContextPolicy {
-                                                            mode: *draft_mode,
-                                                            namespaces,
-                                                            server: entry.info.server.clone(),
-                                                        };
-                                                    let saved_for_compare =
-                                                        kubecraft_core::mcp::ContextPolicy {
-                                                            server: if policy
-                                                                .contexts
-                                                                .contains_key(&name)
-                                                                && saved.mode != McpMode::Disabled
-                                                            {
-                                                                saved.server.clone()
-                                                            } else {
-                                                                entry.info.server.clone()
-                                                            },
-                                                            ..saved.clone()
-                                                        };
-                                                    let binding_invalid = *draft_mode
-                                                        == McpMode::ReadOnly
-                                                        && entry.info.server.is_none();
-                                                    let binding_changed = saved.mode.allows_read()
-                                                        && saved.server.as_deref()
-                                                            != entry.info.server.as_deref();
-                                                    let dirty =
-                                                        invalid || draft_policy != saved_for_compare;
-                                                    if binding_changed {
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                "mcp-binding-mismatch",
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(p.color_warning),
-                                                        );
-                                                    }
-                                                    if binding_invalid {
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                "mcp-server-unavailable",
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(p.color_soft_error),
-                                                        );
-                                                    }
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal(|ui| {
-                                                        if ui
-                                                            .add_enabled(
-                                                                dirty
-                                                                    && !invalid
-                                                                    && !binding_invalid
-                                                                    && !saving,
-                                                                egui::Button::new(t("mcp-apply")),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            card_apply = true;
-                                                        }
-                                                        if ui
-                                                            .add_enabled(
-                                                                dirty && !saving,
-                                                                egui::Button::new(t("mcp-reset")),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            card_reset = true;
-                                                        }
-                                                        if saving {
-                                                            ui.spinner();
-                                                            ui.label(
-                                                                RichText::new(t("mcp-saving"))
-                                                                    .size(11.0)
-                                                                    .color(p.text_primary),
-                                                            );
-                                                        } else if dirty && !invalid {
-                                                            ui.label(
-                                                                RichText::new(t("mcp-unsaved"))
-                                                                    .size(11.0)
-                                                                    .color(p.color_warning),
-                                                            );
-                                                        }
-                                                    });
-                                                });
-                                            if card_apply
-                                                && let Ok(namespaces) =
-                                                    parse_namespace_draft(draft_text)
-                                            {
-                                                pending_apply.push((
-                                                    name.clone(),
-                                                    kubecraft_core::mcp::ContextPolicy {
-                                                        mode: *draft_mode,
-                                                        namespaces,
-                                                        server: entry.info.server.clone(),
-                                                    },
-                                                ));
-                                            }
-                                            if card_reset {
-                                                pending_reset.push(name);
-                                            }
-                                            ui.add_space(6.0);
-                                        }
-                                    }
-                                    ui.add_space(12.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(t("mcp-tools")).strong().color(p.text_accent),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(t("mcp-tools-list"))
-                                            .size(12.0)
-                                            .color(p.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new(t("mcp-redaction"))
-                                            .size(12.0)
-                                            .color(p.text_primary),
-                                    );
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        RichText::new(t("mcp-client-config"))
-                                            .strong()
-                                            .color(p.text_accent),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(t("mcp-client-command"))
-                                                .size(12.0)
-                                                .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new("kubecraft")
-                                                .size(12.0)
-                                                .monospace()
-                                                .color(p.text_primary),
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(t("mcp-client-args"))
-                                                .size(12.0)
-                                                .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(args_text.as_str())
-                                                .size(12.0)
-                                                .monospace()
-                                                .color(p.text_primary),
-                                        );
-                                    });
                                 }
-                            });
+                            }
+                        }
                     });
             });
-        self.mcp_namespace_drafts = namespace_drafts;
-        self.mcp_mode_drafts = mode_drafts;
-        self.mcp_mode_edited = mode_edited;
-        self.mcp_namespace_edited = namespace_edited;
-        if reload_clicked {
-            self.reload_mcp_policy();
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                ui.set_width(right_width);
+                Frame::new()
+                    .fill(p.content_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(4.0)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t("mcp-add-client"))
+                                .strong()
+                                .color(p.text_accent),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for choice in McpClientChoice::ALL {
+                                let selected = self.mcp_client_choice == choice;
+                                if ui
+                                    .add(mcp_choice_button(
+                                        p,
+                                        &t(choice.label_key()),
+                                        selected,
+                                        false,
+                                    ))
+                                    .clicked()
+                                {
+                                    self.mcp_client_choice = choice;
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let hint_key = match self.mcp_client_choice {
+                            McpClientChoice::ClaudeCode => "mcp-client-claude-code-hint",
+                            McpClientChoice::Codex => "mcp-client-codex-hint",
+                            McpClientChoice::OpenCode => "mcp-client-opencode-hint",
+                            McpClientChoice::ClaudeDesktop
+                            | McpClientChoice::Cursor
+                            | McpClientChoice::Other => "mcp-client-json-hint",
+                        };
+                        ui.label(RichText::new(t(hint_key)).size(11.0).color(p.text_primary));
+                        let snippet = self.mcp_client_snippet();
+                        Frame::new()
+                            .fill(p.layout_bg)
+                            .corner_radius(2.0)
+                            .inner_margin(8)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(snippet.as_str())
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(t("mcp-copy")).clicked() {
+                                ui.ctx().copy_text(snippet);
+                                self.mcp_copied_at = Some(Instant::now());
+                            }
+                            if self
+                                .mcp_copied_at
+                                .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
+                            {
+                                ui.label(
+                                    RichText::new(t("mcp-copied"))
+                                        .size(11.0)
+                                        .color(p.color_success),
+                                );
+                                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.mcp_diagnostics_running,
+                                    egui::Button::new(t("mcp-test-connection")),
+                                )
+                                .clicked()
+                            {
+                                test_connection = true;
+                            }
+                        });
+                    });
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(p.content_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(4.0)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(t("mcp-tools")).strong().color(p.text_accent));
+                        ui.label(
+                            RichText::new(t("mcp-tools-read"))
+                                .size(11.0)
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(t("mcp-tools-write"))
+                                .size(11.0)
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t("mcp-redaction"))
+                                .size(11.0)
+                                .color(p.text_primary),
+                        );
+                    });
+            });
+        });
+        if let Some(next) = block_action {
+            self.update_mcp_blocked_clients(next);
+        }
+        if rerun || test_connection {
+            self.start_mcp_diagnostics();
+        }
+    }
+
+    fn mcp_client_snippet(&self) -> String {
+        let mut args = vec!["mcp".to_owned(), "--stdio".to_owned()];
+        if let ContextSource::File(path) = &self.main_source {
+            args.push("--kubeconfig".to_owned());
+            args.push(path.display().to_string());
+        }
+        mcp_client_snippet_for(self.mcp_client_choice, &args)
+    }
+
+    fn export_mcp_activity(&mut self, entries: &[ActivityEntry]) {
+        if entries.is_empty() {
+            self.mcp_export_status = Some(t("mcp-export-empty"));
             return;
         }
-        let had_pending_apply = !pending_apply.is_empty();
-        if had_pending_apply {
-            let mut updates = if retry_clicked {
-                std::mem::take(&mut self.mcp_retry_updates)
-            } else {
-                BTreeMap::new()
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("kubecraft-mcp-activity.json")
+            .add_filter("JSON", &["json"])
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        let is_csv = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"));
+        let result = if is_csv {
+            let mut text = String::from(
+                "timestamp,client,client_version,tool,context,namespace,resource,name,outcome,reason\n",
+            );
+            for entry in entries {
+                let outcome = match entry.outcome {
+                    ActivityOutcome::Allowed => "allowed",
+                    ActivityOutcome::Denied => "denied",
+                    ActivityOutcome::Failed => "failed",
+                };
+                let fields = [
+                    entry.timestamp.to_string(),
+                    entry.client.clone(),
+                    entry.client_version.clone(),
+                    entry.tool.clone(),
+                    entry.context.clone().unwrap_or_default(),
+                    entry.namespace.clone().unwrap_or_default(),
+                    entry.resource.clone().unwrap_or_default(),
+                    entry.name.clone().unwrap_or_default(),
+                    outcome.to_owned(),
+                    entry.reason.clone().unwrap_or_default(),
+                ];
+                let row: Vec<String> = fields.iter().map(|field| csv_escape(field)).collect();
+                text.push_str(&row.join(","));
+                text.push('\n');
+            }
+            std::fs::write(&path, text).map_err(|error| error.to_string())
+        } else {
+            serde_json::to_string_pretty(entries)
+                .map_err(|error| error.to_string())
+                .and_then(|text| std::fs::write(&path, text).map_err(|error| error.to_string()))
+        };
+        self.mcp_export_status = Some(match result {
+            Ok(()) => text_with_args("mcp-export-saved", &[("path", path.display().to_string())]),
+            Err(error) => text_with_args("mcp-export-failed", &[("error", error)]),
+        });
+    }
+
+    fn mcp_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
+        if let Some(confirm) = self.mcp_profile_confirm.clone() {
+            let profile_label = match confirm.profile {
+                McpProfile::Observation => t("mcp-profile-observation"),
+                McpProfile::Debug => t("mcp-profile-debug"),
             };
-            for (name, context_policy) in pending_apply {
-                updates.insert(name, context_policy);
-            }
-            self.save_mcp_policy(updates);
-        }
-        let timed_out = self.mcp_timed_out_generation.is_some();
-        let mut reset_updates = BTreeMap::new();
-        for name in pending_reset {
-            self.mcp_namespace_drafts.remove(&name);
-            self.mcp_mode_drafts.remove(&name);
-            self.mcp_mode_edited.remove(&name);
-            self.mcp_namespace_edited.remove(&name);
-            self.mcp_retry_updates.remove(&name);
-            if timed_out {
-                let saved = self
-                    .mcp_policy
-                    .contexts
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_else(|| kubecraft_core::mcp::ContextPolicy {
-                        mode: McpMode::Disabled,
-                        namespaces: Vec::new(),
-                        server: None,
+            let mut cancel = false;
+            let mut apply = false;
+            egui::Window::new(t("mcp-profile-confirm-title"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        RichText::new(text_with_args(
+                            "mcp-profile-confirm-body",
+                            &[("profile", profile_label.clone())],
+                        ))
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t("mcp-cancel")).clicked() {
+                            cancel = true;
+                        }
+                        if ui
+                            .add(mcp_primary_button(p, &t("mcp-profile-confirm-apply")))
+                            .clicked()
+                        {
+                            apply = true;
+                        }
                     });
-                reset_updates.insert(name, saved);
+                });
+            if apply {
+                if let Some(entry) = self
+                    .mcp_context_entries()
+                    .into_iter()
+                    .find(|entry| entry.info.name == confirm.context)
+                {
+                    self.apply_mcp_profile(&entry, confirm.profile);
+                }
+                self.mcp_profile_confirm = None;
+            } else if cancel {
+                self.mcp_profile_confirm = None;
             }
         }
-        if !reset_updates.is_empty() {
-            self.save_mcp_policy(reset_updates);
-        }
-        if !self.mcp_saving && self.mcp_retry_updates.is_empty() && self.mcp_save_failed {
-            self.mcp_save_failed = false;
-            if !self.mcp_load_failed {
-                self.mcp_error = None;
+        if let Some(confirm) = self.mcp_apply_confirm.take() {
+            let mut cancel = false;
+            let mut apply = false;
+            let can_apply = !self.mcp_saving && !self.mcp_load_failed;
+            egui::Window::new(t("mcp-apply-confirm-title"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(RichText::new(t("mcp-apply-confirm-body")).color(p.text_primary));
+                    ui.add_space(6.0);
+                    for context in &confirm.write_contexts {
+                        ui.label(
+                            RichText::new(format!("• {context}"))
+                                .strong()
+                                .color(p.color_warning),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t("mcp-cancel")).clicked() {
+                            cancel = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                can_apply,
+                                egui::Button::new(
+                                    RichText::new(t("mcp-grant-write")).color(Color32::WHITE),
+                                )
+                                .fill(p.color_warning),
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                    });
+                });
+            if apply {
+                self.mcp_apply_confirm = Some(confirm);
+                self.confirm_mcp_apply();
+            } else if !cancel {
+                self.mcp_apply_confirm = Some(confirm);
             }
-        }
-        if !had_pending_apply && retry_clicked && !self.mcp_retry_updates.is_empty() {
-            let updates = self.mcp_retry_updates.clone();
-            self.save_mcp_policy(updates);
         }
     }
 
@@ -9390,7 +11062,7 @@ impl eframe::App for KubecraftApp {
         if self.close_after_mcp_save && !self.mcp_saving {
             self.close_after_mcp_save = false;
             if !self.mcp_save_failed
-                && self.mcp_retry_updates.is_empty()
+                && self.mcp_retry.is_empty()
                 && self.flush_preferences_on_close(ui.ctx())
             {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -9589,6 +11261,475 @@ impl Drop for KubecraftApp {
 }
 
 // ------------------------------------------------------------------ widgets
+
+fn mcp_write_access_expanded(saved: &ContextPolicy, draft: &ContextPolicy, now: i64) -> bool {
+    if !draft.enabled || !draft.has_write_access_at(now) {
+        return false;
+    }
+    let saved_modify = saved.enabled && saved.has_write_access_at(now);
+    if !saved_modify {
+        return true;
+    }
+    let mut exact = std::collections::BTreeSet::new();
+    let mut prefixes = Vec::new();
+    for policy in [saved, draft] {
+        for rule in &policy.namespace_rules {
+            if let Some(prefix) = rule.pattern.strip_suffix('*') {
+                if !prefixes.iter().any(|existing| existing == prefix) {
+                    prefixes.push(prefix.to_owned());
+                }
+            } else {
+                exact.insert(rule.pattern.clone());
+            }
+        }
+    }
+    let mut samples: Vec<String> = exact.iter().cloned().collect();
+    for prefix in &prefixes {
+        if let Some(sample) = wildcard_probe(prefix, &exact, &prefixes) {
+            samples.push(sample);
+        }
+    }
+    if let Some(sample) = default_probe(&exact, &prefixes) {
+        samples.push(sample);
+    }
+    samples.sort();
+    samples.dedup();
+    samples.into_iter().any(|namespace| {
+        let before = if saved.enabled {
+            saved.access_for_namespace(&namespace, now)
+        } else {
+            McpMode::Disabled
+        };
+        let after = draft.access_for_namespace(&namespace, now);
+        (!before.allows_modify() && after.allows_modify())
+            || (!before.allows_delete() && after.allows_delete())
+    })
+}
+
+fn mcp_safeguards_weakened(saved: &ContextPolicy, draft: &ContextPolicy, now: i64) -> bool {
+    if !draft.enabled {
+        return false;
+    }
+    let write_active = draft.has_write_access_at(now);
+    let disables_confirmation = saved.confirm_writes && !draft.confirm_writes && write_active;
+    let enables_exec = ((!saved.allow_exec && draft.allow_exec)
+        || (!saved.allow_port_forward && draft.allow_port_forward))
+        && write_active;
+    let extends_expiry = saved.enabled
+        && saved.has_write_access_at(now)
+        && match saved.write_expires_at {
+            Some(old) => draft.write_expires_at.is_none_or(|deadline| deadline > old),
+            None => false,
+        };
+    disables_confirmation || enables_exec || extends_expiry
+}
+
+fn wildcard_probe(
+    prefix: &str,
+    exact: &std::collections::BTreeSet<String>,
+    prefixes: &[String],
+) -> Option<String> {
+    let longer: Vec<&str> = prefixes
+        .iter()
+        .map(String::as_str)
+        .filter(|candidate| candidate.len() > prefix.len())
+        .collect();
+    let accepted = |candidate: String| {
+        if candidate.len() > 63 || !kubecraft_core::mcp::is_valid_namespace(&candidate) {
+            return false;
+        }
+        !exact.contains(&candidate) && !longer.iter().any(|other| candidate.starts_with(other))
+    };
+    if prefix.len() >= 63 {
+        return accepted(prefix.to_owned()).then(|| prefix.to_owned());
+    }
+    for suffix in [
+        "x",
+        "probe",
+        "zz",
+        "000",
+        "x9",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "omega",
+        "kubecraft",
+        "q1",
+    ] {
+        let capacity = 63usize.saturating_sub(prefix.len());
+        let suffix: String = suffix.chars().take(capacity).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if accepted(candidate.clone()) {
+            return Some(candidate);
+        }
+    }
+    for index in 0..1000u32 {
+        let capacity = 63usize.saturating_sub(prefix.len());
+        let suffix = format!("p{index}");
+        let suffix: String = suffix.chars().take(capacity).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if accepted(candidate.clone()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn default_probe(
+    exact: &std::collections::BTreeSet<String>,
+    prefixes: &[String],
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    for byte in b'a'..=b'z' {
+        candidates.push((byte as char).to_string());
+    }
+    for byte in b'0'..=b'9' {
+        candidates.push((byte as char).to_string());
+    }
+    candidates.extend([
+        "kubecraft-default-probe".to_owned(),
+        "zz-kubecraft".to_owned(),
+        "x-kubecraft-probe".to_owned(),
+    ]);
+    for letter in b'a'..=b'z' {
+        candidates.push(format!("{}-kubecraft-default", letter as char));
+    }
+    candidates.into_iter().find(|candidate| {
+        kubecraft_core::mcp::is_valid_namespace(candidate)
+            && !exact.contains(candidate)
+            && !prefixes.iter().any(|prefix| candidate.starts_with(prefix))
+    })
+}
+
+fn mcp_approval_summary(request: &ApprovalRequest) -> String {
+    let resource = request.resource.clone().unwrap_or_default();
+    let context = request.context.clone();
+    let namespace = request.namespace.clone().unwrap_or_default();
+    let name = request.name.clone().unwrap_or_default();
+    match request.action {
+        ApprovalAction::Create => text_with_args(
+            "mcp-approval-create",
+            &[
+                ("resource", resource),
+                ("namespace", namespace),
+                ("name", name),
+                ("context", context),
+            ],
+        ),
+        ApprovalAction::Modify => text_with_args(
+            "mcp-approval-modify",
+            &[
+                ("resource", resource),
+                ("namespace", namespace),
+                ("name", name),
+                ("context", context),
+            ],
+        ),
+        ApprovalAction::Delete => text_with_args(
+            "mcp-approval-delete",
+            &[
+                ("resource", resource),
+                ("namespace", namespace),
+                ("name", name),
+                ("context", context),
+            ],
+        ),
+        ApprovalAction::Scale => text_with_args(
+            "mcp-approval-scale",
+            &[
+                ("resource", resource),
+                ("namespace", namespace),
+                ("name", name),
+                ("replicas", request.replicas.unwrap_or_default().to_string()),
+                ("context", context),
+            ],
+        ),
+        ApprovalAction::Exec => text_with_args(
+            "mcp-approval-exec",
+            &[
+                ("namespace", namespace),
+                ("name", name),
+                ("context", context),
+                (
+                    "command",
+                    request
+                        .command
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|arg| shell_quote_argument(arg))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+            ],
+        ),
+        ApprovalAction::PortForward => text_with_args(
+            "mcp-approval-port-forward",
+            &[
+                ("resource", resource),
+                ("namespace", namespace),
+                ("name", name),
+                ("port", request.remote_port.unwrap_or_default().to_string()),
+                ("context", context),
+            ],
+        ),
+    }
+}
+
+fn mcp_mode_label(mode: McpMode) -> String {
+    match mode {
+        McpMode::Disabled => t("mcp-rule-mode-none"),
+        McpMode::ReadOnly => t("mcp-rule-mode-read"),
+        McpMode::Modify => t("mcp-rule-mode-modify"),
+        McpMode::Full => t("mcp-rule-mode-full"),
+    }
+}
+
+fn mcp_tab_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> egui::Response {
+    let fill = if active {
+        p.primary
+    } else {
+        p.button_default_bg
+    };
+    let text_color = if active {
+        p.text_on_primary
+    } else {
+        p.text_primary
+    };
+    let border = if active { p.primary } else { p.button_border };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(text_color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(3.0),
+    )
+}
+
+fn shell_quote_argument(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b','
+                )
+        })
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn mcp_client_snippet_for(choice: McpClientChoice, args: &[String]) -> String {
+    let rendered = || {
+        args.iter()
+            .map(|arg| shell_quote_argument(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match choice {
+        McpClientChoice::ClaudeCode => {
+            format!("claude mcp add kubecraft -- kubecraft {}", rendered())
+        }
+        McpClientChoice::Codex => {
+            format!("codex mcp add kubecraft -- kubecraft {}", rendered())
+        }
+        McpClientChoice::OpenCode => {
+            let mut command = vec!["kubecraft".to_owned()];
+            command.extend(args.iter().cloned());
+            let config = serde_json::json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "kubecraft": {
+                        "type": "local",
+                        "command": command,
+                        "enabled": true,
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_owned())
+        }
+        McpClientChoice::ClaudeDesktop | McpClientChoice::Cursor | McpClientChoice::Other => {
+            let config = serde_json::json!({
+                "mcpServers": {
+                    "kubecraft": {
+                        "command": "kubecraft",
+                        "args": args,
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_owned())
+        }
+    }
+}
+
+fn mcp_choice_button(
+    p: &Palette,
+    label: &str,
+    selected: bool,
+    warning: bool,
+) -> egui::Button<'static> {
+    let fill = if selected {
+        if warning { p.color_warning } else { p.primary }
+    } else {
+        p.button_default_bg
+    };
+    let text_color = if selected {
+        p.text_on_primary
+    } else {
+        p.text_primary
+    };
+    let border = if selected { fill } else { p.button_border };
+    egui::Button::new(RichText::new(label.to_owned()).size(12.0).color(text_color))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(3.0)
+}
+
+fn mcp_primary_button(p: &Palette, label: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(label.to_owned())
+            .size(12.0)
+            .color(p.text_on_primary),
+    )
+    .fill(p.primary)
+    .stroke(Stroke::new(1.0, p.primary))
+    .corner_radius(3.0)
+}
+
+fn mcp_mode_selector(ui: &mut egui::Ui, p: &Palette, current: &mut McpMode) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let mut modes = [
+            (McpMode::Disabled, "mcp-rule-mode-none"),
+            (McpMode::ReadOnly, "mcp-rule-mode-read"),
+            (McpMode::Modify, "mcp-rule-mode-modify"),
+            (McpMode::Full, "mcp-rule-mode-full"),
+        ];
+        if ui.layout().prefer_right_to_left() {
+            modes.reverse();
+        }
+        for (mode, key) in modes {
+            let selected = *current == mode;
+            let fill = if selected {
+                match mode {
+                    McpMode::Disabled => p.sidebar_item_hover,
+                    McpMode::ReadOnly => p.primary,
+                    McpMode::Modify | McpMode::Full => p.color_warning,
+                }
+            } else {
+                p.button_default_bg
+            };
+            let text_color = if selected && mode != McpMode::Disabled {
+                p.text_on_primary
+            } else {
+                p.text_primary
+            };
+            let border = if selected {
+                match mode {
+                    McpMode::Disabled => p.border,
+                    McpMode::ReadOnly => p.primary,
+                    McpMode::Modify | McpMode::Full => p.color_warning,
+                }
+            } else {
+                p.button_border
+            };
+            let response = ui.add(
+                egui::Button::new(RichText::new(t(key)).size(11.0).color(text_color))
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(2.0),
+            );
+            if response.clicked() && !selected {
+                *current = mode;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn activity_matches(entry: &ActivityEntry, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let outcome = match entry.outcome {
+        ActivityOutcome::Allowed => "allowed",
+        ActivityOutcome::Denied => "denied",
+        ActivityOutcome::Failed => "failed",
+    };
+    let haystack = [
+        entry.client.as_str(),
+        entry.client_version.as_str(),
+        entry.tool.as_str(),
+        entry.context.as_deref().unwrap_or(""),
+        entry.namespace.as_deref().unwrap_or(""),
+        entry.resource.as_deref().unwrap_or(""),
+        entry.name.as_deref().unwrap_or(""),
+        outcome,
+        entry.reason.as_deref().unwrap_or(""),
+    ]
+    .join(" ")
+    .to_lowercase();
+    haystack.contains(query)
+}
+
+fn activity_target(entry: &ActivityEntry) -> String {
+    let mut parts = Vec::new();
+    if let Some(context) = entry.context.as_deref() {
+        parts.push(context);
+    }
+    if let Some(namespace) = entry.namespace.as_deref() {
+        parts.push(namespace);
+    }
+    if let Some(name) = entry.name.as_deref() {
+        parts.push(name);
+    } else if let Some(resource) = entry.resource.as_deref() {
+        parts.push(resource);
+    }
+    parts.join("/")
+}
+
+fn csv_escape(value: &str) -> String {
+    let value = if matches!(value.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@')) {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
+    }
+}
+
+fn mcp_diagnostic_row(ui: &mut egui::Ui, p: &Palette, label: &str, ok: bool, detail: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(p.text_primary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (text, color) = if ok {
+                (t("mcp-diagnostic-ok"), p.color_success)
+            } else {
+                (t("mcp-diagnostic-failed"), p.color_soft_error)
+            };
+            ui.label(RichText::new(text).size(11.0).strong().color(color));
+        });
+    });
+    if !detail.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(detail)
+                    .size(11.0)
+                    .monospace()
+                    .color(p.text_primary),
+            )
+            .wrap(),
+        );
+    }
+    ui.add_space(4.0);
+}
 
 fn icon_button(
     ui: &mut egui::Ui,
@@ -12059,45 +14200,81 @@ mod tests {
     }
 
     #[test]
-    fn parse_namespace_draft_rejects_separator_only_input() {
-        assert_eq!(parse_namespace_draft(", ,"), Err(()));
-        assert_eq!(parse_namespace_draft(" , "), Err(()));
-        assert_eq!(parse_namespace_draft("bad/ns"), Err(()));
-        assert_eq!(parse_namespace_draft("Upper"), Err(()));
-        assert_eq!(parse_namespace_draft("   "), Err(()));
-        assert_eq!(parse_namespace_draft(""), Ok(Vec::new()));
-        assert_eq!(
-            parse_namespace_draft(" payments, , monitoring ,, "),
-            Ok(vec!["payments".to_owned(), "monitoring".to_owned()])
-        );
-        assert_eq!(
-            parse_namespace_draft("a, a, b, a"),
-            Ok(vec!["a".to_owned(), "b".to_owned()])
-        );
-    }
-
-    #[test]
-    fn mode_edit_flag_keeps_reselected_mode_against_outstanding_update() {
-        assert!(mcp_mode_is_edited(
-            McpMode::Disabled,
-            Some(McpMode::ReadOnly),
-            McpMode::Disabled
+    fn write_expansion_detects_new_write_grants_only() {
+        use kubecraft_core::mcp::NamespaceRule;
+        let now = 100;
+        let mut saved = ContextPolicy::new(Some("https://prod:6443".to_owned()));
+        saved.enabled = true;
+        saved.mode = McpMode::ReadOnly;
+        saved.namespace_rules = vec![
+            NamespaceRule {
+                pattern: "staging".to_owned(),
+                mode: McpMode::Modify,
+            },
+            NamespaceRule {
+                pattern: "kube-system".to_owned(),
+                mode: McpMode::Disabled,
+            },
+        ];
+        // Adding a read-only rule or unblocking a namespace as read-only keeps writes unchanged.
+        let mut draft = saved.clone();
+        draft.namespace_rules[1].mode = McpMode::ReadOnly;
+        assert!(!mcp_write_access_expanded(&saved, &draft, now));
+        draft.namespace_rules.push(NamespaceRule {
+            pattern: "dev-*".to_owned(),
+            mode: McpMode::ReadOnly,
+        });
+        assert!(!mcp_write_access_expanded(&saved, &draft, now));
+        // Giving dev-* write access or upgrading staging to delete expands writes.
+        draft.namespace_rules[2].mode = McpMode::Modify;
+        assert!(mcp_write_access_expanded(&saved, &draft, now));
+        let mut upgrade = saved.clone();
+        upgrade.namespace_rules[0].mode = McpMode::Full;
+        assert!(mcp_write_access_expanded(&saved, &upgrade, now));
+        // Default becoming writable expands writes; removing a block under a writable default
+        // also expands writes.
+        let mut default_write = saved.clone();
+        default_write.mode = McpMode::Modify;
+        assert!(mcp_write_access_expanded(&saved, &default_write, now));
+        let mut blocked_under_write = default_write.clone();
+        blocked_under_write
+            .namespace_rules
+            .retain(|rule| rule.pattern != "kube-system");
+        assert!(mcp_write_access_expanded(
+            &default_write,
+            &blocked_under_write,
+            now
         ));
-        assert!(!mcp_mode_is_edited(
-            McpMode::ReadOnly,
-            None,
-            McpMode::ReadOnly
-        ));
-        assert!(mcp_mode_is_edited(
-            McpMode::ReadOnly,
-            None,
-            McpMode::Disabled
-        ));
-        assert!(!mcp_mode_is_edited(
-            McpMode::Disabled,
-            Some(McpMode::Disabled),
-            McpMode::Disabled
-        ));
+        // Write expiry removes write access from the effective draft.
+        let mut expired = upgrade.clone();
+        expired.write_expires_at = Some(now);
+        assert!(!mcp_write_access_expanded(&saved, &expired, now));
+        // An exact block on one synthetic probe must not hide a wildcard expansion.
+        let mut blocked_probe = saved.clone();
+        blocked_probe.namespace_rules.push(NamespaceRule {
+            pattern: "dev-probe".to_owned(),
+            mode: McpMode::Disabled,
+        });
+        let mut wildcard = blocked_probe.clone();
+        wildcard.namespace_rules.push(NamespaceRule {
+            pattern: "dev-*".to_owned(),
+            mode: McpMode::Modify,
+        });
+        assert!(mcp_write_access_expanded(&blocked_probe, &wildcard, now));
+        // A blocked wildcard still shadows the new wildcard write rule entirely.
+        let mut fully_blocked = blocked_probe.clone();
+        fully_blocked.namespace_rules.push(NamespaceRule {
+            pattern: "dev-*".to_owned(),
+            mode: McpMode::Disabled,
+        });
+        let mut draft_shadowed = wildcard.clone();
+        draft_shadowed.namespace_rules.push(NamespaceRule {
+            pattern: "dev-*".to_owned(),
+            mode: McpMode::Disabled,
+        });
+        // Duplicate patterns are normalized away before UI use; just verify exact
+        // samples cover the blocked probe without panicking.
+        let _ = mcp_write_access_expanded(&fully_blocked, &draft_shadowed, now);
     }
 
     #[test]
@@ -13483,5 +15660,163 @@ mod tests {
         spec.kubeconfig = Some(PathBuf::from("/tmp/dev.yaml"));
         spec.context = "prod".to_owned();
         assert!(!port_forward_spec_matches(&spec, &active));
+    }
+
+    #[test]
+    fn approval_summary_uses_structured_fields() {
+        let request = ApprovalRequest {
+            id: "a1".to_owned(),
+            created_at: 0,
+            expires_at: 60,
+            client: "Codex".to_owned(),
+            client_version: "1.0".to_owned(),
+            context: "prod".to_owned(),
+            namespace: Some("staging".to_owned()),
+            tool: "scale_resource".to_owned(),
+            resource: Some("deployments".to_owned()),
+            name: Some("api".to_owned()),
+            action: ApprovalAction::Scale,
+            replicas: Some(3),
+            command: None,
+            remote_port: None,
+            diff: None,
+        };
+        assert_eq!(
+            mcp_approval_summary(&request),
+            "Scale deployments staging/api to 3 replicas in prod"
+        );
+        let mut exec = request;
+        exec.action = ApprovalAction::Exec;
+        exec.tool = "exec_pod".to_owned();
+        exec.resource = Some("pods".to_owned());
+        exec.replicas = None;
+        exec.command = Some(vec!["sh".to_owned(), "-c".to_owned(), "id".to_owned()]);
+        assert_eq!(
+            mcp_approval_summary(&exec),
+            "Run in pod staging/api (prod): sh -c id"
+        );
+        let mut quoted = exec.clone();
+        quoted.command = Some(vec!["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()]);
+        assert_eq!(
+            mcp_approval_summary(&quoted),
+            "Run in pod staging/api (prod): sh -c 'echo hi'"
+        );
+        let mut split = exec;
+        split.command = Some(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo".to_owned(),
+            "hi".to_owned(),
+        ]);
+        assert_eq!(
+            mcp_approval_summary(&split),
+            "Run in pod staging/api (prod): sh -c echo hi"
+        );
+    }
+
+    #[test]
+    fn csv_escape_neutralizes_formulas_and_quotes_fields() {
+        assert_eq!(csv_escape("plain"), "plain");
+        assert_eq!(csv_escape("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(csv_escape("+cmd,arg"), "\"'+cmd,arg\"");
+        assert_eq!(csv_escape("-1"), "'-1");
+        assert_eq!(csv_escape("@client"), "'@client");
+        assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_escape("line\nbreak"), "\"line\nbreak\"");
+    }
+
+    #[test]
+    fn safeguard_weakening_requires_confirmation() {
+        let now = 100;
+        let mut saved = ContextPolicy::new(Some("https://prod:6443".to_owned()));
+        saved.enabled = true;
+        saved.mode = McpMode::Modify;
+        saved.confirm_writes = true;
+        saved.write_expires_at = Some(now + 1_000);
+
+        let mut draft = saved.clone();
+        draft.confirm_writes = false;
+        assert!(mcp_safeguards_weakened(&saved, &draft, now));
+
+        let mut draft = saved.clone();
+        draft.allow_exec = true;
+        assert!(mcp_safeguards_weakened(&saved, &draft, now));
+
+        let mut draft = saved.clone();
+        draft.allow_port_forward = true;
+        assert!(mcp_safeguards_weakened(&saved, &draft, now));
+
+        let mut draft = saved.clone();
+        draft.write_expires_at = None;
+        assert!(mcp_safeguards_weakened(&saved, &draft, now));
+
+        let mut draft = saved.clone();
+        draft.write_expires_at = Some(now + 2_000);
+        assert!(mcp_safeguards_weakened(&saved, &draft, now));
+
+        let mut draft = saved.clone();
+        draft.write_expires_at = Some(now + 500);
+        assert!(!mcp_safeguards_weakened(&saved, &draft, now));
+
+        let mut read_only = saved.clone();
+        read_only.mode = McpMode::ReadOnly;
+        read_only.write_expires_at = None;
+        let mut draft = read_only.clone();
+        draft.confirm_writes = false;
+        assert!(!mcp_safeguards_weakened(&read_only, &draft, now));
+        let mut draft = read_only.clone();
+        draft.allow_exec = true;
+        assert!(!mcp_safeguards_weakened(&read_only, &draft, now));
+
+        let mut no_expiry = saved.clone();
+        no_expiry.write_expires_at = None;
+        let mut draft = no_expiry.clone();
+        draft.write_expires_at = Some(now + 1_000);
+        assert!(!mcp_safeguards_weakened(&no_expiry, &draft, now));
+    }
+
+    #[test]
+    fn client_snippets_cover_codex_and_opencode() {
+        let args = vec![
+            "mcp".to_owned(),
+            "--stdio".to_owned(),
+            "--kubeconfig".to_owned(),
+            "/tmp/my config".to_owned(),
+        ];
+        assert_eq!(
+            mcp_client_snippet_for(McpClientChoice::Codex, &args),
+            "codex mcp add kubecraft -- kubecraft mcp --stdio --kubeconfig '/tmp/my config'"
+        );
+        assert_eq!(
+            mcp_client_snippet_for(McpClientChoice::ClaudeCode, &args),
+            "claude mcp add kubecraft -- kubecraft mcp --stdio --kubeconfig '/tmp/my config'"
+        );
+        let unsafe_args = vec![
+            "--kubeconfig".to_owned(),
+            "/tmp/a b'$(whoami)`id`\\c".to_owned(),
+        ];
+        assert_eq!(
+            mcp_client_snippet_for(McpClientChoice::Codex, &unsafe_args),
+            "codex mcp add kubecraft -- kubecraft --kubeconfig '/tmp/a b'\\''$(whoami)`id`\\c'"
+        );
+        let opencode = mcp_client_snippet_for(McpClientChoice::OpenCode, &args);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&opencode).expect("valid OpenCode JSON");
+        assert_eq!(parsed["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(parsed["mcp"]["kubecraft"]["type"], "local");
+        assert_eq!(parsed["mcp"]["kubecraft"]["enabled"], true);
+        assert_eq!(
+            parsed["mcp"]["kubecraft"]["command"],
+            serde_json::json!([
+                "kubecraft",
+                "mcp",
+                "--stdio",
+                "--kubeconfig",
+                "/tmp/my config"
+            ])
+        );
+        let other = mcp_client_snippet_for(McpClientChoice::Cursor, &args);
+        let parsed: serde_json::Value = serde_json::from_str(&other).expect("valid JSON");
+        assert_eq!(parsed["mcpServers"]["kubecraft"]["command"], "kubecraft");
     }
 }

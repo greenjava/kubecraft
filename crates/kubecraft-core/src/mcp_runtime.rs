@@ -1,0 +1,830 @@
+//! Local files shared between Kubecraft's desktop app and stdio MCP processes:
+//! interactive write approvals, the activity journal and local diagnostics helpers.
+//!
+//! Every file lives under the user's Kubecraft configuration directory and is written
+//! with owner-only permissions on Unix. Approval requests and responses use one small
+//! JSON file per request so several MCP clients and the desktop app can cooperate
+//! without a network listener.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::mcp::now_unix;
+use crate::store::config_dir;
+
+/// How long an approval request waits for a decision in the desktop app.
+pub const APPROVAL_TIMEOUT_SECS: u64 = 60;
+/// Upper bound on a serialized approval request read from disk.
+pub const MAX_APPROVAL_BYTES: u64 = 256 * 1024;
+/// Upper bound on the active activity journal before it rotates.
+pub const MAX_ACTIVITY_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum entries returned to the app for one activity refresh.
+pub const MAX_ACTIVITY_ENTRIES: usize = 500;
+/// Maximum pending approvals returned to the app.
+pub const MAX_PENDING_APPROVALS: usize = 16;
+
+const APPROVAL_DIR: &str = "mcp-approvals";
+const APPROVAL_PRUNE_GRACE_SECS: i64 = 3600;
+const ACTIVITY_FILE: &str = "mcp-activity.jsonl";
+const ACTIVITY_OLD_FILE: &str = "mcp-activity.old.jsonl";
+static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Machine-readable action of an approval request, localized by the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalAction {
+    Create,
+    Modify,
+    Delete,
+    Scale,
+    Exec,
+    PortForward,
+}
+
+/// A pending write/exec/port-forward approval shown in the app's Activity tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub client: String,
+    #[serde(default)]
+    pub client_version: String,
+    pub context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub action: ApprovalAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+/// The user's decision for one approval request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub decided_at: i64,
+}
+
+/// Outcome of one audited MCP tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivityOutcome {
+    Allowed,
+    Denied,
+    Failed,
+}
+
+/// One line of the local MCP activity journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityEntry {
+    pub timestamp: i64,
+    pub client: String,
+    #[serde(default)]
+    pub client_version: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub outcome: ActivityOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Local diagnostic report displayed on the Clients tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticReport {
+    pub stdio_ok: bool,
+    pub stdio_detail: String,
+    pub policy_ok: bool,
+    pub policy_detail: String,
+    pub cluster_ok: bool,
+    pub cluster_detail: String,
+}
+
+/// Directory containing pending approval files.
+pub fn approval_dir() -> Result<PathBuf, CoreError> {
+    Ok(config_dir()?.join(APPROVAL_DIR))
+}
+
+/// Path of the activity journal.
+pub fn activity_path() -> Result<PathBuf, CoreError> {
+    Ok(config_dir()?.join(ACTIVITY_FILE))
+}
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn request_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.request.json"))
+}
+
+fn response_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.response.json"))
+}
+
+/// Generates a unique, filesystem-safe approval identifier.
+pub fn new_approval_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = APPROVAL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos:x}-{counter:x}", std::process::id())
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(path)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+    file.write_all(bytes)
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, CoreError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CoreError::Store(format!("{}: {error}", path.display())));
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 > max {
+        return Err(CoreError::Store(format!(
+            "{}: exceeds {max} bytes",
+            path.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn write_approval_request_in(dir: &Path, request: &ApprovalRequest) -> Result<(), CoreError> {
+    if !is_safe_id(&request.id) {
+        return Err(CoreError::Invalid(
+            "approval request id contains invalid characters".to_owned(),
+        ));
+    }
+    ensure_private_dir(dir)?;
+    let text = serde_json::to_string_pretty(request)
+        .map_err(|error| CoreError::Store(error.to_string()))?;
+    if text.len() as u64 + 1 > MAX_APPROVAL_BYTES {
+        return Err(CoreError::Store(format!(
+            "approval request exceeds {MAX_APPROVAL_BYTES} bytes"
+        )));
+    }
+    write_new_private(&request_path(dir, &request.id), text.as_bytes())
+}
+
+/// Writes an approval request file that the desktop app can display.
+pub fn write_approval_request(request: &ApprovalRequest) -> Result<(), CoreError> {
+    write_approval_request_in(&approval_dir()?, request)
+}
+
+fn write_approval_decision_in(dir: &Path, id: &str, approved: bool) -> Result<(), CoreError> {
+    if !is_safe_id(id) {
+        return Err(CoreError::Invalid(
+            "approval request id contains invalid characters".to_owned(),
+        ));
+    }
+    ensure_private_dir(dir)?;
+    let Some(bytes) = read_bounded(&request_path(dir, id), MAX_APPROVAL_BYTES)? else {
+        return Err(CoreError::Store(format!(
+            "approval request `{id}` is no longer pending"
+        )));
+    };
+    let request: ApprovalRequest = serde_json::from_slice(&bytes)
+        .map_err(|error| CoreError::Store(format!("invalid approval request: {error}")))?;
+    if request.id != id || request.expires_at <= now_unix() {
+        let _ = fs::remove_file(request_path(dir, id));
+        return Err(CoreError::Store(format!(
+            "approval request `{id}` has expired"
+        )));
+    }
+    let decision = ApprovalDecision {
+        approved,
+        decided_at: now_unix(),
+    };
+    let text = serde_json::to_string_pretty(&decision)
+        .map_err(|error| CoreError::Store(error.to_string()))?;
+    write_new_private(&response_path(dir, id), text.as_bytes())
+}
+
+/// Records the user's decision for a pending approval request.
+pub fn write_approval_decision(id: &str, approved: bool) -> Result<(), CoreError> {
+    write_approval_decision_in(&approval_dir()?, id, approved)
+}
+
+fn read_approval_decision_in(dir: &Path, id: &str) -> Result<Option<ApprovalDecision>, CoreError> {
+    if !is_safe_id(id) {
+        return Ok(None);
+    }
+    let Some(bytes) = read_bounded(&response_path(dir, id), MAX_APPROVAL_BYTES)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| CoreError::Store(format!("invalid approval decision: {error}")))
+}
+
+/// Reads a decision file for `id`, if the app has answered it.
+pub fn read_approval_decision(id: &str) -> Result<Option<ApprovalDecision>, CoreError> {
+    read_approval_decision_in(&approval_dir()?, id)
+}
+
+fn remove_approval_files_in(dir: &Path, id: &str) {
+    if is_safe_id(id) {
+        let _ = fs::remove_file(request_path(dir, id));
+        let _ = fs::remove_file(response_path(dir, id));
+    }
+}
+
+/// Removes request and response files for one approval.
+pub fn remove_approval_files(id: &str) {
+    if let Ok(dir) = approval_dir() {
+        remove_approval_files_in(&dir, id);
+    }
+}
+
+fn pending_approvals_in(dir: &Path, now: i64) -> Result<Vec<ApprovalRequest>, CoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(CoreError::Store(format!("{}: {error}", dir.display())));
+        }
+    };
+    let mut requests = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| CoreError::Store(format!("{}: {error}", dir.display())))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = name.strip_suffix(".response.json") {
+            if is_safe_id(id) && !request_path(dir, id).exists() {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        let Some(id) = name.strip_suffix(".request.json") else {
+            continue;
+        };
+        if !is_safe_id(id) {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
+        let response_exists = response_path(dir, id).exists();
+        let bytes = match read_bounded(&entry.path(), MAX_APPROVAL_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                if response_exists {
+                    remove_approval_files_in(dir, id);
+                }
+                continue;
+            }
+            Err(_) => {
+                // An unreadable or oversized request can never be approved; prune it so
+                // the approval directory cannot grow without bound.
+                remove_approval_files_in(dir, id);
+                continue;
+            }
+        };
+        let request = match serde_json::from_slice::<ApprovalRequest>(&bytes) {
+            Ok(request) if request.id == id => request,
+            _ => {
+                remove_approval_files_in(dir, id);
+                continue;
+            }
+        };
+        if request.expires_at <= now {
+            // Keep expired requests around briefly so the waiting server times them out
+            // and cleans up, then prune stale files (answered or not).
+            if now.saturating_sub(request.expires_at) > APPROVAL_PRUNE_GRACE_SECS {
+                remove_approval_files_in(dir, id);
+            }
+            continue;
+        }
+        // If a response already exists, the waiting server will consume and remove the
+        // pair (or the expiry grace above will clean it up after a crash). Hide it until
+        // then so the app never deletes a decision the server has not read yet.
+        if response_exists {
+            continue;
+        }
+        if requests.len() < MAX_PENDING_APPROVALS {
+            requests.push(request);
+        }
+    }
+    requests.sort_by_key(|request| (request.created_at, request.id.clone()));
+    Ok(requests)
+}
+
+/// Lists unexpired, unanswered approval requests ordered by creation time.
+pub fn pending_approvals(now: i64) -> Result<Vec<ApprovalRequest>, CoreError> {
+    pending_approvals_in(&approval_dir()?, now)
+}
+
+fn lock_file_with_deadline(lock: &fs::File, path: &Path) -> Result<(), CoreError> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(CoreError::Store(format!(
+                        "timed out waiting for the activity journal lock {}",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(CoreError::Store(format!("{}: {error}", path.display())));
+            }
+        }
+    }
+}
+
+fn append_activity_in(path: &Path, entry: &ActivityEntry) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let line = serde_json::to_string(entry).map_err(|error| CoreError::Store(error.to_string()))?;
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_ACTIVITY_BYTES {
+        return Err(CoreError::Store(format!(
+            "activity entry exceeds {MAX_ACTIVITY_BYTES} bytes"
+        )));
+    }
+    let lock_path = path.with_extension("lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| CoreError::Store(format!("{}: {error}", lock_path.display())))?;
+    lock_file_with_deadline(&lock, &lock_path)?;
+    let result = (|| {
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len().saturating_add(bytes.len() as u64) > MAX_ACTIVITY_BYTES
+        {
+            let old = path.with_file_name(ACTIVITY_OLD_FILE);
+            match fs::remove_file(&old) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CoreError::Store(format!("{}: {error}", old.display())));
+                }
+            }
+            match fs::rename(path, &old) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CoreError::Store(format!("{}: {error}", path.display())));
+                }
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(path)
+            .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))?;
+        file.write_all(&bytes)
+            .map_err(|error| CoreError::Store(format!("{}: {error}", path.display())))
+    })();
+    let _ = lock.unlock();
+    result
+}
+
+/// Appends one entry to the user's activity journal.
+pub fn append_activity(entry: &ActivityEntry) -> Result<(), CoreError> {
+    append_activity_in(&activity_path()?, entry)
+}
+
+fn read_activity_in(path: &Path, limit: usize) -> Result<Vec<ActivityEntry>, CoreError> {
+    let Some(bytes) = read_bounded(path, MAX_ACTIVITY_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries: Vec<ActivityEntry> = Vec::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ActivityEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => continue,
+        }
+    }
+    let keep = limit.min(MAX_ACTIVITY_ENTRIES);
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
+    }
+    Ok(entries)
+}
+
+/// Reads up to `limit` most recent activity entries (oldest first).
+pub fn read_activity(limit: usize) -> Result<Vec<ActivityEntry>, CoreError> {
+    let path = activity_path()?;
+    let mut entries = read_activity_in(&path, limit)?;
+    let old = path.with_file_name(ACTIVITY_OLD_FILE);
+    if entries.len() < limit.min(MAX_ACTIVITY_ENTRIES)
+        && let Some(bytes) = read_bounded(&old, MAX_ACTIVITY_BYTES)?
+    {
+        let mut old_entries: Vec<ActivityEntry> = String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<ActivityEntry>(line).ok())
+            .collect();
+        let remaining = limit
+            .min(MAX_ACTIVITY_ENTRIES)
+            .saturating_sub(entries.len());
+        if old_entries.len() > remaining {
+            old_entries.drain(..old_entries.len() - remaining);
+        }
+        old_entries.extend(entries);
+        entries = old_entries;
+    }
+    Ok(entries)
+}
+
+/// Removes the activity journal and its rotated predecessor.
+pub fn clear_activity() -> Result<(), CoreError> {
+    let path = activity_path()?;
+    for candidate in [path.clone(), path.with_file_name(ACTIVITY_OLD_FILE)] {
+        match fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CoreError::Store(format!(
+                    "{}: {error}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Formats a Unix timestamp as local `HH:MM`.
+pub fn format_time_hm(unix_seconds: i64) -> String {
+    match jiff::Timestamp::from_second(unix_seconds) {
+        Ok(timestamp) => {
+            let zoned = timestamp.to_zoned(jiff::tz::TimeZone::system());
+            zoned.strftime("%H:%M").to_string()
+        }
+        Err(_) => "--:--".to_owned(),
+    }
+}
+
+/// Formats a Unix timestamp as local `YYYY-MM-DD HH:MM`.
+pub fn format_datetime(unix_seconds: i64) -> String {
+    match jiff::Timestamp::from_second(unix_seconds) {
+        Ok(timestamp) => {
+            let zoned = timestamp.to_zoned(jiff::tz::TimeZone::system());
+            zoned.strftime("%Y-%m-%d %H:%M").to_string()
+        }
+        Err(_) => "--".to_owned(),
+    }
+}
+
+/// Sleep helper used by tests and approval polling in other crates.
+pub const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(tool: &str, outcome: ActivityOutcome) -> ActivityEntry {
+        ActivityEntry {
+            timestamp: now_unix(),
+            client: "Claude Code".to_owned(),
+            client_version: "1.2.0".to_owned(),
+            tool: tool.to_owned(),
+            context: Some("prod".to_owned()),
+            namespace: Some("payments".to_owned()),
+            resource: Some("pods".to_owned()),
+            name: Some("api".to_owned()),
+            outcome,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn approval_request_round_trips_and_decision_is_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = now_unix();
+        let request = ApprovalRequest {
+            id: new_approval_id(),
+            created_at: now,
+            expires_at: now + 60,
+            client: "Cursor".to_owned(),
+            client_version: "0.4".to_owned(),
+            context: "prod".to_owned(),
+            namespace: Some("payments".to_owned()),
+            tool: "delete_resource".to_owned(),
+            resource: Some("pods".to_owned()),
+            name: Some("api".to_owned()),
+            action: ApprovalAction::Delete,
+            replicas: None,
+            command: None,
+            remote_port: None,
+            diff: None,
+        };
+        write_approval_request_in(dir.path(), &request).expect("write");
+        let pending = pending_approvals_in(dir.path(), now).expect("pending");
+        assert_eq!(pending, vec![request.clone()]);
+        write_approval_decision_in(dir.path(), &request.id, true).expect("decision");
+        let decision = read_approval_decision_in(dir.path(), &request.id)
+            .expect("read")
+            .expect("decision");
+        assert!(decision.approved);
+        // Once answered, the pending list hides it even before the server cleans up.
+        assert!(
+            pending_approvals_in(dir.path(), now)
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(request_path(dir.path(), &request.id).exists());
+        // A crashed server leaves the pair behind; prune after the expiry grace.
+        let later = request.expires_at + APPROVAL_PRUNE_GRACE_SECS + 1;
+        assert!(
+            pending_approvals_in(dir.path(), later)
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(!request_path(dir.path(), &request.id).exists());
+        assert!(!response_path(dir.path(), &request.id).exists());
+    }
+
+    #[test]
+    fn expired_approval_requests_are_hidden() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let request = ApprovalRequest {
+            id: "expired-1".to_owned(),
+            created_at: 100,
+            expires_at: 160,
+            client: "Cursor".to_owned(),
+            client_version: String::new(),
+            context: "prod".to_owned(),
+            namespace: None,
+            tool: "scale_resource".to_owned(),
+            resource: Some("deployments".to_owned()),
+            name: Some("api".to_owned()),
+            action: ApprovalAction::Modify,
+            replicas: None,
+            command: None,
+            remote_port: None,
+            diff: None,
+        };
+        write_approval_request_in(dir.path(), &request).expect("write");
+        assert!(
+            pending_approvals_in(dir.path(), 161)
+                .expect("pending")
+                .is_empty()
+        );
+        assert_eq!(
+            pending_approvals_in(dir.path(), 100)
+                .expect("pending")
+                .len(),
+            1
+        );
+        assert!(
+            pending_approvals_in(dir.path(), 5_000)
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(!request_path(dir.path(), "expired-1").exists());
+    }
+
+    #[test]
+    fn malformed_and_orphan_approval_files_are_pruned() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let malformed = dir.path().join("bad.request.json");
+        fs::write(&malformed, b"{not json").expect("write malformed");
+        let orphan = dir.path().join("orphan.response.json");
+        fs::write(&orphan, b"{}").expect("write orphan");
+        assert!(
+            pending_approvals_in(dir.path(), now_unix())
+                .expect("pending")
+                .is_empty()
+        );
+        assert!(!malformed.exists());
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn pending_approvals_propagate_directory_errors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("not-a-directory");
+        fs::write(&file, b"x").expect("write file");
+        assert!(pending_approvals_in(&file, 0).is_err());
+    }
+
+    #[test]
+    fn invalid_approval_ids_are_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut request = ApprovalRequest {
+            id: "../escape".to_owned(),
+            created_at: 0,
+            expires_at: 100,
+            client: "x".to_owned(),
+            client_version: String::new(),
+            context: "prod".to_owned(),
+            namespace: None,
+            tool: "t".to_owned(),
+            resource: None,
+            name: None,
+            action: ApprovalAction::Modify,
+            replicas: None,
+            command: None,
+            remote_port: None,
+            diff: None,
+        };
+        assert!(write_approval_request_in(dir.path(), &request).is_err());
+        request.id = "ok-1".to_owned();
+        assert!(write_approval_request_in(dir.path(), &request).is_ok());
+        assert!(write_approval_decision_in(dir.path(), "../escape", true).is_err());
+        assert!(write_approval_decision_in(dir.path(), "missing-1", true).is_err());
+        request.id = "ok-2".to_owned();
+        request.created_at = now_unix();
+        request.expires_at = request.created_at + 60;
+        assert!(write_approval_request_in(dir.path(), &request).is_ok());
+        assert!(write_approval_decision_in(dir.path(), "ok-2", false).is_ok());
+        // A second decision for the same id must not overwrite the first.
+        assert!(write_approval_decision_in(dir.path(), "ok-2", true).is_err());
+    }
+
+    #[test]
+    fn expired_approval_decisions_are_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let request = ApprovalRequest {
+            id: "old-1".to_owned(),
+            created_at: 1,
+            expires_at: 2,
+            client: "Cursor".to_owned(),
+            client_version: String::new(),
+            context: "prod".to_owned(),
+            namespace: None,
+            tool: "scale_resource".to_owned(),
+            resource: Some("deployments".to_owned()),
+            name: Some("api".to_owned()),
+            action: ApprovalAction::Modify,
+            replicas: None,
+            command: None,
+            remote_port: None,
+            diff: None,
+        };
+        write_approval_request_in(dir.path(), &request).expect("write");
+        assert!(write_approval_decision_in(dir.path(), "old-1", true).is_err());
+        assert!(!response_path(dir.path(), "old-1").exists());
+    }
+
+    #[test]
+    fn activity_journal_round_trips_and_limits_entries() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp-activity.jsonl");
+        for index in 0..5 {
+            let mut item = entry(&format!("tool-{index}"), ActivityOutcome::Allowed);
+            item.timestamp = index;
+            append_activity_in(&path, &item).expect("append");
+        }
+        let loaded = read_activity_in(&path, 3).expect("read");
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].tool, "tool-2");
+        assert_eq!(loaded[2].tool, "tool-4");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn malformed_activity_lines_are_skipped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp-activity.jsonl");
+        fs::write(
+            &path,
+            format!(
+                "not-json\n{}\n",
+                serde_json::to_string(&entry("list_resources", ActivityOutcome::Denied))
+                    .expect("json")
+            ),
+        )
+        .expect("write");
+        let loaded = read_activity_in(&path, 10).expect("read");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].outcome, ActivityOutcome::Denied);
+    }
+
+    #[test]
+    fn oversized_approval_request_is_not_written() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let request = ApprovalRequest {
+            id: "large-1".to_owned(),
+            created_at: now_unix(),
+            expires_at: now_unix() + 60,
+            client: "x".to_owned(),
+            client_version: String::new(),
+            context: "prod".to_owned(),
+            namespace: Some("payments".to_owned()),
+            tool: "apply_resource".to_owned(),
+            resource: Some("configmaps".to_owned()),
+            name: Some("big".to_owned()),
+            action: ApprovalAction::Modify,
+            replicas: None,
+            command: None,
+            remote_port: None,
+            diff: Some("x".repeat(MAX_APPROVAL_BYTES as usize)),
+        };
+        assert!(write_approval_request_in(dir.path(), &request).is_err());
+        assert!(!request_path(dir.path(), "large-1").exists());
+    }
+
+    #[test]
+    fn activity_rotation_happens_before_crossing_the_cap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mcp-activity.jsonl");
+        fs::write(&path, vec![b' '; MAX_ACTIVITY_BYTES as usize - 4]).expect("seed");
+        append_activity_in(&path, &entry("get_pod_logs", ActivityOutcome::Allowed))
+            .expect("append rotates first");
+        let old = dir.path().join(ACTIVITY_OLD_FILE);
+        assert_eq!(
+            fs::metadata(&old).expect("rotated file").len(),
+            MAX_ACTIVITY_BYTES - 4
+        );
+        assert!(fs::metadata(&path).expect("new file").len() < MAX_ACTIVITY_BYTES);
+        let loaded = read_activity_in(&path, 10).expect("read");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tool, "get_pod_logs");
+    }
+
+    #[test]
+    fn time_formatting_is_bounded_for_extreme_values() {
+        assert_eq!(format_time_hm(-999_999_999_999), "--:--");
+        assert_eq!(format_datetime(-999_999_999_999), "--");
+        assert_eq!(format_time_hm(now_unix()).len(), 5);
+    }
+}

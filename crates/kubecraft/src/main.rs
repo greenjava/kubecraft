@@ -27,7 +27,7 @@ Options:
   --help, -h             Show this help
 
 Subcommands:
-  mcp --stdio            Run the read-only Model Context Protocol server over stdio
+  mcp --stdio            Run the Model Context Protocol server over stdio
 ";
 
 struct Args {
@@ -84,7 +84,8 @@ fn parse_args() -> Result<Args, String> {
 const MCP_HELP: &str = "Usage: kubecraft mcp --stdio [--kubeconfig <file>]
 
 Runs the Kubecraft Model Context Protocol server over stdio. Contexts are denied
-by default; enable read-only access per context on the MCP page of Kubecraft.
+by default; configure per-context and per-namespace access (Disabled, Read-only,
+Modify or Full), profiles, safeguards and approvals on the MCP page of Kubecraft.
 Pass --kubeconfig with the same file used by the app when it was launched with a
 custom kubeconfig (otherwise $KUBECONFIG or ~/.kube/config is used).
 ";

@@ -11,6 +11,7 @@ pub mod favorites;
 pub mod helm;
 pub mod logs;
 pub mod mcp;
+pub mod mcp_runtime;
 pub mod metrics;
 pub mod pods;
 pub mod portforward;
@@ -26,6 +27,7 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use exec::exec_once;
+pub use kube::Client;
 pub use metrics::{
     MetricSample, MetricsSnapshot, NodeMetricSample, NodeResources, PodResources,
     fetch_metrics_snapshot, fetch_metrics_snapshot_from, fetch_pod_metrics, fetch_pod_metrics_from,

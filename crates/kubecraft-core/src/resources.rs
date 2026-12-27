@@ -817,6 +817,28 @@ pub async fn get_raw_resource(
         .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}")))
 }
 
+/// Fetches one resource as raw JSON, returning `None` when it does not exist.
+pub async fn get_raw_resource_opt(
+    client: Client,
+    def: ResourceDef,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<Option<Value>, CoreError> {
+    if def.namespaced && namespace.is_none() {
+        return Err(CoreError::Invalid(format!(
+            "a namespace is required to get a {}",
+            def.plural
+        )));
+    }
+    let api = raw_api(client, def, namespace)?;
+    match api.get_opt(name).await.map_err(CoreError::from_kube)? {
+        Some(object) => serde_json::to_value(object)
+            .map(Some)
+            .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}"))),
+        None => Ok(None),
+    }
+}
+
 fn raw_api(
     client: Client,
     def: ResourceDef,

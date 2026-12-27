@@ -11,7 +11,7 @@ feature can be tested and automated without a window.
 | `kubecraft` | egui/eframe application: window, theme, context browser, resource views, worker bridge. |
 | `kubecraft-l10n` | Fluent message catalogs and lookup. English in `locales/en` is the source language; French is in `locales/fr`. |
 | `kubecraft-ext` | Extension manifest types and validation, and the component-model WIT contract for extensions. |
-| `kubecraft-mcp` | Read-only Model Context Protocol server over stdio, gated by the shared MCP policy. |
+| `kubecraft-mcp` | Model Context Protocol server over stdio with per-namespace read/write access, approvals and an activity journal gated by the shared MCP policy. |
 
 ## UI layout
 
@@ -173,18 +173,33 @@ component-model contract.
 ## MCP server
 
 `kubecraft mcp --stdio` runs the `kubecraft-mcp` crate: an rmcp stdio server exposing
-read-only tools (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`,
-`list_pod_metrics`) backed by `kubecraft-core`. The app's MCP page edits
-`<config>/mcp.json` (per-context `disabled`/`read-only` and an optional namespace
-allowlist, applied explicitly from the page and saved off the UI thread), authored in
-`kubecraft-core::mcp`; the server re-reads it on every call so changes apply after a
-successful save without restarting clients, and the app reloads external file edits.
-Contexts are discovered from the main kubeconfig (`--kubeconfig` on the mcp subcommand, or
+read tools (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`,
+`list_pod_metrics`), namespaced write tools (`apply_resource`, `scale_resource`,
+`delete_resource`, `exec_pod`, `port_forward`, `stop_port_forward`) backed by
+`kubecraft-core`. The app's MCP page has Access, Activity and Clients tabs and edits
+`<config>/mcp.json` (enabled contexts, default and namespace rules at Disabled / Read-only
+/ Modify / Full levels, Observation/Debug profiles, logs and cluster-resource flags,
+approval, expiry, exec/port-forward safeguards and blocked client names), applied
+explicitly from the page and saved off the UI thread, authored in `kubecraft-core::mcp`.
+The server re-reads the policy on every call so changes apply after a successful save
+without restarting clients, and the app reloads external file edits. Contexts are
+discovered from the main kubeconfig (`--kubeconfig` on the mcp subcommand, or
 `$KUBECONFIG`/default) and the app's kubeconfig store, deduplicated main-first, and requests
 go through `kubecraft-core::session` on Tokio. Secret data/stringData values and the
-last-applied annotation are redacted by requested resource kind, namespace-scoped reads
-only issue requests for allowed namespaces, and responses are capped at 256 KiB (JSON
-results use a valid truncation envelope). See `docs/MCP.md`.
+last-applied annotation are always redacted; namespace-scoped requests enforce the most
+specific rule (exact, longest `prefix-*` wildcard ending in `-`, default), cluster-scoped
+resources are read-only and gated separately (namespace names remain enumerable, with
+name-only list/get projections when cluster reads are off), and responses are capped at
+256 KiB (JSON results use a valid truncation envelope). Secret data/stringData values and
+the last-applied annotation are always redacted, and Secret writes always require approval
+with key-level redacted change markers. Write approvals use owner-only request and response
+files under `<config>/mcp-approvals/` polled by the app worker with a 60-second server
+timeout that fails closed; expired, answered and malformed files are pruned, runtime store
+errors surface in the app, and post-approval checks re-verify policy, server binding,
+resource versions and exec/port-forward target UIDs before executing. The activity journal
+at `<config>/mcp-activity.jsonl` rotates at 2 MiB, and write expiry is enforced server-side
+from an absolute timestamp. Client names and versions come from MCP `clientInfo` so blocking
+is a local guardrail, not a security boundary. See `docs/MCP.md`.
 
 ## Non-goals
 
