@@ -129,8 +129,17 @@ fn text_format(style: AnsiStyle, default_fg: Color32, default_bg: Color32) -> Te
     {
         fg = indexed_color((index + 8) as u8);
     }
+    let on_dock = style.bg.is_none() && !style.inverse && default_bg.is_opaque();
     if style.dim {
-        fg = fg.gamma_multiply(0.7);
+        fg = if on_dock {
+            fg.lerp_to_gamma(default_bg, 0.3)
+        } else {
+            fg.gamma_multiply(0.7)
+        };
+    }
+    // Programs pick these colours for a dark terminal; keep them readable on a light dock too.
+    if on_dock && (style.fg.is_some() || style.dim) {
+        fg = crate::theme::readable_on(default_bg, fg, default_fg);
     }
     let mut bg = style.bg.unwrap_or(default_bg);
     if style.inverse {
@@ -325,5 +334,28 @@ mod tests {
         assert_eq!(job.text, "visible text");
         assert_eq!(job.sections.len(), 1);
         assert_eq!(job.sections[0].format.color, Color32::WHITE);
+    }
+
+    #[test]
+    fn log_colors_stay_readable_in_both_themes() {
+        for dark in [false, true] {
+            let p = crate::theme::Palette::of(dark);
+            for code in (30..=37).chain(90..=97).chain([39]) {
+                for weight in ["", "1;", "2;", "1;2;"] {
+                    let job = ansi_log_job(
+                        &format!("\u{1b}[{weight}{code}mtext"),
+                        p.text_accent,
+                        p.dock_info_bg,
+                    );
+                    let color = job.sections[0].format.color;
+                    assert!(color.is_opaque(), "SGR {weight}{code} is translucent");
+                    let ratio = crate::theme::contrast_ratio(color, p.dock_info_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "SGR {weight}{code} contrast {ratio:.2} (dark={dark})"
+                    );
+                }
+            }
+        }
     }
 }

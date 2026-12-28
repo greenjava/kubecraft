@@ -6,11 +6,9 @@
 
 use std::sync::Arc;
 
-use egui::{
-    Align2, Color32, FontFamily, FontId, Label, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2,
-};
+use egui::{Align2, Color32, Label, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 
-use crate::theme::Palette;
+use crate::theme::{Palette, text};
 
 const STALE_SAMPLE_SECS: f64 = 10.0;
 const MAX_SAMPLE_GAP_SECS: f64 = 15.0;
@@ -175,14 +173,30 @@ const fn rgb(hex: u32) -> Color32 {
 }
 
 pub fn chart_colors(p: &Palette) -> ChartColors {
-    let dark = p.main_bg.r() < 128;
+    let dark = p.is_dark();
     ChartColors {
         usage: p.color_info,
         requests: p.color_success,
-        limits: rgb(0x9c27b0),
+        limits: if dark { rgb(0xce93d8) } else { rgb(0x9c27b0) },
         allocatable: if dark { rgb(0x8ab4f8) } else { rgb(0x1f3a5f) },
-        capacity: if dark { rgb(0x9aa0a6) } else { rgb(0xb0b0b0) },
+        capacity: if dark { rgb(0x9aa0a6) } else { rgb(0x6b7278) },
     }
+}
+
+/// Draws a constant series. Each position in the chart has its own dash pattern, so lines can
+/// be told apart, and matched with the legend, without relying on colour.
+fn constant_line(painter: &egui::Painter, ends: [Pos2; 2], color: Color32, index: usize) {
+    let stroke = Stroke::new(2.0, color);
+    let (dash, gap) = match index % 4 {
+        1 => (7.0, 3.0),
+        2 => (2.0, 3.0),
+        3 => (12.0, 5.0),
+        _ => {
+            painter.line_segment(ends, stroke);
+            return;
+        }
+    };
+    painter.extend(egui::Shape::dashed_line(&ends, stroke, dash, gap));
 }
 
 /// Draws a CPU/memory/count time-series chart with grid lines and relative time labels.
@@ -201,8 +215,8 @@ pub fn time_series_chart(
     painter.rect_filled(rect, 3.0, p.main_bg);
 
     let plot = Rect::from_min_max(
-        pos2(rect.left() + 48.0, rect.top() + 8.0),
-        pos2(rect.right() - 8.0, rect.bottom() - 20.0),
+        pos2(rect.left() + 54.0, rect.top() + 10.0),
+        pos2(rect.right() - 16.0, rect.bottom() - 22.0),
     );
     if plot.width() <= 10.0 || plot.height() <= 10.0 {
         return;
@@ -242,26 +256,38 @@ pub fn time_series_chart(
             pos2(plot.left() - 6.0, y),
             Align2::RIGHT_CENTER,
             unit.axis(max * fraction as f64, max),
-            FontId::new(10.0, FontFamily::Proportional),
+            crate::widgets::font(text::SMALL),
             p.text_primary,
         );
     }
 
-    for tick in 0..=4 {
+    // From the newest label, which ends with the plot, to the oldest; a label that would touch
+    // the one after it is left out, as their length depends on the language.
+    let mut next_left = f32::INFINITY;
+    for tick in (0..=4).rev() {
         let fraction = tick as f32 / 4.0;
         let x = plot.left() + plot.width() * fraction;
         let offset = -range_secs * (1.0 - fraction as f64);
-        painter.text(
-            pos2(x, plot.bottom() + 10.0),
-            Align2::CENTER_CENTER,
+        let galley = painter.layout_no_wrap(
             relative_time_label(offset),
-            FontId::new(10.0, FontFamily::Proportional),
+            crate::widgets::font(text::SMALL),
             p.text_primary,
         );
+        let width = galley.size().x;
+        let left = if tick == 4 {
+            x - width
+        } else {
+            x - width * 0.5
+        };
+        if left + width + 4.0 > next_left {
+            continue;
+        }
+        next_left = left;
+        painter.galley(pos2(left, plot.bottom() + 4.0), galley, p.text_primary);
     }
 
     let clip = painter.with_clip_rect(plot);
-    for line in series {
+    for (index, line) in series.iter().enumerate() {
         match &line.data {
             ChartData::History(points) => {
                 for run in history_runs(points.as_slice(), start, now, MAX_SAMPLE_GAP_SECS) {
@@ -286,9 +312,11 @@ pub fn time_series_chart(
                 if value.is_finite() {
                     let y = plot.bottom()
                         - (plot.height() * (*value / max) as f32).clamp(0.0, plot.height());
-                    clip.line_segment(
+                    constant_line(
+                        &clip,
                         [pos2(plot.left(), y), pos2(plot.right(), y)],
-                        Stroke::new(1.5, line.color),
+                        line.color,
+                        index,
                     );
                 }
             }
@@ -306,7 +334,7 @@ pub fn time_series_chart(
             plot.center(),
             Align2::CENTER_CENTER,
             kubecraft_l10n::text("graph-no-data"),
-            FontId::new(11.0, FontFamily::Proportional),
+            crate::widgets::font(text::SMALL),
             p.text_primary,
         );
     }
@@ -321,7 +349,7 @@ pub fn chart_legend(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
-        for line in series {
+        for (index, line) in series.iter().enumerate() {
             let value = line
                 .current(now)
                 .map_or_else(|| "—".to_owned(), |value| unit.format(value));
@@ -329,20 +357,29 @@ pub fn chart_legend(
                 "graph-legend-value",
                 &[("label", line.label.clone()), ("value", value)],
             );
-            let font = FontId::new(12.0, FontFamily::Proportional);
+            let font = crate::widgets::font(text::SMALL);
             let text_width = ui
                 .painter()
                 .layout_no_wrap(text.clone(), font, p.text_primary)
                 .size()
                 .x;
             ui.allocate_ui_with_layout(
-                vec2(text_width + 22.0, 18.0),
+                vec2(text_width + 36.0, 18.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    let (swatch, _) = ui.allocate_exact_size(vec2(10.0, 3.0), Sense::hover());
-                    ui.painter().rect_filled(swatch, 1.0, line.color);
+                    let (swatch, _) = ui.allocate_exact_size(vec2(24.0, 3.0), Sense::hover());
+                    let ends = [swatch.left_center(), swatch.right_center()];
+                    match &line.data {
+                        ChartData::History(_) => {
+                            ui.painter()
+                                .line_segment(ends, Stroke::new(2.0, line.color));
+                        }
+                        ChartData::Constant(_) => {
+                            constant_line(ui.painter(), ends, line.color, index);
+                        }
+                    }
                     ui.add(
-                        Label::new(RichText::new(text).size(12.0).color(p.text_primary))
+                        Label::new(RichText::new(text).size(text::SMALL).color(p.text_primary))
                             .selectable(false),
                     );
                 },
@@ -382,7 +419,7 @@ pub fn donut_chart(
         center,
         Align2::CENTER_CENTER,
         center_label,
-        FontId::new(13.0, FontFamily::Proportional),
+        crate::widgets::font(text::DENSE),
         p.text_accent,
     );
 }
@@ -429,7 +466,7 @@ pub fn legend_row(ui: &mut egui::Ui, p: &Palette, color: Color32, label: &str, v
             "graph-legend-value",
             &[("label", label.to_owned()), ("value", value.to_owned())],
         );
-        ui.add(Label::new(RichText::new(text).size(11.0).color(p.text_primary)).wrap());
+        ui.add(Label::new(RichText::new(text).size(text::SMALL).color(p.text_primary)).wrap());
     });
 }
 
@@ -564,5 +601,26 @@ mod tests {
         assert_eq!(runs[0], vec![(0.0, 1.0)]);
         assert_eq!(runs[1], vec![(10.0, 3.0), (15.0, 4.0)]);
         assert_eq!(runs[2], vec![(40.0, 5.0), (45.0, 6.0)]);
+    }
+
+    #[test]
+    fn series_colours_stand_out_from_the_chart_surfaces() {
+        use crate::theme::contrast_ratio;
+        for dark in [false, true] {
+            let p = Palette::of(dark);
+            let colors = chart_colors(&p);
+            for (name, color) in [
+                ("usage", colors.usage),
+                ("requests", colors.requests),
+                ("limits", colors.limits),
+                ("allocatable", colors.allocatable),
+                ("capacity", colors.capacity),
+            ] {
+                for surface in [p.main_bg, p.content_bg] {
+                    let ratio = contrast_ratio(color, surface);
+                    assert!(ratio >= 3.0, "{name} contrast {ratio:.2} (dark={dark})");
+                }
+            }
+        }
     }
 }

@@ -17,11 +17,14 @@ feature can be tested and automated without a window.
 
 The window mirrors the Freelens layout and palette: top navigation bar, cluster sidebar
 with context header and category tree, main resource area, right details drawer, bottom
-dock and teal status bar. Icons come from Phosphor; colours come from `theme::Palette`,
-which carries the Freelens dark and light theme tokens. The light theme darkens the
-primary teal to `#00807b` for readable text and icon contrast; the dark theme keeps the
-Freelens `#00a7a0` primary, where white text measures about 2.99:1 and is recorded as an
-explicit sub-AA brand-parity exception in the palette contrast tests.
+dock and teal status bar. Colours, type sizes and radii come from `theme`; controls come
+from the shared components in `widgets`. [DESIGN.md](DESIGN.md) describes both, with the
+rules for contrast, emoji, icons and keyboard focus. The palette derives from the Freelens
+dark and light themes. The Freelens teal stays as the accent, and a darker
+`primary_fill` carries white text, so every text pair reaches 4.5:1 in both themes.
+
+The `accesskit` feature of eframe exposes the interface to screen readers (AT-SPI on
+Linux, UI Automation on Windows, NSAccessibility on macOS).
 
 Preferences persist in `preferences.json` in the user configuration directory and open
 from the top-bar gear in a tabbed Settings dialog (Application, Appearance, Kubernetes,
