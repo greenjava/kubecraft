@@ -1,1 +1,0 @@
-- Add an optional integrated title bar in Settings that folds window dragging and minimize, maximize and close controls into the top bar to save vertical space; the choice is saved across launches.
