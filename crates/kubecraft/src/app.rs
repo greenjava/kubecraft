@@ -11978,6 +11978,9 @@ fn cluster_header(ui: &mut egui::Ui, p: &Palette, name: &str) -> (egui::Response
         widgets::font(text::BODY),
         p.text_primary,
     );
+    widgets::focus_ring(ui, p, &response, rect);
+    let label = text_with_args("cluster-switcher", &[("name", name.to_owned())]);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &label));
     (response.on_hover_cursor(CursorIcon::PointingHand), rect)
 }
 
@@ -13041,6 +13044,10 @@ fn port_forwards_table(
                             .interact(address_cell, address_id, Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand);
                         widgets::cell(ui, rect, address_cell, &address, p.text_accent);
+                        widgets::focus_ring(ui, p, &address_response, address_cell);
+                        address_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, &address)
+                        });
                         if address_response.clicked() {
                             ui.ctx()
                                 .open_url(egui::OpenUrl::new_tab(format!("{scheme}://{address}")));
@@ -15404,5 +15411,40 @@ mod tests {
         let submitted = BTreeMap::from([("a".to_owned(), policy(3))]);
         assert!(!drafts_changed(&map(1, 5), &map(1, 2), &submitted));
         assert!(drafts_changed(&map(4, 2), &map(1, 2), &submitted));
+    }
+
+    #[test]
+    fn cluster_switcher_has_a_name_and_shows_keyboard_focus() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let p = Palette::of(true);
+        let mut names = Vec::new();
+        let mut ring_visible = Vec::new();
+        for _ in 0..3 {
+            let mut id = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                id = Some(cluster_header(ui, &p, "demo-staging").0.id);
+            });
+            output.textures_delta.clear();
+            ring_visible.push(output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.stroke.color == p.focus_ring)
+            }));
+            if let Some(update) = output.platform_output.accesskit_update {
+                names.extend(
+                    update
+                        .nodes
+                        .iter()
+                        .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+                        .filter_map(|(_, node)| node.label().map(str::to_owned)),
+                );
+            }
+            ctx.memory_mut(|memory| memory.request_focus(id.expect("header drawn")));
+        }
+        assert!(!ring_visible[0], "no focus ring before focus");
+        assert!(ring_visible[2], "focus ring once focused");
+        assert!(
+            names.iter().any(|name| name.contains("demo-staging")),
+            "the switcher is missing from {names:?}"
+        );
     }
 }

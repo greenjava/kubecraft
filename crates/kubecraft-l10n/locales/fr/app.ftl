@@ -75,6 +75,7 @@ welcome-body = Pour commencer, Kubecraft a détecté les clusters dans votre fic
 welcome-kubeconfig-error = Impossible de lire le kubeconfig
 welcome-no-contexts = Aucun contexte trouvé dans le kubeconfig.
 refresh-contexts = Actualiser les contextes
+cluster-switcher = Changer de cluster, actuel : { $name }
 cluster-menu-refresh = Actualiser le kubeconfig
 cluster-menu-contexts = Contextes
 cluster-menu-add = Ajouter un cluster depuis kubeconfig
