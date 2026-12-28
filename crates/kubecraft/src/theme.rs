@@ -6,6 +6,31 @@
 
 use egui::{Color32, Context, FontFamily, FontId, Stroke, TextStyle, Visuals};
 
+/// The type scale, in points. Use these instead of literal sizes so every screen shares
+/// the same steps; nothing is smaller than [`text::SMALL`].
+pub mod text {
+    /// Captions, help texts, subtitles, chart labels and the status bar.
+    pub const SMALL: f32 = 12.0;
+    /// Dense rows: tables, tabs, detail grids and the dock.
+    pub const DENSE: f32 = 13.0;
+    /// Default text, buttons and navigation rows.
+    pub const BODY: f32 = 14.0;
+    /// Section headings and dialog titles.
+    pub const HEADING: f32 = 16.0;
+    /// Page titles.
+    pub const TITLE: f32 = 20.0;
+    /// Headline figures and the welcome title.
+    pub const DISPLAY: f32 = 28.0;
+}
+
+/// Corner radii. Full-width rows and window chrome stay square.
+pub mod radius {
+    /// Buttons, fields, tabs and highlighted rows.
+    pub const CONTROL: u8 = 5;
+    /// Cards, panels, menus and dialogs.
+    pub const CARD: u8 = 8;
+}
+
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
         ((hex >> 16) & 0xff) as u8,
@@ -17,7 +42,12 @@ const fn rgb(hex: u32) -> Color32 {
 /// The palette used across the application for one appearance.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    /// Brand accent for icons, markers and outlines. Do not put text on it.
     pub primary: Color32,
+    /// Brand surface that carries `text_on_primary`.
+    pub primary_fill: Color32,
+    /// Surface of the controls that grant write access; carries white text.
+    pub warning_fill: Color32,
     pub slider_track: Color32,
     pub main_bg: Color32,
     pub content_bg: Color32,
@@ -31,8 +61,13 @@ pub struct Palette {
     pub text_secondary: Color32,
     pub text_accent: Color32,
     pub text_on_primary: Color32,
+    /// Glyphs of controls that cannot be used right now.
+    pub text_disabled: Color32,
+    /// Outline of the control that has the keyboard focus.
+    pub focus_ring: Color32,
     pub border: Color32,
     pub table_stripe: Color32,
+    pub table_hover: Color32,
     pub table_selected: Color32,
     pub table_header_bg: Color32,
     pub table_header_color: Color32,
@@ -47,7 +82,6 @@ pub struct Palette {
     pub color_info: Color32,
     pub color_error: Color32,
     pub color_error_bg: Color32,
-    pub color_soft_error: Color32,
     pub color_warning: Color32,
     pub cluster_menu_bg: Color32,
 }
@@ -57,6 +91,8 @@ impl Palette {
         if dark {
             Self {
                 primary: rgb(0x00a7a0),
+                primary_fill: rgb(0x007b76),
+                warning_fill: rgb(0x8f5600),
                 slider_track: rgb(0x6f7a82),
                 main_bg: rgb(0x1e2124),
                 content_bg: rgb(0x262b2f),
@@ -66,13 +102,16 @@ impl Palette {
                 sidebar_logo_bg: rgb(0x414448),
                 sidebar_item_hover: rgb(0x3a3e44),
                 sidebar_active_text: rgb(0xffffff),
-                text_primary: rgb(0xa6acb2),
-                text_secondary: rgb(0xa0a0a0),
+                text_primary: rgb(0xc0c5ca),
+                text_secondary: rgb(0xa9afb5),
                 text_accent: rgb(0xffffff),
                 text_on_primary: rgb(0xffffff),
+                text_disabled: rgb(0x8f969c),
+                focus_ring: rgb(0xffffff),
                 border: rgb(0x4c5053),
-                table_stripe: rgb(0x2a2d33),
-                table_selected: rgb(0x383c42),
+                table_stripe: rgb(0x2a2f34),
+                table_hover: rgb(0x383c42),
+                table_selected: rgb(0x1a4443),
                 table_header_bg: rgb(0x262b2f),
                 table_header_color: rgb(0xffffff),
                 dock_head_bg: rgb(0x2e3136),
@@ -86,13 +125,14 @@ impl Palette {
                 color_info: rgb(0x3fc7c0),
                 color_error: rgb(0xff8a8a),
                 color_error_bg: rgb(0xce3933),
-                color_soft_error: rgb(0xff9e9e),
                 color_warning: rgb(0xff9800),
                 cluster_menu_bg: rgb(0x252729),
             }
         } else {
             Self {
                 primary: rgb(0x00807b),
+                primary_fill: rgb(0x00807b),
+                warning_fill: rgb(0x8f5600),
                 slider_track: rgb(0x8a949b),
                 main_bg: rgb(0xf1f1f1),
                 content_bg: rgb(0xffffff),
@@ -100,17 +140,20 @@ impl Palette {
                 layout_tabs_bg: rgb(0xf8f8f8),
                 sidebar_bg: rgb(0xe8e8e8),
                 sidebar_logo_bg: rgb(0xf1f1f1),
-                sidebar_item_hover: rgb(0xf0f2f5),
+                sidebar_item_hover: rgb(0xf6f8f9),
                 sidebar_active_text: rgb(0xffffff),
-                text_primary: rgb(0x555555),
-                text_secondary: rgb(0x51575d),
+                text_primary: rgb(0x444b52),
+                text_secondary: rgb(0x565e66),
                 text_accent: rgb(0x222222),
                 text_on_primary: rgb(0xffffff),
+                text_disabled: rgb(0x7a8288),
+                focus_ring: rgb(0x222222),
                 border: rgb(0xc9cfd3),
                 table_stripe: rgb(0xf8f8f8),
-                table_selected: rgb(0xf4f5f5),
+                table_hover: rgb(0xeef1f3),
+                table_selected: rgb(0xd9eeec),
                 table_header_bg: rgb(0xf1f1f1),
-                table_header_color: rgb(0x555555),
+                table_header_color: rgb(0x444b52),
                 dock_head_bg: rgb(0xe8e8e8),
                 dock_info_bg: rgb(0xf3f3f3),
                 input_bg: rgb(0xffffff),
@@ -122,7 +165,6 @@ impl Palette {
                 color_info: rgb(0x266594),
                 color_error: rgb(0xba3333),
                 color_error_bg: rgb(0xba3333),
-                color_soft_error: rgb(0xb83232),
                 color_warning: rgb(0x9c5700),
                 cluster_menu_bg: rgb(0xf4f4f4),
             }
@@ -139,6 +181,11 @@ impl Palette {
             _ => self.text_primary,
         }
     }
+
+    /// Whether this is the dark appearance.
+    pub fn is_dark(&self) -> bool {
+        self.main_bg.r() < 128
+    }
 }
 
 /// Applies the Freelens-like palettes and typography to an egui context.
@@ -153,8 +200,13 @@ pub fn apply(ctx: &Context, dark: bool) {
     visuals.window_fill = palette.content_bg;
     visuals.faint_bg_color = palette.table_stripe;
     visuals.extreme_bg_color = palette.input_bg;
-    visuals.selection.bg_fill = palette.primary;
+    visuals.selection.bg_fill = palette.primary_fill;
     visuals.selection.stroke.color = palette.text_on_primary;
+    // egui otherwise fades placeholders and weak labels below a readable contrast.
+    visuals.weak_text_color = Some(palette.text_secondary);
+    visuals.window_corner_radius = radius::CARD.into();
+    visuals.menu_corner_radius = radius::CARD.into();
+    visuals.window_stroke = Stroke::new(1.0, palette.border);
     visuals.hyperlink_color = palette.color_info;
     visuals.widgets.noninteractive.bg_fill = palette.content_bg;
     visuals.widgets.noninteractive.weak_bg_fill = palette.content_bg;
@@ -167,35 +219,71 @@ pub fn apply(ctx: &Context, dark: bool) {
     visuals.widgets.hovered.weak_bg_fill = palette.sidebar_logo_bg;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text_accent);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.button_hover_border);
-    visuals.widgets.active.bg_fill = palette.primary;
-    visuals.widgets.active.weak_bg_fill = palette.primary;
+    visuals.widgets.active.bg_fill = palette.primary_fill;
+    visuals.widgets.active.weak_bg_fill = palette.primary_fill;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.text_on_primary);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(2.0, palette.focus_ring);
     visuals.widgets.open.bg_fill = palette.content_bg;
     visuals.widgets.open.weak_bg_fill = palette.content_bg;
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.text_accent);
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.button_border);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = radius::CONTROL.into();
+    }
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.interact_size.y = 28.0;
-        let body = FontId::new(14.0, FontFamily::Proportional);
+        let body = FontId::new(text::BODY, FontFamily::Proportional);
         style.text_styles.insert(TextStyle::Body, body.clone());
         style.text_styles.insert(TextStyle::Button, body.clone());
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::new(text::SMALL, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Heading,
-            FontId::new(20.0, FontFamily::Proportional),
+            FontId::new(text::TITLE, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
+            FontId::new(text::DENSE, FontFamily::Monospace),
         );
     });
+}
+
+fn relative_luminance(color: Color32) -> f64 {
+    fn linear(value: u8) -> f64 {
+        let channel = f64::from(value) / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+/// WCAG contrast ratio of two opaque colours, from 1 to 21.
+pub fn contrast_ratio(first: Color32, second: Color32) -> f64 {
+    let first = relative_luminance(first);
+    let second = relative_luminance(second);
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+/// Moves `color` towards `ink` just enough to be readable as text on `surface`.
+pub fn readable_on(surface: Color32, color: Color32, ink: Color32) -> Color32 {
+    (0..=10)
+        .map(|step| color.lerp_to_gamma(ink, step as f32 / 10.0))
+        .find(|candidate| contrast_ratio(*candidate, surface) >= 4.5)
+        .unwrap_or(ink)
 }
 
 const AVATAR_COLORS: [u32; 8] = [
@@ -216,28 +304,6 @@ mod tests {
 
     const MIN_TEXT_CONTRAST: f64 = 4.5;
     const MIN_NON_TEXT_CONTRAST: f64 = 3.0;
-    // The dark theme keeps the Freelens brand primary teal for parity; its
-    // white-on-primary ratio (~2.985:1) is tracked in a tight band.
-    const BRAND_PRIMARY_MIN_CONTRAST: f64 = 2.95;
-    const BRAND_PRIMARY_MAX_CONTRAST: f64 = 3.0;
-
-    fn relative_luminance(color: Color32) -> f64 {
-        fn linear(value: u8) -> f64 {
-            let channel = f64::from(value) / 255.0;
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-    }
-
-    fn contrast_ratio(first: Color32, second: Color32) -> f64 {
-        let first = relative_luminance(first);
-        let second = relative_luminance(second);
-        (first.max(second) + 0.05) / (first.min(second) + 0.05)
-    }
 
     #[test]
     fn widget_states_meet_contrast_targets_in_both_themes() {
@@ -259,26 +325,13 @@ mod tests {
                 ] {
                     let ratio = contrast_ratio(fill, widget.fg_stroke.color);
                     if state == "active" {
-                        assert_eq!(fill, p.primary);
+                        assert_eq!(fill, p.primary_fill);
                         assert_eq!(widget.fg_stroke.color, p.text_on_primary);
-                        if dark {
-                            assert!(
-                                (BRAND_PRIMARY_MIN_CONTRAST..=BRAND_PRIMARY_MAX_CONTRAST)
-                                    .contains(&ratio),
-                                "active.{surface} brand contrast {ratio:.3} drifted out of range"
-                            );
-                        } else {
-                            assert!(
-                                ratio >= MIN_TEXT_CONTRAST,
-                                "active.{surface} contrast {ratio:.2} is too low"
-                            );
-                        }
-                    } else {
-                        assert!(
-                            ratio >= MIN_TEXT_CONTRAST,
-                            "{state}.{surface} contrast {ratio:.2} is too low (dark={dark})"
-                        );
                     }
+                    assert!(
+                        ratio >= MIN_TEXT_CONTRAST,
+                        "{state}.{surface} contrast {ratio:.2} is too low (dark={dark})"
+                    );
                 }
             }
         }
@@ -397,6 +450,7 @@ mod tests {
                 ("sidebar_bg", p.sidebar_bg),
                 ("sidebar_item_hover", p.sidebar_item_hover),
                 ("table_stripe", p.table_stripe),
+                ("table_hover", p.table_hover),
                 ("table_selected", p.table_selected),
                 ("table_header_bg", p.table_header_bg),
                 ("dock_head_bg", p.dock_head_bg),
@@ -411,11 +465,23 @@ mod tests {
                     "primary icon on {surface_name} contrast {icon_ratio:.2} is too low \
                      (dark={dark})"
                 );
+                for (name, color) in [
+                    ("text_disabled", p.text_disabled),
+                    ("focus_ring", p.focus_ring),
+                ] {
+                    let ratio = contrast_ratio(color, *surface);
+                    assert!(
+                        ratio >= MIN_NON_TEXT_CONTRAST,
+                        "{name} on {surface_name} contrast {ratio:.2} is too low (dark={dark})"
+                    );
+                }
                 for (text_name, text) in [
+                    ("text_accent", p.text_accent),
+                    ("text_primary", p.text_primary),
+                    ("text_secondary", p.text_secondary),
                     ("color_success", p.color_success),
                     ("color_info", p.color_info),
                     ("color_error", p.color_error),
-                    ("color_soft_error", p.color_soft_error),
                     ("color_warning", p.color_warning),
                 ] {
                     assert_pair(surface_name, *surface, text_name, text);
@@ -425,19 +491,8 @@ mod tests {
                 ("text_on_primary", p.text_on_primary),
                 ("sidebar_active_text", p.sidebar_active_text),
             ] {
-                let brand_ratio = contrast_ratio(p.primary, text);
-                if dark {
-                    assert!(
-                        (BRAND_PRIMARY_MIN_CONTRAST..=BRAND_PRIMARY_MAX_CONTRAST)
-                            .contains(&brand_ratio),
-                        "primary/{text_name} contrast {brand_ratio:.3} drifted out of range"
-                    );
-                } else {
-                    assert!(
-                        brand_ratio >= MIN_TEXT_CONTRAST,
-                        "primary/{text_name} contrast {brand_ratio:.2} is too low"
-                    );
-                }
+                assert_pair("primary_fill", p.primary_fill, text_name, text);
+                assert_pair("warning_fill", p.warning_fill, text_name, text);
             }
             let track_ratio = contrast_ratio(p.slider_track, p.content_bg);
             assert!(

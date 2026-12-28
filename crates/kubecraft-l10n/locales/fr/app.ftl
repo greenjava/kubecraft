@@ -170,3 +170,6 @@ extensions-no-view = Sélectionnez une commande pour exécuter sa vue.
 extensions-render-error = Impossible d'afficher la vue de l'extension
 extensions-loading = Exécution de l'extension…
 extensions-logs = Journaux de l'extension
+favorite-add = Ajouter { $name } aux favoris
+favorite-remove = Retirer { $name } des favoris
+logs-hint = Sélectionnez un pod puis choisissez Journaux pour lire sa sortie.

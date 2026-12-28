@@ -17,8 +17,8 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor,
 
 use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
-    ResizeDirection, RichText, Sense, Stroke, pos2, vec2,
+    Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, Pos2, Rect, ResizeDirection,
+    RichText, Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use kubecraft_core::mcp::{
@@ -45,7 +45,8 @@ use crate::charts::{
     legend_row, time_series_chart,
 };
 use crate::nav::{NavSection, Page, section_for_page, sections};
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, radius, text};
+use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
 
 fn t(key: &str) -> String {
     kubecraft_l10n::text(key)
@@ -178,60 +179,67 @@ fn code_editor_ui(
         ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing;
     let max_height = (line_height * rows as f32 + 28.0).max(120.0);
     let mut response = None;
-    egui::ScrollArea::vertical()
-        .id_salt(id_salt)
-        .max_height(max_height)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                let mut gutter = None;
-                if show_line_numbers {
-                    let line_count = text.matches('\n').count().saturating_add(1);
-                    let digits = line_count.to_string().len() as f32;
-                    let glyph_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')).max(1.0);
-                    let gutter_width = glyph_width * digits + 12.0;
-                    let (rect, _) = ui.allocate_exact_size(vec2(gutter_width, 1.0), Sense::hover());
-                    gutter = Some((rect.left(), gutter_width));
-                    ui.add_space(4.0);
-                }
-                let mut edit = egui::TextEdit::multiline(text)
-                    .font(font.clone())
-                    .lock_focus(true)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(rows);
-                if let Some(hint) = hint {
-                    edit = edit.hint_text(hint);
-                }
-                let output = edit.show(ui);
-                if let Some((gutter_left, gutter_width)) = gutter {
-                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let clip = ui.clip_rect();
-                    let mut starts_line = true;
-                    let mut line_number = 1usize;
-                    for placed in &output.galley.rows {
-                        let row_top = output.galley_pos.y + placed.pos.y;
-                        let row_bottom = row_top + placed.row.size.y;
-                        if starts_line {
-                            if row_bottom >= clip.top() && row_top <= clip.bottom() {
-                                let galley = ui.fonts_mut(|fonts| {
-                                    fonts.layout_no_wrap(
-                                        line_number.to_string(),
-                                        font.clone(),
-                                        p.text_secondary,
-                                    )
-                                });
-                                let x = gutter_left + gutter_width - 4.0 - galley.size().x;
-                                painter.galley(pos2(x, row_top), galley, p.text_secondary);
-                            }
-                            line_number += 1;
-                        }
-                        starts_line = placed.ends_with_newline;
+    let field = widgets::field_frame(p).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .max_height(max_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let mut gutter = None;
+                    if show_line_numbers {
+                        let line_count = text.matches('\n').count().saturating_add(1);
+                        let digits = line_count.to_string().len() as f32;
+                        let glyph_width =
+                            ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')).max(1.0);
+                        let gutter_width = glyph_width * digits + 12.0;
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(gutter_width, 1.0), Sense::hover());
+                        gutter = Some((rect.left(), gutter_width));
+                        ui.add_space(4.0);
                     }
-                }
-                response = Some(output.response.response);
+                    let mut edit = egui::TextEdit::multiline(text)
+                        .font(font.clone())
+                        .frame(Frame::NONE)
+                        .lock_focus(true)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(rows);
+                    if let Some(hint) = hint {
+                        edit = edit.hint_text(hint);
+                    }
+                    let output = edit.show(ui);
+                    if let Some((gutter_left, gutter_width)) = gutter {
+                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                        let clip = ui.clip_rect();
+                        let mut starts_line = true;
+                        let mut line_number = 1usize;
+                        for placed in &output.galley.rows {
+                            let row_top = output.galley_pos.y + placed.pos.y;
+                            let row_bottom = row_top + placed.row.size.y;
+                            if starts_line {
+                                if row_bottom >= clip.top() && row_top <= clip.bottom() {
+                                    let galley = ui.fonts_mut(|fonts| {
+                                        fonts.layout_no_wrap(
+                                            line_number.to_string(),
+                                            font.clone(),
+                                            p.text_secondary,
+                                        )
+                                    });
+                                    let x = gutter_left + gutter_width - 4.0 - galley.size().x;
+                                    painter.galley(pos2(x, row_top), galley, p.text_secondary);
+                                }
+                                line_number += 1;
+                            }
+                            starts_line = placed.ends_with_newline;
+                        }
+                    }
+                    response = Some(output.response.response);
+                });
             });
-        });
-    response.unwrap_or_else(|| ui.label(""))
+    });
+    let response = response.unwrap_or_else(|| ui.label(""));
+    widgets::focus_ring(ui, p, &response, field.response.rect);
+    response
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +270,17 @@ impl SettingsSection {
             Self::Editor => "settings-section-editor",
             Self::Terminal => "settings-section-terminal",
             Self::Extensions => "settings-section-extensions",
+        }
+    }
+
+    fn emoji(self) -> &'static str {
+        match self {
+            Self::Application => emoji::APPLICATION,
+            Self::Appearance => emoji::APPEARANCE,
+            Self::Kubernetes => emoji::KUBERNETES,
+            Self::Editor => emoji::EDIT,
+            Self::Terminal => emoji::TERMINAL,
+            Self::Extensions => crate::nav::emoji("nav-extensions"),
         }
     }
 }
@@ -306,62 +325,23 @@ impl SettingsFlags {
     }
 }
 
-fn settings_header(ui: &mut egui::Ui, p: &Palette, key: &str) {
-    ui.label(
-        RichText::new(t(key))
-            .size(20.0)
-            .strong()
-            .color(p.text_accent),
-    );
+fn settings_header(ui: &mut egui::Ui, p: &Palette, section: SettingsSection) {
+    widgets::page_title(ui, p, section.emoji(), &t(section.label_key()));
     ui.add_space(8.0);
 }
 
 fn settings_field_label(ui: &mut egui::Ui, p: &Palette, key: &str) {
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(t(key))
-            .size(11.5)
-            .strong()
-            .color(p.text_accent),
-    );
+    ui.label(RichText::new(t(key)).color(p.text_accent));
 }
 
 fn settings_help(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(p.text_secondary));
+    widgets::note(ui, p, text);
 }
 
 fn settings_rule(ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.separator();
-}
-
-fn settings_tab(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    let bg = if active {
-        p.primary
-    } else if response.hovered() {
-        p.sidebar_item_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg.a() > 0 {
-        ui.painter().rect_filled(rect, 0.0, bg);
-    }
-    let color = if active {
-        p.sidebar_active_text
-    } else if response.hovered() {
-        p.text_accent
-    } else {
-        p.text_primary
-    };
-    ui.painter().text(
-        pos2(rect.left() + 12.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(13.5, FontFamily::Proportional),
-        color,
-    );
-    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +360,7 @@ fn settings_slider(
         .scope(|ui| {
             ui.spacing_mut().slider_width = slider_width;
             let visuals = ui.visuals_mut();
+            visuals.selection.bg_fill = p.primary;
             visuals.widgets.inactive.bg_fill = p.slider_track;
             visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, p.text_accent);
             visuals.slider_trailing_fill = true;
@@ -418,7 +399,7 @@ fn settings_application_ui(
     flags: &mut SettingsFlags,
 ) -> bool {
     let mut language_edited = false;
-    settings_header(ui, p, "settings-section-application");
+    settings_header(ui, p, SettingsSection::Application);
     settings_field_label(ui, p, "settings-language-label");
     let mut shown_language = language_override
         .map(str::to_owned)
@@ -447,11 +428,7 @@ fn settings_application_ui(
         settings_help(ui, p, &t("settings-language-override"));
     }
     settings_rule(ui);
-    ui.label(
-        RichText::new(t("settings-window-section"))
-            .strong()
-            .color(p.text_accent),
-    );
+    widgets::section_title(ui, p, emoji::WINDOW, &t("settings-window-section"));
     if titlebar_supported {
         flags.control(&ui.checkbox(
             &mut draft.integrated_titlebar,
@@ -462,10 +439,11 @@ fn settings_application_ui(
         settings_help(ui, p, &t("settings-integrated-titlebar-unavailable"));
     }
     settings_rule(ui);
-    ui.label(
-        RichText::new(t("settings-startup-section"))
-            .strong()
-            .color(p.text_accent),
+    widgets::section_title(
+        ui,
+        p,
+        crate::nav::emoji("nav-deployments"),
+        &t("settings-startup-section"),
     );
     flags.control(&ui.checkbox(&mut draft.start_maximized, t("settings-start-maximized")));
     settings_help(ui, p, &t("settings-start-maximized-help"));
@@ -489,17 +467,24 @@ fn settings_appearance_ui(
     flags: &mut SettingsFlags,
 ) -> bool {
     let mut theme_edited = false;
-    settings_header(ui, p, "settings-section-appearance");
+    settings_header(ui, p, SettingsSection::Appearance);
     settings_field_label(ui, p, "settings-theme-label");
     let mut shown_theme = theme_override.unwrap_or(draft.theme);
     ui.horizontal(|ui| {
-        for (mode, key) in [
-            (ThemeMode::System, "settings-theme-system"),
-            (ThemeMode::Dark, "settings-theme-dark"),
-            (ThemeMode::Light, "settings-theme-light"),
+        for (mode, mark, key) in [
+            (
+                ThemeMode::System,
+                emoji::THEME_SYSTEM,
+                "settings-theme-system",
+            ),
+            (ThemeMode::Dark, emoji::THEME_DARK, "settings-theme-dark"),
+            (ThemeMode::Light, emoji::THEME_LIGHT, "settings-theme-light"),
         ] {
-            let response = ui.selectable_value(&mut shown_theme, mode, t(key));
-            if response.changed() || (response.clicked() && theme_override.is_some()) {
+            let active = shown_theme == mode;
+            if widgets::segment(ui, p, mark, &t(key), active)
+                && (!active || theme_override.is_some())
+            {
+                shown_theme = mode;
                 draft.theme = shown_theme;
                 flags.changed(true);
                 theme_edited = true;
@@ -527,7 +512,12 @@ fn settings_appearance_ui(
         if ui
             .add_enabled(
                 draft.zoom_percent != kubecraft_core::preferences::DEFAULT_ZOOM_PERCENT,
-                egui::Button::new(t("settings-zoom-reset")),
+                widgets::button(
+                    p,
+                    ButtonKind::Default,
+                    emoji::UNDO,
+                    &t("settings-zoom-reset"),
+                ),
             )
             .clicked()
         {
@@ -546,13 +536,14 @@ fn settings_kubernetes_ui(
     draft: &mut Preferences,
     flags: &mut SettingsFlags,
 ) {
-    settings_header(ui, p, "settings-section-kubernetes");
+    settings_header(ui, p, SettingsSection::Kubernetes);
     settings_help(ui, p, &t("settings-kubernetes-note"));
     settings_rule(ui);
-    ui.label(
-        RichText::new(t("settings-helm-section"))
-            .strong()
-            .color(p.text_accent),
+    widgets::section_title(
+        ui,
+        p,
+        crate::nav::emoji("nav-helm"),
+        &t("settings-helm-section"),
     );
     settings_field_label(ui, p, "settings-helm-path");
     let response = ui.add(
@@ -570,7 +561,7 @@ fn settings_editor_ui(
     draft: &mut Preferences,
     flags: &mut SettingsFlags,
 ) {
-    settings_header(ui, p, "settings-section-editor");
+    settings_header(ui, p, SettingsSection::Editor);
     settings_field_label(ui, p, "settings-editor-font-size");
     ui.horizontal(|ui| {
         settings_slider(
@@ -599,7 +590,7 @@ fn settings_terminal_ui(
     draft: &mut Preferences,
     flags: &mut SettingsFlags,
 ) {
-    settings_header(ui, p, "settings-section-terminal");
+    settings_header(ui, p, SettingsSection::Terminal);
     settings_field_label(ui, p, "settings-terminal-shell");
     let response = ui.add(
         egui::TextEdit::singleline(&mut draft.terminal_shell)
@@ -649,7 +640,7 @@ fn settings_extensions_ui(
     loading: bool,
 ) -> bool {
     let mut reload_clicked = false;
-    settings_header(ui, p, "settings-section-extensions");
+    settings_header(ui, p, SettingsSection::Extensions);
     settings_field_label(ui, p, "settings-extensions-folder");
     let response = ui.add(
         egui::TextEdit::singleline(&mut draft.extensions_dir)
@@ -663,13 +654,21 @@ fn settings_extensions_ui(
             "settings-extensions-active",
             &[("path", active_dir.to_owned())],
         ))
-        .size(12.0)
+        .size(text::SMALL)
         .color(p.text_primary),
     );
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!loading, egui::Button::new(t("settings-extensions-reload")))
+            .add_enabled(
+                !loading,
+                widgets::button(
+                    p,
+                    ButtonKind::Default,
+                    emoji::REFRESH,
+                    &t("settings-extensions-reload"),
+                ),
+            )
             .clicked()
         {
             reload_clicked = true;
@@ -677,7 +676,12 @@ fn settings_extensions_ui(
         if ui
             .add_enabled(
                 !loading && draft.extensions_directory().is_some(),
-                egui::Button::new(t("settings-extensions-reset")),
+                widgets::button(
+                    p,
+                    ButtonKind::Default,
+                    emoji::UNDO,
+                    &t("settings-extensions-reset"),
+                ),
             )
             .clicked()
         {
@@ -696,17 +700,18 @@ fn settings_extensions_ui(
             "settings-extensions-loaded",
             &[("count", loaded_commands.to_string())],
         ))
-        .size(12.0)
+        .size(text::SMALL)
         .color(p.text_primary),
     );
     if error_count > 0 {
-        ui.label(
-            RichText::new(text_with_args(
+        widgets::message(
+            ui,
+            p,
+            Level::Error,
+            &text_with_args(
                 "settings-extensions-errors",
                 &[("count", error_count.to_string())],
-            ))
-            .size(12.0)
-            .color(p.color_soft_error),
+            ),
         );
     }
     reload_clicked
@@ -5320,31 +5325,24 @@ impl KubecraftApp {
             };
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new(t("delete-title"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(t("delete-confirm-prompt")).color(p.text_accent));
-                    ui.label(RichText::new(label.as_str()).color(p.text_primary));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(t("delete-action")).color(Color32::WHITE),
-                                )
-                                .fill(p.color_error_bg),
-                            )
-                            .clicked()
-                        {
-                            confirm = true;
-                        }
-                        if ui.button(t("cancel")).clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
+            let escape = widgets::dialog(
+                ctx,
+                p,
+                "delete-dialog",
+                emoji::DELETE,
+                &t("delete-title"),
+                380.0,
+                |ui| {
+                    ui.label(RichText::new(t("delete-confirm-prompt")).color(p.text_primary));
+                    ui.label(RichText::new(label.as_str()).color(p.text_accent));
+                    (confirm, cancel) = widgets::dialog_actions(
+                        ui,
+                        widgets::button(p, ButtonKind::Danger, emoji::DELETE, &t("delete-action")),
+                        &t("cancel"),
+                    );
+                },
+            );
+            cancel |= escape;
             if confirm {
                 self.delete_target = None;
                 self.spawn_delete(ctx, target);
@@ -5357,27 +5355,29 @@ impl KubecraftApp {
             let label = format!("{}: {}/{}", target.label, target.namespace, target.name);
             let mut apply = false;
             let mut cancel = false;
-            egui::Window::new(t("scale-title"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+            let escape = widgets::dialog(
+                ctx,
+                p,
+                "scale-dialog",
+                emoji::SCALE,
+                &t("scale-title"),
+                380.0,
+                |ui| {
                     ui.label(RichText::new(label.as_str()).color(p.text_accent));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t("scale-replicas")).color(p.text_primary));
-                        ui.add(egui::DragValue::new(&mut self.scale_value));
+                        let label = ui.label(t("scale-replicas"));
+                        ui.add(egui::DragValue::new(&mut self.scale_value))
+                            .labelled_by(label.id);
                     });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t("scale-action")).clicked() {
-                            apply = true;
-                        }
-                        if ui.button(t("cancel")).clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
+                    (apply, cancel) = widgets::dialog_actions(
+                        ui,
+                        widgets::button(p, ButtonKind::Primary, emoji::SCALE, &t("scale-action")),
+                        &t("cancel"),
+                    );
+                },
+            );
+            cancel |= escape;
             if apply {
                 if let Some(target) = self.scale_target.take() {
                     self.scale_target = Some(ScaleTarget {
@@ -5469,32 +5469,29 @@ impl KubecraftApp {
             if let Some(label) = label {
                 let mut confirm = false;
                 let mut cancel = false;
-                egui::Window::new(t("portforward-delete-title"))
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new(prompt.as_str()).color(p.text_accent));
-                        ui.label(RichText::new(label.as_str()).color(p.text_primary));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(t("portforward-delete"))
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(p.color_error_bg),
-                                )
-                                .clicked()
-                            {
-                                confirm = true;
-                            }
-                            if ui.button(t("cancel")).clicked() {
-                                cancel = true;
-                            }
-                        });
-                    });
+                let escape = widgets::dialog(
+                    ctx,
+                    p,
+                    "portforward-delete-dialog",
+                    emoji::DELETE,
+                    &t("portforward-delete-title"),
+                    380.0,
+                    |ui| {
+                        ui.label(RichText::new(prompt.as_str()).color(p.text_primary));
+                        ui.label(RichText::new(label.as_str()).color(p.text_accent));
+                        (confirm, cancel) = widgets::dialog_actions(
+                            ui,
+                            widgets::button(
+                                p,
+                                ButtonKind::Danger,
+                                emoji::DELETE,
+                                &t("portforward-delete"),
+                            ),
+                            &t("cancel"),
+                        );
+                    },
+                );
+                cancel |= escape;
                 if confirm {
                     self.port_forward_delete = None;
                     let result = match target {
@@ -5516,24 +5513,29 @@ impl KubecraftApp {
             }
         }
 
+        self.port_forward_dialog(ctx, p);
+
         if let Some(message) = &self.action_error {
             let mut close = false;
-            egui::Window::new(t("action-error-title"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(message.as_str()).color(p.color_soft_error));
-                    ui.add_space(8.0);
-                    if ui.button(t("close")).clicked() {
-                        close = true;
-                    }
-                });
-            if close {
+            let escape = widgets::dialog(
+                ctx,
+                p,
+                "action-error-dialog",
+                emoji::ERROR,
+                &t("action-error-title"),
+                420.0,
+                |ui| {
+                    ui.label(RichText::new(message.as_str()).color(p.color_error));
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        close = ui.button(t("close")).clicked();
+                    });
+                },
+            );
+            if close || escape {
                 self.action_error = None;
             }
         }
-        self.port_forward_dialog(ctx, p);
     }
 
     fn cancel_resource_load(&mut self) {
@@ -5766,7 +5768,7 @@ impl KubecraftApp {
                 go_forward = true;
             }
             if let Some(error) = &self.runtime_error {
-                ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
+                widgets::message(ui, p, Level::Error, error);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5853,125 +5855,148 @@ impl KubecraftApp {
         let theme_override = self.theme_override;
         let language_override = self.language_override.clone();
 
+        // Escape first leaves an open menu or the field being edited, then closes the dialog.
+        let escape_closes = !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|memory| memory.focused().is_none())
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+
         let available = ctx.content_rect().size();
         let dialog_width = 740.0_f32.min((available.x - 16.0).max(320.0));
         let dialog_height = 540.0_f32.min((available.y - 16.0).max(240.0));
-        let sidebar_width = if dialog_width < 620.0 { 128.0 } else { 150.0 };
+        let sidebar_width = if dialog_width < 620.0 { 140.0 } else { 160.0 };
         let content_width = (dialog_width - sidebar_width - 48.0).max(180.0);
-        egui::Window::new(t("settings-title"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([dialog_width, dialog_height])
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                let footer_reserve = if load_failed { 90.0 } else { 56.0 };
-                let content_height = (ui.available_height() - footer_reserve).max(120.0);
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(sidebar_width, content_height),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_min_width(sidebar_width);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.add_space(4.0);
-                            for section in SettingsSection::ALL {
-                                let selected = self.settings_section == section;
-                                if settings_tab(ui, p, &t(section.label_key()), selected).clicked()
-                                {
-                                    self.settings_section = section;
-                                    flags.immediate = true;
-                                }
+        egui::Window::new(widgets::with_emoji(
+            crate::nav::emoji("nav-config"),
+            &t("settings-title"),
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size([dialog_width, dialog_height])
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let footer_reserve = if load_failed { 90.0 } else { 56.0 };
+            let content_height = (ui.available_height() - footer_reserve).max(120.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(sidebar_width, content_height),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(sidebar_width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add_space(4.0);
+                        for section in SettingsSection::ALL {
+                            let selected = self.settings_section == section;
+                            if widgets::list_row(
+                                ui,
+                                p,
+                                section.emoji(),
+                                &t(section.label_key()),
+                                None,
+                                selected,
+                                Color32::TRANSPARENT,
+                            )
+                            .clicked()
+                            {
+                                self.settings_section = section;
+                                flags.immediate = true;
                             }
-                        },
-                    );
-                    let (separator, _) =
-                        ui.allocate_exact_size(vec2(1.0, content_height), Sense::hover());
-                    ui.painter().rect_filled(separator, 0.0, p.border);
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings-content-scroll")
-                        .max_height(content_height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_min_width(content_width);
-                            ui.vertical(|ui| {
-                                ui.add_space(4.0);
-                                ui.add_enabled_ui(!load_failed, |ui| match self.settings_section {
-                                    SettingsSection::Application => {
-                                        language_edited = settings_application_ui(
-                                            ui,
-                                            p,
-                                            &mut self.preferences,
-                                            titlebar_supported,
-                                            language_override.as_deref(),
-                                            &mut flags,
-                                        );
-                                    }
-                                    SettingsSection::Appearance => {
-                                        theme_edited = settings_appearance_ui(
-                                            ui,
-                                            p,
-                                            &mut self.preferences,
-                                            theme_override,
-                                            &mut flags,
-                                        );
-                                    }
-                                    SettingsSection::Kubernetes => settings_kubernetes_ui(
+                        }
+                    },
+                );
+                let (separator, _) =
+                    ui.allocate_exact_size(vec2(1.0, content_height), Sense::hover());
+                ui.painter().rect_filled(separator, 0.0, p.border);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-content-scroll")
+                    .max_height(content_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(content_width);
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(!load_failed, |ui| match self.settings_section {
+                                SettingsSection::Application => {
+                                    language_edited = settings_application_ui(
+                                        ui,
+                                        p,
+                                        &mut self.preferences,
+                                        titlebar_supported,
+                                        language_override.as_deref(),
+                                        &mut flags,
+                                    );
+                                }
+                                SettingsSection::Appearance => {
+                                    theme_edited = settings_appearance_ui(
+                                        ui,
+                                        p,
+                                        &mut self.preferences,
+                                        theme_override,
+                                        &mut flags,
+                                    );
+                                }
+                                SettingsSection::Kubernetes => {
+                                    settings_kubernetes_ui(ui, p, &mut self.preferences, &mut flags)
+                                }
+                                SettingsSection::Editor => {
+                                    settings_editor_ui(ui, p, &mut self.preferences, &mut flags)
+                                }
+                                SettingsSection::Terminal => {
+                                    settings_terminal_ui(ui, p, &mut self.preferences, &mut flags)
+                                }
+                                SettingsSection::Extensions => {
+                                    reload_extensions = settings_extensions_ui(
                                         ui,
                                         p,
                                         &mut self.preferences,
                                         &mut flags,
-                                    ),
-                                    SettingsSection::Editor => {
-                                        settings_editor_ui(ui, p, &mut self.preferences, &mut flags)
-                                    }
-                                    SettingsSection::Terminal => settings_terminal_ui(
-                                        ui,
-                                        p,
-                                        &mut self.preferences,
-                                        &mut flags,
-                                    ),
-                                    SettingsSection::Extensions => {
-                                        reload_extensions = settings_extensions_ui(
-                                            ui,
-                                            p,
-                                            &mut self.preferences,
-                                            &mut flags,
-                                            &default_extensions_dir,
-                                            &active_extensions_dir,
-                                            loaded_commands,
-                                            extension_error_count,
-                                            extension_host_loading,
-                                        );
-                                    }
-                                });
+                                        &default_extensions_dir,
+                                        &active_extensions_dir,
+                                        loaded_commands,
+                                        extension_error_count,
+                                        extension_host_loading,
+                                    );
+                                }
                             });
                         });
-                });
-                ui.add_space(6.0);
-                if load_failed {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t("preferences-load-failed"))
-                                .size(12.0)
-                                .color(p.color_soft_error),
-                        );
-                        retry_load = ui.button(t("settings-retry")).clicked();
                     });
-                }
-                if let Some(error) = &preferences_error {
-                    ui.label(RichText::new(error).size(12.0).color(p.color_error));
-                }
-                ui.separator();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(t("close")).clicked() {
-                        close_clicked = true;
-                    }
-                    if discard_available && ui.button(t("settings-discard-changes")).clicked() {
-                        discard_changes = true;
-                    }
-                });
             });
+            ui.add_space(6.0);
+            if load_failed {
+                ui.horizontal(|ui| {
+                    widgets::message(ui, p, Level::Error, &t("preferences-load-failed"));
+                    retry_load = ui
+                        .add(widgets::button(
+                            p,
+                            ButtonKind::Default,
+                            emoji::REFRESH,
+                            &t("settings-retry"),
+                        ))
+                        .clicked();
+                });
+            }
+            if let Some(error) = &preferences_error {
+                widgets::message(ui, p, Level::Error, error);
+            }
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(t("close")).clicked() || escape_closes {
+                    close_clicked = true;
+                }
+                if discard_available
+                    && ui
+                        .add(widgets::button(
+                            p,
+                            ButtonKind::Default,
+                            emoji::UNDO,
+                            &t("settings-discard-changes"),
+                        ))
+                        .clicked()
+                {
+                    discard_changes = true;
+                }
+            });
+        });
 
         if retry_load {
             match kubecraft_core::preferences::load_preferences() {
@@ -6059,14 +6084,29 @@ impl KubecraftApp {
         self.settings_open = open;
     }
 
+    /// Moves the keyboard focus to the sidebar search. Terminals keep Ctrl+K, which shells use
+    /// to cut a line, and dialogs keep the focus.
+    fn handle_search_shortcut(&self, ctx: &egui::Context) {
+        let blocked = self.page == Page::Welcome
+            || self.settings_open
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || self
+                .terminals
+                .values()
+                .any(|session| terminal_has_focus(ctx, session));
+        if !blocked && ctx.input_mut(|input| input.consume_shortcut(&SEARCH_SHORTCUT)) {
+            ctx.memory_mut(|memory| memory.request_focus(sidebar_search_id()));
+        }
+    }
+
     // ------------------------------------------------------------- status bar
 
     fn status_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let (icon, status_key) = match &self.connection {
-            LoadState::Idle => (ph::CIRCLE, "status-idle"),
-            LoadState::Loading => (ph::CIRCLE, "status-loading"),
-            LoadState::Ready(_) => (ph::CHECK_CIRCLE, "status-ready"),
-            LoadState::Failed(_) => (ph::WARNING, "status-failed"),
+            LoadState::Idle => (emoji::STOPPED, "status-idle"),
+            LoadState::Loading => (emoji::PENDING, "status-loading"),
+            LoadState::Ready(_) => (emoji::SUCCESS, "status-ready"),
+            LoadState::Failed(_) => (emoji::ERROR, "status-failed"),
         };
         let mut dismiss_warning = false;
         let mut open_settings = false;
@@ -6074,17 +6114,20 @@ impl KubecraftApp {
         let clock_tooltip = t("status-clock-tooltip");
         ui.horizontal_centered(|ui| {
             ui.label(
-                RichText::new(format!("{icon}  {}", t(status_key)))
-                    .size(12.0)
+                RichText::new(widgets::with_emoji(icon, &t(status_key)))
+                    .size(text::SMALL)
                     .color(p.text_on_primary),
             );
             if let Some(warning) = self.runtime_warning.as_ref() {
                 let response = ui
                     .add(
                         egui::Label::new(
-                            RichText::new(format!("{}  {}", ph::WARNING, t("runtime-warning")))
-                                .size(12.0)
-                                .color(p.text_on_primary),
+                            RichText::new(widgets::with_emoji(
+                                emoji::WARNING,
+                                &t("runtime-warning"),
+                            ))
+                            .size(text::SMALL)
+                            .color(p.text_on_primary),
                         )
                         .sense(Sense::click()),
                     )
@@ -6097,9 +6140,12 @@ impl KubecraftApp {
                 let response = ui
                     .add(
                         egui::Label::new(
-                            RichText::new(format!("{}  {}", ph::WARNING, t("preferences-error")))
-                                .size(12.0)
-                                .color(p.text_on_primary),
+                            RichText::new(widgets::with_emoji(
+                                emoji::WARNING,
+                                &t("preferences-error"),
+                            ))
+                            .size(text::SMALL)
+                            .color(p.text_on_primary),
                         )
                         .sense(Sense::click()),
                     )
@@ -6115,11 +6161,15 @@ impl KubecraftApp {
                     }
                     _ => t("app-version"),
                 };
-                ui.label(RichText::new(right).size(12.0).color(p.text_on_primary));
+                ui.label(
+                    RichText::new(right)
+                        .size(text::SMALL)
+                        .color(p.text_on_primary),
+                );
                 ui.add_space(12.0);
                 ui.label(
                     RichText::new(clock_text)
-                        .size(12.0)
+                        .size(text::SMALL)
                         .color(p.text_on_primary),
                 )
                 .on_hover_text(clock_tooltip);
@@ -6150,7 +6200,22 @@ impl KubecraftApp {
             self.cluster_menu(ui, p, header_rect);
         }
 
-        sidebar_search(ui, p, &mut self.sidebar_filter);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let shortcut = ui.ctx().format_shortcut(&SEARCH_SHORTCUT);
+            let width = ui.available_width() - 8.0;
+            widgets::search_field(
+                ui,
+                p,
+                sidebar_search_id(),
+                &mut self.sidebar_filter,
+                &t("search-placeholder"),
+                Some(&shortcut),
+                width,
+            );
+        });
+        ui.add_space(6.0);
 
         let filter = self.sidebar_filter.trim().to_lowercase();
         let sections = sections();
@@ -6175,17 +6240,18 @@ impl KubecraftApp {
                         let pin_key = leaf_key.filter(|key| *key != "nav-favorites");
                         let favorite =
                             pin_key.is_some_and(|key| favorites.iter().any(|f| f == key));
-                        let (response, pin_clicked) = nav_row(
+                        let pin_label = pin_label(&title, favorite);
+                        let (response, pin_clicked) = widgets::nav_row(
                             ui,
                             p,
-                            Some(section.icon),
-                            &title,
-                            active,
-                            false,
-                            0.0,
-                            None,
-                            favorite,
-                            pin_key.is_some(),
+                            widgets::NavRow {
+                                emoji: section.emoji,
+                                label: &title,
+                                active,
+                                child: false,
+                                expanded: None,
+                                favorite: pin_key.map(|_| (favorite, pin_label.as_str())),
+                            },
                         );
                         if pin_clicked {
                             if let Some(key) = pin_key {
@@ -6216,17 +6282,17 @@ impl KubecraftApp {
                     } else {
                         true
                     };
-                    let (response, _) = nav_row(
+                    let (response, _) = widgets::nav_row(
                         ui,
                         p,
-                        Some(section.icon),
-                        &title,
-                        false,
-                        true,
-                        0.0,
-                        Some(expanded),
-                        false,
-                        false,
+                        widgets::NavRow {
+                            emoji: section.emoji,
+                            label: &title,
+                            active: false,
+                            child: false,
+                            expanded: Some(expanded),
+                            favorite: None,
+                        },
                     );
                     if response.clicked() {
                         toggled_section = Some(section.id.to_owned());
@@ -6240,17 +6306,19 @@ impl KubecraftApp {
                         for item in children {
                             let active = self.page == item.page;
                             let favorite = favorites.iter().any(|key| key == item.title_key);
-                            let (response, pin_clicked) = nav_row(
+                            let label = t(item.title_key);
+                            let pin_label = pin_label(&label, favorite);
+                            let (response, pin_clicked) = widgets::nav_row(
                                 ui,
                                 p,
-                                None,
-                                &t(item.title_key),
-                                active,
-                                false,
-                                8.0,
-                                None,
-                                favorite,
-                                true,
+                                widgets::NavRow {
+                                    emoji: crate::nav::emoji(item.title_key),
+                                    label: &label,
+                                    active,
+                                    child: true,
+                                    expanded: None,
+                                    favorite: Some((favorite, pin_label.as_str())),
+                                },
                             );
                             if pin_clicked {
                                 toggled_favorite = Some(item.title_key.to_owned());
@@ -6296,18 +6364,16 @@ impl KubecraftApp {
                 Frame::new()
                     .fill(p.cluster_menu_bg)
                     .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(3.0)
+                    .corner_radius(radius::CARD)
+                    .shadow(ui.visuals().popup_shadow)
                     .inner_margin(6)
                     .show(ui, |ui| {
-                        ui.set_width(250.0);
-                        ui.label(
-                            RichText::new(t("cluster-menu-contexts"))
-                                .size(11.0)
-                                .color(p.text_primary),
-                        );
+                        ui.set_width(270.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        widgets::note(ui, p, &t("cluster-menu-contexts"));
                         ui.add_space(4.0);
                         if let Some(error) = &inventory_error {
-                            ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
+                            widgets::message(ui, p, Level::Error, error);
                         }
                         for entry in &contexts {
                             let info = &entry.info;
@@ -6319,8 +6385,16 @@ impl KubecraftApp {
                             if entry.custom {
                                 subtitle = format!("{subtitle} · {}", t("custom-badge"));
                             }
-                            if menu_item(ui, p, ph::CUBE, &info.name, Some(&subtitle), active)
-                                .clicked()
+                            if widgets::list_row(
+                                ui,
+                                p,
+                                crate::nav::emoji("nav-cluster"),
+                                &info.name,
+                                Some(&subtitle),
+                                active,
+                                Color32::TRANSPARENT,
+                            )
+                            .clicked()
                             {
                                 chosen = Some(ActiveContext {
                                     name: info.name.clone(),
@@ -6330,17 +6404,27 @@ impl KubecraftApp {
                         }
                         ui.add_space(4.0);
                         ui.separator();
-                        if menu_item(ui, p, ph::PLUS, &t("cluster-menu-add"), None, false).clicked()
+                        if widgets::list_row(
+                            ui,
+                            p,
+                            emoji::ADD,
+                            &t("cluster-menu-add"),
+                            None,
+                            false,
+                            Color32::TRANSPARENT,
+                        )
+                        .clicked()
                         {
                             open_add = true;
                         }
-                        if menu_item(
+                        if widgets::list_row(
                             ui,
                             p,
-                            ph::ARROW_CLOCKWISE,
+                            emoji::REFRESH,
                             &t("cluster-menu-refresh"),
                             None,
                             false,
+                            Color32::TRANSPARENT,
                         )
                         .clicked()
                         {
@@ -6400,15 +6484,14 @@ impl KubecraftApp {
                 ui.painter().text(
                     logo_rect.center(),
                     Align2::CENTER_CENTER,
-                    ph::CUBE,
-                    FontId::new(54.0, FontFamily::Proportional),
+                    crate::nav::emoji("nav-cluster"),
+                    widgets::font(64.0),
                     p.primary,
                 );
                 ui.add_space(14.0);
                 ui.label(
-                    RichText::new(t("welcome-title"))
-                        .size(24.0)
-                        .strong()
+                    RichText::new(widgets::with_emoji(emoji::WELCOME, &t("welcome-title")))
+                        .size(text::DISPLAY)
                         .color(p.text_accent),
                 );
                 ui.add_space(8.0);
@@ -6418,17 +6501,31 @@ impl KubecraftApp {
                     |ui| {
                         ui.label(
                             RichText::new(t("welcome-body"))
-                                .size(14.0)
+                                .size(text::BODY)
                                 .color(p.text_secondary),
                         );
                     },
                 );
                 ui.add_space(22.0);
                 if let Some(error) = inventory_error {
-                    ui.label(RichText::new(t("welcome-kubeconfig-error")).color(p.color_error));
-                    ui.label(RichText::new(error).size(12.0).color(p.text_primary));
+                    ui.allocate_ui(vec2(480.0, 0.0), |ui| {
+                        widgets::banner(
+                            ui,
+                            p,
+                            Level::Error,
+                            &t("welcome-kubeconfig-error"),
+                            &error,
+                            |_| {},
+                        );
+                    });
+                    ui.add_space(8.0);
                 } else if contexts.is_empty() {
-                    ui.label(RichText::new(t("welcome-no-contexts")).color(p.text_primary));
+                    widgets::empty_state(
+                        ui,
+                        p,
+                        crate::nav::emoji("nav-cluster"),
+                        &t("welcome-no-contexts"),
+                    );
                 }
                 if !contexts.is_empty() {
                     ui.allocate_ui_with_layout(
@@ -6436,7 +6533,23 @@ impl KubecraftApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             for entry in &contexts {
-                                if welcome_context_row(ui, p, entry).clicked() {
+                                let info = &entry.info;
+                                let mut subtitle =
+                                    info.server.clone().unwrap_or_else(|| info.cluster.clone());
+                                if entry.custom {
+                                    subtitle = format!("{subtitle} · {}", t("custom-badge"));
+                                }
+                                if widgets::list_row(
+                                    ui,
+                                    p,
+                                    crate::nav::emoji("nav-cluster"),
+                                    &info.name,
+                                    Some(&subtitle),
+                                    false,
+                                    p.content_bg,
+                                )
+                                .clicked()
+                                {
                                     opened = Some(ActiveContext {
                                         name: entry.info.name.clone(),
                                         source: entry.source.clone(),
@@ -6449,13 +6562,29 @@ impl KubecraftApp {
                 }
                 ui.add_space(10.0);
                 ui.allocate_ui_with_layout(
-                    vec2(360.0, 0.0),
+                    vec2(480.0, 0.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        if ui.button(t("welcome-add-cluster")).clicked() {
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Primary,
+                                emoji::ADD,
+                                &t("welcome-add-cluster"),
+                            ))
+                            .clicked()
+                        {
                             open_add = true;
                         }
-                        if ui.button(t("refresh-contexts")).clicked() {
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Default,
+                                emoji::REFRESH,
+                                &t("refresh-contexts"),
+                            ))
+                            .clicked()
+                        {
                             refresh = true;
                         }
                     },
@@ -6477,99 +6606,74 @@ impl KubecraftApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Frame::new()
-                    .fill(p.main_bg)
-                    .inner_margin(Margin::same(16))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        ui.label(
-                            RichText::new(t("overview-title"))
-                                .size(20.0)
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(10.0);
-                        if let Some(context) = self.selected_context().cloned() {
-                            let none = t("no-value");
-                            let facts = [
-                                ("context-label", context.name.clone()),
-                                ("cluster-label", context.cluster.clone()),
-                                (
-                                    "api-server-label",
-                                    context.server.clone().unwrap_or_else(|| none.clone()),
-                                ),
-                                (
-                                    "namespace-label",
-                                    context
-                                        .namespace
-                                        .clone()
-                                        .unwrap_or_else(|| "All".to_owned()),
-                                ),
-                            ];
-                            info_strip(ui, p, &facts);
-                        }
-                        ui.add_space(16.0);
+                widgets::page_frame(p).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    widgets::page_title(
+                        ui,
+                        p,
+                        crate::nav::emoji("nav-cluster"),
+                        &t("overview-title"),
+                    );
+                    ui.add_space(10.0);
+                    if let Some(context) = self.selected_context().cloned() {
+                        let none = t("no-value");
+                        let facts = [
+                            ("context-label", context.name.clone()),
+                            ("cluster-label", context.cluster.clone()),
+                            (
+                                "api-server-label",
+                                context.server.clone().unwrap_or_else(|| none.clone()),
+                            ),
+                            (
+                                "namespace-label",
+                                context
+                                    .namespace
+                                    .clone()
+                                    .unwrap_or_else(|| t("all-namespaces")),
+                            ),
+                        ];
+                        info_strip(ui, p, &facts);
+                    }
+                    ui.add_space(16.0);
 
-                        let failure = match &self.connection {
-                            LoadState::Failed(message) => Some(message.clone()),
-                            _ => None,
-                        };
-                        if let Some(message) = failure {
-                            Frame::new()
-                                .fill(p.content_bg)
-                                .corner_radius(4.0)
-                                .inner_margin(16)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(t("error-title"))
-                                            .strong()
-                                            .color(p.color_soft_error),
-                                    );
-                                    ui.label(RichText::new(message).color(p.text_primary));
-                                    ui.add_space(8.0);
-                                    if ui.button(t("retry")).clicked() {
-                                        start = true;
-                                    }
-                                });
-                            if self.connection_reachable
-                                || matches!(self.metrics, MetricsState::Ready(_))
-                            {
-                                self.metrics_ui(ui, p);
-                            }
-                        } else if matches!(self.connection, LoadState::Loading) {
-                            Frame::new()
-                                .fill(p.content_bg)
-                                .corner_radius(4.0)
-                                .inner_margin(32)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(t("connecting")).color(p.text_primary),
-                                        );
-                                    });
-                                });
-                        } else if matches!(self.connection, LoadState::Idle) {
-                            Frame::new()
-                                .fill(p.content_bg)
-                                .corner_radius(4.0)
-                                .inner_margin(16)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(t("pods-idle-hint")).color(p.text_primary),
-                                    );
-                                    ui.add_space(8.0);
-                                    if ui.button(t("connect-load-pods")).clicked() {
-                                        start = true;
-                                    }
-                                });
-                        } else {
-                            if self.overview_cards(ui, p) {
-                                open_pods = true;
-                            }
+                    let failure = match &self.connection {
+                        LoadState::Failed(message) => Some(message.clone()),
+                        _ => None,
+                    };
+                    if let Some(message) = failure {
+                        start = error_banner(ui, p, &t("error-title"), &message);
+                        if self.connection_reachable
+                            || matches!(self.metrics, MetricsState::Ready(_))
+                        {
                             self.metrics_ui(ui, p);
                         }
-                    });
+                    } else if matches!(self.connection, LoadState::Loading) {
+                        widgets::card_frame(p).show(ui, |ui| {
+                            widgets::loading(ui, p, &t("connecting"));
+                        });
+                    } else if matches!(self.connection, LoadState::Idle) {
+                        widgets::card_frame(p).show(ui, |ui| {
+                            ui.label(RichText::new(t("pods-idle-hint")).color(p.text_primary));
+                            ui.add_space(8.0);
+                            if ui
+                                .add(widgets::button(
+                                    p,
+                                    ButtonKind::Primary,
+                                    emoji::NETWORK,
+                                    &t("connect-load-pods"),
+                                ))
+                                .clicked()
+                            {
+                                start = true;
+                            }
+                        });
+                    } else {
+                        if self.overview_cards(ui, p) {
+                            open_pods = true;
+                        }
+                        self.metrics_ui(ui, p);
+                    }
+                });
             });
         if open_pods {
             self.open_page(Page::Resource("nav-pods"));
@@ -6598,110 +6702,138 @@ impl KubecraftApp {
         let mut open_pods = false;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            card(ui, p, width, &t("overview-pods-card"), |ui| {
-                ui.label(
-                    RichText::new(total.to_string())
-                        .size(28.0)
-                        .strong()
-                        .color(p.text_accent),
-                );
-                ui.add_space(4.0);
-                for (label_key, count, color) in [
-                    ("overview-running", running, p.color_success),
-                    ("overview-pending", pending, p.color_warning),
-                    ("overview-failed", failed, p.color_error),
-                    ("overview-other", other, p.text_primary),
-                ] {
-                    ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.0, color);
-                        ui.label(
-                            RichText::new(format!("{} {count}", t(label_key)))
-                                .size(13.0)
-                                .color(p.text_primary),
-                        );
-                    });
-                }
-            });
-            card(ui, p, width, &t("overview-namespaces-card"), |ui| {
-                ui.label(
-                    RichText::new(namespaces.len().to_string())
-                        .size(28.0)
-                        .strong()
-                        .color(p.text_accent),
-                );
-                ui.add_space(4.0);
-                if namespaces.is_empty() {
-                    ui.label(RichText::new(t("no-value")).color(p.text_primary));
-                } else {
-                    for namespace in namespaces.iter().take(4) {
-                        ui.label(RichText::new(*namespace).size(13.0).color(p.text_primary));
-                    }
-                }
-            });
-            let context = self.selected_context();
-            card(ui, p, width, &t("overview-cluster-card"), |ui| {
-                if let Some(context) = context {
+            card(
+                ui,
+                p,
+                width,
+                &widgets::with_emoji(crate::nav::emoji("nav-pods"), &t("overview-pods-card")),
+                |ui| {
                     ui.label(
-                        RichText::new(context.name.as_str())
-                            .size(18.0)
-                            .strong()
+                        RichText::new(total.to_string())
+                            .size(text::DISPLAY)
                             .color(p.text_accent),
                     );
+                    ui.add_space(4.0);
+                    for (phase, label_key, count) in [
+                        ("Running", "overview-running", running),
+                        ("Pending", "overview-pending", pending),
+                        ("Failed", "overview-failed", failed),
+                        ("", "overview-other", other),
+                    ] {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  {} {count}",
+                                widgets::phase_emoji(phase),
+                                t(label_key)
+                            ))
+                            .color(p.phase_color(phase)),
+                        );
+                    }
+                },
+            );
+            card(
+                ui,
+                p,
+                width,
+                &widgets::with_emoji(
+                    crate::nav::emoji("nav-namespaces"),
+                    &t("overview-namespaces-card"),
+                ),
+                |ui| {
                     ui.label(
-                        RichText::new(context.server.as_deref().unwrap_or("—"))
-                            .size(13.0)
-                            .color(p.text_primary),
+                        RichText::new(namespaces.len().to_string())
+                            .size(text::DISPLAY)
+                            .color(p.text_accent),
                     );
-                    ui.label(
-                        RichText::new(format!("{}: {}", t("cluster-label"), context.cluster))
-                            .size(13.0)
-                            .color(p.text_secondary),
-                    );
-                }
-                ui.add_space(8.0);
-                if ui.button(t("overview-view-pods")).clicked() {
-                    open_pods = true;
-                }
-            });
+                    ui.add_space(4.0);
+                    if namespaces.is_empty() {
+                        ui.label(RichText::new(t("no-value")).color(p.text_primary));
+                    } else {
+                        for namespace in namespaces.iter().take(4) {
+                            ui.label(
+                                RichText::new(*namespace)
+                                    .size(text::DENSE)
+                                    .color(p.text_primary),
+                            );
+                        }
+                    }
+                },
+            );
+            let context = self.selected_context();
+            card(
+                ui,
+                p,
+                width,
+                &widgets::with_emoji(
+                    crate::nav::emoji("nav-cluster"),
+                    &t("overview-cluster-card"),
+                ),
+                |ui| {
+                    if let Some(context) = context {
+                        ui.label(
+                            RichText::new(context.name.as_str())
+                                .size(text::HEADING)
+                                .color(p.text_accent),
+                        );
+                        ui.label(
+                            RichText::new(context.server.as_deref().unwrap_or("—"))
+                                .size(text::DENSE)
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("{}: {}", t("cluster-label"), context.cluster))
+                                .size(text::DENSE)
+                                .color(p.text_secondary),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .add(widgets::button(
+                            p,
+                            ButtonKind::Default,
+                            crate::nav::emoji("nav-pods"),
+                            &t("overview-view-pods"),
+                        ))
+                        .clicked()
+                    {
+                        open_pods = true;
+                    }
+                },
+            );
         });
 
         ui.add_space(16.0);
-        Frame::new()
-            .fill(p.content_bg)
-            .corner_radius(4.0)
-            .inner_margin(16)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+        widgets::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            widgets::section_title(ui, p, emoji::WARNING, &t("overview-failing-pods"));
+            ui.add_space(6.0);
+            let attention: Vec<&PodRow> = pods
+                .iter()
+                .filter(|pod| pod.phase != "Running" && pod.phase != "Succeeded")
+                .take(6)
+                .collect();
+            if attention.is_empty() {
                 ui.label(
-                    RichText::new(t("overview-failing-pods"))
-                        .size(14.0)
-                        .strong()
-                        .color(p.text_accent),
+                    RichText::new(widgets::with_emoji(
+                        emoji::SUCCESS,
+                        &t("overview-no-issues"),
+                    ))
+                    .color(p.color_success),
                 );
-                ui.add_space(6.0);
-                let attention: Vec<&PodRow> = pods
-                    .iter()
-                    .filter(|pod| pod.phase != "Running" && pod.phase != "Succeeded")
-                    .take(6)
-                    .collect();
-                if attention.is_empty() {
-                    ui.label(RichText::new(t("overview-no-issues")).color(p.text_primary));
-                } else {
-                    for pod in attention {
-                        ui.horizontal(|ui| {
-                            let color = p.phase_color(&pod.phase);
-                            let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, color);
-                            ui.label(
-                                RichText::new(format!("{}/{}", pod.namespace, pod.name))
-                                    .color(p.text_accent),
-                            );
-                            ui.label(RichText::new(pod.phase.as_str()).color(color));
-                        });
-                    }
+            } else {
+                for pod in attention {
+                    ui.horizontal(|ui| {
+                        let color = p.phase_color(&pod.phase);
+                        ui.label(RichText::new(widgets::phase_emoji(&pod.phase)).color(color));
+                        ui.label(
+                            RichText::new(format!("{}/{}", pod.namespace, pod.name))
+                                .color(p.text_accent),
+                        );
+                        ui.label(RichText::new(pod.phase.as_str()).color(color));
+                    });
                 }
-            });
+            }
+        });
         open_pods
     }
 
@@ -6714,16 +6846,9 @@ impl KubecraftApp {
                     return;
                 }
                 MetricsState::Idle | MetricsState::Loading => {
-                    Frame::new()
-                        .fill(p.content_bg)
-                        .corner_radius(4.0)
-                        .inner_margin(16)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(t("metrics-loading")).color(p.text_primary));
-                            });
-                        });
+                    widgets::card_frame(p).show(ui, |ui| {
+                        widgets::loading(ui, p, &t("metrics-loading"));
+                    });
                     return;
                 }
                 MetricsState::Ready(_) => {}
@@ -6789,36 +6914,17 @@ impl KubecraftApp {
         };
         let draw_chart = |ui: &mut egui::Ui, metric: &mut ResourceMetric, range: &mut TimeRange| {
             ui.horizontal(|ui| {
-                for (candidate, label) in [
-                    (ResourceMetric::Cpu, t("metrics-cpu")),
-                    (ResourceMetric::Memory, t("metrics-memory")),
+                for (candidate, mark, label) in [
+                    (ResourceMetric::Cpu, emoji::CPU, t("metrics-cpu")),
+                    (ResourceMetric::Memory, emoji::MEMORY, t("metrics-memory")),
                 ] {
                     let active = *metric == candidate;
-                    let button =
-                        egui::Button::new(RichText::new(label).size(12.0).color(if active {
-                            p.text_on_primary
-                        } else {
-                            p.text_accent
-                        }))
-                        .fill(if active { p.primary } else { p.layout_bg })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(3.0);
-                    if ui.add(button).clicked() {
+                    if widgets::segment(ui, p, mark, &label, active) {
                         *metric = candidate;
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.menu_button(
-                        format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
-                        |ui| {
-                            for candidate in TimeRange::ALL {
-                                if ui.button(t(candidate.label_key())).clicked() {
-                                    *range = candidate;
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
+                    range_menu(ui, range);
                 });
             });
             ui.add_space(6.0);
@@ -6866,11 +6972,7 @@ impl KubecraftApp {
 
         if wide {
             ui.set_min_width(total_width);
-            ui.label(
-                RichText::new(t("metrics-title"))
-                    .strong()
-                    .color(p.text_accent),
-            );
+            widgets::section_title(ui, p, emoji::CHART, &t("metrics-title"));
             ui.add_space(8.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -6880,11 +6982,7 @@ impl KubecraftApp {
                 overview_donut_cards(ui, p, &totals, donut_column_width);
             });
         } else {
-            ui.label(
-                RichText::new(t("metrics-title"))
-                    .strong()
-                    .color(p.text_accent),
-            );
+            widgets::section_title(ui, p, emoji::CHART, &t("metrics-title"));
             ui.add_space(8.0);
             metrics_panel(ui, p, chart_width, 310.0, |ui| {
                 draw_chart(ui, &mut metric, &mut range);
@@ -6902,12 +7000,6 @@ impl KubecraftApp {
 
         ui.add_space(16.0);
         metrics_panel(ui, p, ui.available_width(), 180.0, |ui| {
-            ui.label(
-                RichText::new(t("metrics-title"))
-                    .strong()
-                    .color(p.text_accent),
-            );
-            ui.add_space(8.0);
             metric_bars(
                 ui,
                 p,
@@ -6938,29 +7030,23 @@ impl KubecraftApp {
             _ => None,
         };
         ui.horizontal(|ui| {
-            for (candidate, label) in [
-                (NodeGraphTab::Cpu, t("metrics-cpu")),
-                (NodeGraphTab::Memory, t("metrics-memory")),
-                (NodeGraphTab::Pods, t("graph-pods")),
+            for (candidate, mark, label) in [
+                (NodeGraphTab::Cpu, emoji::CPU, t("metrics-cpu")),
+                (NodeGraphTab::Memory, emoji::MEMORY, t("metrics-memory")),
+                (
+                    NodeGraphTab::Pods,
+                    crate::nav::emoji("nav-pods"),
+                    t("graph-pods"),
+                ),
             ] {
-                if tab_button(ui, p, &label, tab == candidate) {
+                if widgets::segment(ui, p, mark, &label, tab == candidate) {
                     tab = candidate;
                 }
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.menu_button(
-                format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
-                |ui| {
-                    for candidate in TimeRange::ALL {
-                        if ui.button(t(candidate.label_key())).clicked() {
-                            range = candidate;
-                            ui.close();
-                        }
-                    }
-                },
-            );
+            range_menu(ui, &mut range);
         });
         self.node_tab = tab;
         self.node_range = range;
@@ -7055,28 +7141,18 @@ impl KubecraftApp {
             _ => None,
         };
         ui.horizontal(|ui| {
-            for (candidate, label) in [
-                (ResourceMetric::Cpu, t("metrics-cpu")),
-                (ResourceMetric::Memory, t("metrics-memory")),
+            for (candidate, mark, label) in [
+                (ResourceMetric::Cpu, emoji::CPU, t("metrics-cpu")),
+                (ResourceMetric::Memory, emoji::MEMORY, t("metrics-memory")),
             ] {
-                if tab_button(ui, p, &label, tab == candidate) {
+                if widgets::segment(ui, p, mark, &label, tab == candidate) {
                     tab = candidate;
                 }
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.menu_button(
-                format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
-                |ui| {
-                    for candidate in TimeRange::ALL {
-                        if ui.button(t(candidate.label_key())).clicked() {
-                            range = candidate;
-                            ui.close();
-                        }
-                    }
-                },
-            );
+            range_menu(ui, &mut range);
         });
         self.pod_tab = tab;
         self.pod_range = range;
@@ -7142,72 +7218,56 @@ impl KubecraftApp {
     fn pods_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut start = false;
         let mut refresh = false;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(Margin::same(0))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        if self.resource_toolbar(ui, p) {
-                            refresh = true;
-                        }
+        widgets::page_frame(p).show(ui, |ui| {
+            widgets::panel_frame(p).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                if self.resource_toolbar(ui, p) {
+                    refresh = true;
+                }
 
-                        let failure = match &self.connection {
-                            LoadState::Failed(message) => Some(message.clone()),
-                            _ => None,
-                        };
-                        if let Some(message) = failure {
-                            Frame::new().inner_margin(16).show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(t("error-title"))
-                                        .strong()
-                                        .color(p.color_soft_error),
-                                );
-                                ui.label(RichText::new(message).color(p.text_primary));
-                                ui.add_space(8.0);
-                                if ui.button(t("retry")).clicked() {
-                                    start = true;
-                                }
-                            });
-                        } else if matches!(self.connection, LoadState::Loading) {
-                            Frame::new().inner_margin(32).show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new(t("loading-pods")).color(p.text_primary),
-                                    );
-                                });
-                            });
-                        } else if matches!(self.connection, LoadState::Idle) {
-                            Frame::new().inner_margin(16).show(ui, |ui| {
-                                ui.label(RichText::new(t("pods-idle-hint")).color(p.text_primary));
-                                ui.add_space(8.0);
-                                if ui.button(t("connect-load-pods")).clicked() {
-                                    start = true;
-                                }
-                            });
-                        } else {
-                            let clicked = {
-                                let LoadState::Ready(pods) = &self.connection else {
-                                    return;
-                                };
-                                let filtered = filtered_pods(
-                                    pods,
-                                    self.namespace_filter.as_deref(),
-                                    &self.pod_filter,
-                                );
-                                pods_table(ui, p, &filtered, self.selected_pod.as_ref())
-                            };
-                            if clicked.is_some() {
-                                self.selected_pod = clicked;
-                            }
+                let failure = match &self.connection {
+                    LoadState::Failed(message) => Some(message.clone()),
+                    _ => None,
+                };
+                if let Some(message) = failure {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        start = error_banner(ui, p, &t("error-title"), &message);
+                    });
+                } else if matches!(self.connection, LoadState::Loading) {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        widgets::loading(ui, p, &t("loading-pods"));
+                    });
+                } else if matches!(self.connection, LoadState::Idle) {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        ui.label(RichText::new(t("pods-idle-hint")).color(p.text_primary));
+                        ui.add_space(8.0);
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Primary,
+                                emoji::NETWORK,
+                                &t("connect-load-pods"),
+                            ))
+                            .clicked()
+                        {
+                            start = true;
                         }
                     });
+                } else {
+                    let clicked = {
+                        let LoadState::Ready(pods) = &self.connection else {
+                            return;
+                        };
+                        let filtered =
+                            filtered_pods(pods, self.namespace_filter.as_deref(), &self.pod_filter);
+                        pods_table(ui, p, &filtered, self.selected_pod.as_ref())
+                    };
+                    if clicked.is_some() {
+                        self.selected_pod = clicked;
+                    }
+                }
             });
+        });
         if start || refresh {
             self.start_load(ui.ctx());
         }
@@ -7240,70 +7300,55 @@ impl KubecraftApp {
             _ => matches!(self.resource_load, ResourceLoad::Loading),
         };
         let mut refresh = false;
-        Frame::new()
-            .inner_margin(Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if namespaced {
-                        let current = self
-                            .namespace_filter
-                            .clone()
-                            .unwrap_or_else(|| t("all-namespaces"));
-                        ui.menu_button(format!("{current}  {}", ph::CARET_DOWN), |ui| {
-                            ui.set_min_width(200.0);
-                            if ui.button(t("all-namespaces")).clicked() {
-                                self.namespace_filter = None;
-                                ui.close();
-                            }
-                            for namespace in &namespaces {
-                                if ui.button(namespace).clicked() {
-                                    self.namespace_filter = Some(namespace.clone());
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(p.input_bg)
-                            .stroke(Stroke::new(1.0, p.input_border))
-                            .corner_radius(3.0)
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(ph::MAGNIFYING_GLASS)
-                                            .size(14.0)
-                                            .color(p.text_primary),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.pod_filter)
-                                            .frame(Frame::NONE)
-                                            .desired_width(220.0)
-                                            .hint_text(t("search-resource-placeholder")),
-                                    );
-                                });
-                            });
-                        if icon_button(
-                            ui,
-                            p,
-                            ph::ARROW_CLOCKWISE,
-                            &t("refresh-pods"),
-                            !loading,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            refresh = true;
+        let title_key = match self.page {
+            Page::Resource(key) => key,
+            _ => "nav-pods",
+        };
+        widgets::page_toolbar(
+            ui,
+            p,
+            crate::nav::emoji(title_key),
+            &t(title_key),
+            &format!("{count} {}", t("items-label")),
+            |ui| {
+                toolbar_search(ui, p, "resource-search", &mut self.pod_filter);
+                if icon_button(
+                    ui,
+                    p,
+                    ph::ARROW_CLOCKWISE,
+                    &t("refresh-resources"),
+                    !loading,
+                    false,
+                )
+                .clicked()
+                {
+                    refresh = true;
+                }
+                if namespaced {
+                    let current = self
+                        .namespace_filter
+                        .clone()
+                        .unwrap_or_else(|| t("all-namespaces"));
+                    let caption = widgets::with_emoji(
+                        crate::nav::emoji("nav-namespaces"),
+                        &format!("{}  {}", shorten_name(&current, 24), ph::CARET_DOWN),
+                    );
+                    ui.menu_button(caption, |ui| {
+                        ui.set_min_width(200.0);
+                        let all = self.namespace_filter.is_none();
+                        if widgets::menu_choice(ui, &t("all-namespaces"), all) {
+                            self.namespace_filter = None;
                         }
-                        ui.label(
-                            RichText::new(format!("{count} {}", t("items-label")))
-                                .size(12.0)
-                                .color(p.text_primary),
-                        );
+                        for namespace in &namespaces {
+                            let picked = self.namespace_filter.as_ref() == Some(namespace);
+                            if widgets::menu_choice(ui, namespace, picked) {
+                                self.namespace_filter = Some(namespace.clone());
+                            }
+                        }
                     });
-                });
-            });
+                }
+            },
+        );
         refresh
     }
 
@@ -7325,60 +7370,64 @@ impl KubecraftApp {
                 if nav_leaf_key(section) == Some(key.as_str())
                     && let Some(page) = section.page
                 {
-                    entries.push((section.title_key, section.icon, page));
+                    entries.push((section.title_key, section.emoji, page));
                 }
                 for child in &section.children {
                     if child.title_key == key.as_str() {
-                        entries.push((child.title_key, section.icon, child.page));
+                        entries.push((
+                            child.title_key,
+                            crate::nav::emoji(child.title_key),
+                            child.page,
+                        ));
                     }
                 }
             }
         }
         let mut clicked_page = None;
         let mut toggled = None;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(16)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(t("nav-favorites"))
-                                .size(20.0)
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(10.0);
-                        if entries.is_empty() {
-                            ui.label(RichText::new(t("favorites-empty")).color(p.text_primary));
-                            return;
-                        }
-                        for (title_key, icon, page) in &entries {
-                            let (response, unpin) = nav_row(
-                                ui,
-                                p,
-                                Some(icon),
-                                &t(title_key),
-                                self.page == *page,
-                                false,
-                                0.0,
-                                None,
-                                true,
-                                true,
-                            );
-                            if unpin {
-                                toggled = Some((*title_key).to_owned());
-                            } else if response.clicked() {
-                                clicked_page = Some(*page);
-                            }
-                        }
-                    });
+        widgets::page_frame(p).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            widgets::card_frame(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                widgets::page_title(
+                    ui,
+                    p,
+                    crate::nav::emoji("nav-favorites"),
+                    &t("nav-favorites"),
+                );
+                ui.add_space(10.0);
+                if entries.is_empty() {
+                    widgets::empty_state(
+                        ui,
+                        p,
+                        crate::nav::emoji("nav-favorites"),
+                        &t("favorites-empty"),
+                    );
+                    return;
+                }
+                for (title_key, mark, page) in &entries {
+                    let label = t(title_key);
+                    let pin_label = pin_label(&label, true);
+                    let (response, unpin) = widgets::nav_row(
+                        ui,
+                        p,
+                        widgets::NavRow {
+                            emoji: mark,
+                            label: &label,
+                            active: self.page == *page,
+                            child: false,
+                            expanded: None,
+                            favorite: Some((true, pin_label.as_str())),
+                        },
+                    );
+                    if unpin {
+                        toggled = Some((*title_key).to_owned());
+                    } else if response.clicked() {
+                        clicked_page = Some(*page);
+                    }
+                }
             });
+        });
         if let Some(key) = toggled {
             self.favorites.retain(|item| item != &key);
             let _ = kubecraft_core::favorites::save_favorites(&self.favorites);
@@ -7398,28 +7447,29 @@ impl KubecraftApp {
         let pending = pods.iter().filter(|pod| pod.phase == "Pending").count();
         let failed = pods.iter().filter(|pod| pod.phase == "Failed").count();
         let mut clicked = None;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.label(
-                    RichText::new(t("nav-workloads-overview"))
-                        .size(20.0)
-                        .strong()
-                        .color(p.text_accent),
-                );
-                ui.add_space(6.0);
-                ui.label(RichText::new(t("workloads-overview-hint")).color(p.text_secondary));
-                ui.add_space(12.0);
-                let width = ((ui.available_width() - 16.0) / 2.0).max(220.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    card(ui, p, width, &t("overview-pods-card"), |ui| {
+        widgets::page_frame(p).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            widgets::page_title(
+                ui,
+                p,
+                crate::nav::emoji("nav-workloads-overview"),
+                &t("nav-workloads-overview"),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(t("workloads-overview-hint")).color(p.text_secondary));
+            ui.add_space(12.0);
+            let width = ((ui.available_width() - 16.0) / 2.0).max(220.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                card(
+                    ui,
+                    p,
+                    width,
+                    &widgets::with_emoji(crate::nav::emoji("nav-pods"), &t("overview-pods-card")),
+                    |ui| {
                         ui.label(
                             RichText::new(total.to_string())
-                                .size(28.0)
-                                .strong()
+                                .size(text::DISPLAY)
                                 .color(p.text_accent),
                         );
                         ui.label(
@@ -7429,14 +7479,29 @@ impl KubecraftApp {
                                 t("overview-pending"),
                                 t("overview-failed")
                             ))
-                            .size(13.0)
+                            .size(text::DENSE)
                             .color(p.text_primary),
                         );
-                        if ui.button(t("overview-view-pods")).clicked() {
+                        ui.add_space(8.0);
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Default,
+                                crate::nav::emoji("nav-pods"),
+                                &t("overview-view-pods"),
+                            ))
+                            .clicked()
+                        {
                             clicked = Some(Page::Resource("nav-pods"));
                         }
-                    });
-                    card(ui, p, width, &t("nav-workloads"), |ui| {
+                    },
+                );
+                card(
+                    ui,
+                    p,
+                    width,
+                    &widgets::with_emoji(crate::nav::emoji("nav-workloads"), &t("nav-workloads")),
+                    |ui| {
                         for (label_key, page) in [
                             ("nav-deployments", "nav-deployments"),
                             ("nav-daemonsets", "nav-daemonsets"),
@@ -7450,7 +7515,7 @@ impl KubecraftApp {
                                     egui::Button::new(
                                         RichText::new(format!(
                                             "{}  {}",
-                                            ph::CARET_RIGHT,
+                                            crate::nav::emoji(page),
                                             t(label_key)
                                         ))
                                         .color(p.color_info),
@@ -7462,9 +7527,10 @@ impl KubecraftApp {
                                 clicked = Some(Page::Resource(page));
                             }
                         }
-                    });
-                });
+                    },
+                );
             });
+        });
         if let Some(page) = clicked {
             self.open_page(page);
         }
@@ -7478,242 +7544,218 @@ impl KubecraftApp {
         let mut reload = false;
         let mut run_command: Option<(String, String)> = None;
         let mut action: Option<String> = None;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(16)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t("extensions-title"))
-                                    .size(20.0)
-                                    .strong()
-                                    .color(p.text_accent),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(
-                                    ui,
-                                    p,
-                                    ph::ARROW_CLOCKWISE,
-                                    &t("extensions-refresh"),
-                                    !reloading,
-                                    reloading,
-                                )
-                                .clicked()
-                                {
-                                    reload = true;
-                                }
-                                if reloading {
-                                    ui.spinner();
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("{}: {folder}", t("extensions-folder")))
-                                .size(12.0)
-                                .color(p.text_primary),
-                        );
-                        if !errors.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(t("extensions-errors"))
-                                    .strong()
-                                    .color(p.color_soft_error),
-                            );
-                            for error in &errors {
-                                ui.label(
-                                    RichText::new(error.as_str())
-                                        .size(12.0)
-                                        .color(p.color_soft_error),
-                                );
-                            }
+        widgets::page_frame(p).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            widgets::card_frame(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    widgets::page_title(
+                        ui,
+                        p,
+                        crate::nav::emoji("nav-extensions"),
+                        &t("extensions-title"),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            p,
+                            ph::ARROW_CLOCKWISE,
+                            &t("extensions-refresh"),
+                            !reloading,
+                            reloading,
+                        )
+                        .clicked()
+                        {
+                            reload = true;
                         }
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(t("extensions-commands"))
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(6.0);
-                        if commands.is_empty() {
-                            ui.label(RichText::new(t("extensions-empty")).color(p.text_primary));
-                        } else {
-                            for command in &commands {
-                                Frame::new()
-                                    .fill(p.layout_bg)
-                                    .corner_radius(3.0)
-                                    .inner_margin(8)
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(command.title.as_str())
-                                                        .strong()
-                                                        .color(p.text_accent),
-                                                );
-                                                if let Some(description) = &command.description {
-                                                    ui.label(
-                                                        RichText::new(description.as_str())
-                                                            .size(12.0)
-                                                            .color(p.text_primary),
-                                                    );
-                                                }
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {}",
-                                                        command.extension_id, command.id
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(p.text_primary),
-                                                );
-                                            });
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if ui.button(t("extensions-run")).clicked() {
-                                                        run_command = Some((
-                                                            command.extension_id.clone(),
-                                                            command.id.clone(),
-                                                        ));
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                                ui.add_space(6.0);
-                            }
-                        }
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        if self.extension_loading {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new(t("extensions-loading")).color(p.text_primary),
-                                );
-                            });
-                        } else {
-                            match (&self.extension_selection, &self.extension_view) {
-                                (Some((ext, cmd)), Some(Ok(output))) => {
-                                    ui.label(
-                                        RichText::new(format!("{ext} · {cmd}"))
-                                            .size(11.0)
-                                            .color(p.text_primary),
-                                    );
-                                    ui.add_space(6.0);
-                                    for node in &output.nodes {
-                                        match node {
-                                            UiNode::Heading(text) => {
-                                                ui.label(
-                                                    RichText::new(text.as_str())
-                                                        .size(18.0)
-                                                        .strong()
-                                                        .color(p.text_accent),
-                                                );
-                                            }
-                                            UiNode::Text(text) => {
-                                                ui.label(
-                                                    RichText::new(text.as_str())
-                                                        .color(p.text_primary),
-                                                );
-                                            }
-                                            UiNode::Badge(text) => {
-                                                Frame::new()
-                                                    .fill(p.primary)
-                                                    .corner_radius(8.0)
-                                                    .inner_margin(Margin::symmetric(8, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(text.as_str())
-                                                                .size(11.0)
-                                                                .color(p.text_on_primary),
-                                                        );
-                                                    });
-                                            }
-                                            UiNode::Button { id, label } => {
-                                                if ui.button(label.as_str()).clicked() {
-                                                    action = Some(id.clone());
-                                                }
-                                            }
-                                            UiNode::Table { columns, rows } => {
-                                                egui::Grid::new(format!("ext-table-{cmd}"))
-                                                    .num_columns(columns.len().max(1))
-                                                    .striped(true)
-                                                    .spacing([18.0, 6.0])
-                                                    .show(ui, |ui| {
-                                                        for column in columns {
-                                                            ui.label(
-                                                                RichText::new(column.as_str())
-                                                                    .strong()
-                                                                    .color(p.text_accent),
-                                                            );
-                                                        }
-                                                        ui.end_row();
-                                                        for row in rows {
-                                                            for index in 0..columns.len() {
-                                                                let text = row
-                                                                    .get(index)
-                                                                    .map(String::as_str)
-                                                                    .unwrap_or("—");
-                                                                ui.label(
-                                                                    RichText::new(text)
-                                                                        .size(13.0)
-                                                                        .color(p.text_primary),
-                                                                );
-                                                            }
-                                                            ui.end_row();
-                                                        }
-                                                    });
-                                            }
-                                        }
-                                        ui.add_space(6.0);
-                                    }
-                                    if !output.logs.is_empty() {
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(t("extensions-logs"))
-                                                .size(12.0)
-                                                .strong()
-                                                .color(p.text_primary),
-                                        );
-                                        for line in &output.logs {
-                                            ui.label(
-                                                RichText::new(line.as_str())
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(p.text_primary),
-                                            );
-                                        }
-                                    }
-                                }
-                                (Some(_), Some(Err(error))) => {
-                                    ui.label(
-                                        RichText::new(t("extensions-render-error"))
-                                            .strong()
-                                            .color(p.color_soft_error),
-                                    );
-                                    ui.label(
-                                        RichText::new(error.as_str()).color(p.color_soft_error),
-                                    );
-                                }
-                                _ => {
-                                    ui.label(
-                                        RichText::new(t("extensions-no-view"))
-                                            .color(p.text_primary),
-                                    );
-                                }
-                            }
+                        if reloading {
+                            ui.spinner();
                         }
                     });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{}: {folder}", t("extensions-folder")))
+                        .size(text::SMALL)
+                        .color(p.text_primary),
+                );
+                if !errors.is_empty() {
+                    ui.add_space(8.0);
+                    widgets::banner(
+                        ui,
+                        p,
+                        Level::Error,
+                        &t("extensions-errors"),
+                        &errors.join(
+                            "
+",
+                        ),
+                        |_| {},
+                    );
+                }
+                ui.add_space(12.0);
+                widgets::section_title(ui, p, emoji::RUN, &t("extensions-commands"));
+                ui.add_space(6.0);
+                if commands.is_empty() {
+                    widgets::empty_state(
+                        ui,
+                        p,
+                        crate::nav::emoji("nav-extensions"),
+                        &t("extensions-empty"),
+                    );
+                } else {
+                    for command in &commands {
+                        widgets::inset_frame(p).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(command.title.as_str()).color(p.text_accent),
+                                    );
+                                    if let Some(description) = &command.description {
+                                        ui.label(
+                                            RichText::new(description.as_str())
+                                                .size(text::SMALL)
+                                                .color(p.text_primary),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            command.extension_id, command.id
+                                        ))
+                                        .size(text::SMALL)
+                                        .color(p.text_primary),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(widgets::button(
+                                            p,
+                                            ButtonKind::Primary,
+                                            emoji::RUN,
+                                            &t("extensions-run"),
+                                        ))
+                                        .clicked()
+                                    {
+                                        run_command = Some((
+                                            command.extension_id.clone(),
+                                            command.id.clone(),
+                                        ));
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+                if self.extension_loading {
+                    widgets::loading(ui, p, &t("extensions-loading"));
+                } else {
+                    match (&self.extension_selection, &self.extension_view) {
+                        (Some((ext, cmd)), Some(Ok(output))) => {
+                            ui.label(
+                                RichText::new(format!("{ext} · {cmd}"))
+                                    .size(text::SMALL)
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            for node in &output.nodes {
+                                match node {
+                                    UiNode::Heading(text) => {
+                                        ui.label(
+                                            RichText::new(text.as_str())
+                                                .size(text::HEADING)
+                                                .color(p.text_accent),
+                                        );
+                                    }
+                                    UiNode::Text(text) => {
+                                        ui.label(
+                                            RichText::new(text.as_str()).color(p.text_primary),
+                                        );
+                                    }
+                                    UiNode::Badge(text) => {
+                                        Frame::new()
+                                            .fill(p.primary_fill)
+                                            .corner_radius(radius::CARD)
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(text.as_str())
+                                                        .size(text::SMALL)
+                                                        .color(p.text_on_primary),
+                                                );
+                                            });
+                                    }
+                                    UiNode::Button { id, label } => {
+                                        if ui.button(label.as_str()).clicked() {
+                                            action = Some(id.clone());
+                                        }
+                                    }
+                                    UiNode::Table { columns, rows } => {
+                                        egui::Grid::new(format!("ext-table-{cmd}"))
+                                            .num_columns(columns.len().max(1))
+                                            .striped(true)
+                                            .spacing([18.0, 6.0])
+                                            .show(ui, |ui| {
+                                                for column in columns {
+                                                    ui.label(
+                                                        RichText::new(column.as_str())
+                                                            .color(p.text_accent),
+                                                    );
+                                                }
+                                                ui.end_row();
+                                                for row in rows {
+                                                    for index in 0..columns.len() {
+                                                        let text = row
+                                                            .get(index)
+                                                            .map(String::as_str)
+                                                            .unwrap_or("—");
+                                                        ui.label(
+                                                            RichText::new(text)
+                                                                .size(text::DENSE)
+                                                                .color(p.text_primary),
+                                                        );
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    }
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if !output.logs.is_empty() {
+                                ui.add_space(8.0);
+                                widgets::section_title(ui, p, emoji::LOGS, &t("extensions-logs"));
+                                for line in &output.logs {
+                                    ui.label(
+                                        RichText::new(line.as_str())
+                                            .monospace()
+                                            .size(text::SMALL)
+                                            .color(p.text_primary),
+                                    );
+                                }
+                            }
+                        }
+                        (Some(_), Some(Err(error))) => {
+                            widgets::banner(
+                                ui,
+                                p,
+                                Level::Error,
+                                &t("extensions-render-error"),
+                                error,
+                                |_| {},
+                            );
+                        }
+                        _ => {
+                            widgets::empty_state(ui, p, emoji::RUN, &t("extensions-no-view"));
+                        }
+                    }
+                }
             });
+        });
         if reload {
             self.reload_extension_host(ui.ctx());
         } else if let Some((ext, cmd)) = run_command {
@@ -7774,100 +7816,94 @@ impl KubecraftApp {
     fn mcp_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut reload_clicked = false;
         let mut retry_clicked = false;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(t("mcp-title"))
-                                .size(22.0)
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.label(
-                            RichText::new(t("mcp-intro"))
-                                .size(12.0)
-                                .color(p.text_primary),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let pending = self.mcp_pending_approvals.len();
-                        for tab in [McpTab::Clients, McpTab::Activity, McpTab::Access] {
-                            let label = if tab == McpTab::Activity && pending > 0 {
-                                text_with_args(
-                                    "mcp-tab-activity-pending",
-                                    &[("count", pending.to_string())],
-                                )
-                            } else {
-                                match tab {
-                                    McpTab::Access => t("mcp-tab-access"),
-                                    McpTab::Activity => t("mcp-tab-activity"),
-                                    McpTab::Clients => t("mcp-tab-clients"),
-                                }
-                            };
-                            if mcp_tab_button(ui, p, &label, self.mcp_tab == tab).clicked() {
-                                self.mcp_tab = tab;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                if let Some(error) = self.mcp_error.clone() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(t("mcp-policy-error"))
-                            .strong()
-                            .color(p.color_soft_error),
-                    );
-                    ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
-                    if self.mcp_save_failed
-                        && !self.mcp_load_failed
-                        && ui
-                            .add_enabled(
-                                !self.mcp_save_blocking(),
-                                egui::Button::new(t("mcp-retry-save")),
-                            )
-                            .clicked()
-                    {
-                        retry_clicked = true;
-                    }
-                }
-                if let Some(error) = self.mcp_runtime_error.clone() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(error).size(12.0).color(p.color_soft_error));
-                }
-                if self.mcp_load_failed {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(t("mcp-policy-reload-help"))
-                            .size(12.0)
-                            .color(p.text_primary),
-                    );
-                    if ui.button(t("mcp-policy-reload")).clicked() {
-                        reload_clicked = true;
-                    }
-                } else {
-                    ui.add_space(8.0);
-                    match self.mcp_tab {
-                        McpTab::Access => self.mcp_access_ui(ui, p),
-                        McpTab::Activity => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("mcp-activity-scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.mcp_activity_ui(ui, p));
-                        }
-                        McpTab::Clients => {
-                            egui::ScrollArea::vertical()
-                                .id_salt("mcp-clients-scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.mcp_clients_ui(ui, p));
-                        }
+        widgets::page_frame(p).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.horizontal_wrapped(|ui| {
+                widgets::page_title(ui, p, crate::nav::emoji("nav-mcp"), &t("mcp-title"));
+                ui.add_space(12.0);
+                let pending = self.mcp_pending_approvals.len();
+                for tab in [McpTab::Access, McpTab::Activity, McpTab::Clients] {
+                    let (mark, label) = match tab {
+                        McpTab::Access => (emoji::LOCK, t("mcp-tab-access")),
+                        McpTab::Activity if pending > 0 => (
+                            emoji::WARNING,
+                            text_with_args(
+                                "mcp-tab-activity-pending",
+                                &[("count", pending.to_string())],
+                            ),
+                        ),
+                        McpTab::Activity => (emoji::LOGS, t("mcp-tab-activity")),
+                        McpTab::Clients => (emoji::TERMINAL, t("mcp-tab-clients")),
+                    };
+                    if widgets::segment(ui, p, mark, &label, self.mcp_tab == tab) {
+                        self.mcp_tab = tab;
                     }
                 }
             });
+            ui.add_space(4.0);
+            widgets::note(ui, p, &t("mcp-intro"));
+            ui.add_space(10.0);
+            if let Some(error) = self.mcp_error.clone() {
+                ui.add_space(6.0);
+                widgets::banner(ui, p, Level::Error, &t("mcp-policy-error"), &error, |_| {});
+                if self.mcp_save_failed
+                    && !self.mcp_load_failed
+                    && ui
+                        .add_enabled(
+                            !self.mcp_save_blocking(),
+                            widgets::button(
+                                p,
+                                ButtonKind::Default,
+                                emoji::REFRESH,
+                                &t("mcp-retry-save"),
+                            ),
+                        )
+                        .clicked()
+                {
+                    retry_clicked = true;
+                }
+            }
+            if let Some(error) = self.mcp_runtime_error.clone() {
+                ui.add_space(6.0);
+                widgets::message(ui, p, Level::Error, &error);
+            }
+            if self.mcp_load_failed {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(t("mcp-policy-reload-help"))
+                        .size(text::DENSE)
+                        .color(p.text_primary),
+                );
+                if ui
+                    .add(widgets::button(
+                        p,
+                        ButtonKind::Default,
+                        emoji::REFRESH,
+                        &t("mcp-policy-reload"),
+                    ))
+                    .clicked()
+                {
+                    reload_clicked = true;
+                }
+            } else {
+                ui.add_space(8.0);
+                match self.mcp_tab {
+                    McpTab::Access => self.mcp_access_ui(ui, p),
+                    McpTab::Activity => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("mcp-activity-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.mcp_activity_ui(ui, p));
+                    }
+                    McpTab::Clients => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("mcp-clients-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.mcp_clients_ui(ui, p));
+                    }
+                }
+            }
+        });
         if reload_clicked {
             self.reload_mcp_policy();
         } else if retry_clicked {
@@ -7896,14 +7932,10 @@ impl KubecraftApp {
             self.mcp_rule_editor = None;
         }
         if entries.is_empty() {
-            Frame::new()
-                .fill(p.content_bg)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(3.0)
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.label(RichText::new(t("mcp-empty")).color(p.text_primary));
-                });
+            widgets::card_frame(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(t("mcp-empty")).color(p.text_primary));
+            });
             return;
         }
         let now = now_unix();
@@ -7927,7 +7959,7 @@ impl KubecraftApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(t("mcp-cluster-selector"))
-                    .size(12.0)
+                    .size(text::DENSE)
                     .color(p.text_primary),
             );
             egui::ComboBox::from_id_salt("mcp-cluster-selector")
@@ -7970,10 +8002,11 @@ impl KubecraftApp {
                         ("write", write_count.to_string()),
                     ],
                 ))
-                .size(12.0)
+                .size(text::DENSE)
                 .color(p.text_primary),
             );
         });
+        ui.add_space(8.0);
         if let Some(name) = choose {
             self.mcp_selected_context = Some(name);
             self.invalidate_mcp_diagnostics();
@@ -8024,257 +8057,217 @@ impl KubecraftApp {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(left_width);
-                        Frame::new()
-                            .fill(p.content_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(4.0)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(t("mcp-access-title"))
-                                            .strong()
-                                            .color(p.text_accent),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let was_enabled = draft.enabled;
-                                        if ui
-                                            .add_enabled(
-                                                !saving,
-                                                egui::Checkbox::new(
-                                                    &mut draft.enabled,
-                                                    t("mcp-enabled"),
-                                                ),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                            if !was_enabled
-                                                && draft.enabled
-                                                && draft.mode == McpMode::Disabled
-                                                && draft
-                                                    .namespace_rules
-                                                    .iter()
-                                                    .all(|rule| rule.mode == McpMode::Disabled)
-                                            {
-                                                draft.apply_profile(McpProfile::Observation);
-                                            }
-                                        }
-                                    });
-                                });
-                                if !draft.enabled {
-                                    ui.label(
-                                        RichText::new(t("mcp-disabled-hint"))
-                                            .size(11.0)
-                                            .color(p.text_primary),
-                                    );
-                                }
-                                if binding_changed {
-                                    ui.label(
-                                        RichText::new(t("mcp-binding-mismatch"))
-                                            .size(11.0)
-                                            .color(p.color_warning),
-                                    );
-                                }
-                                if let Some(error) = &draft_error {
-                                    ui.label(
-                                        RichText::new(error.as_str())
-                                            .size(11.0)
-                                            .color(p.color_soft_error),
-                                    );
-                                }
-                                ui.add_space(8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(t("mcp-profile"))
-                                            .size(12.0)
-                                            .color(p.text_primary),
-                                    );
-                                    let current_profile = draft.profile();
-                                    for profile in [McpProfile::Observation, McpProfile::Debug] {
-                                        let (label_key, help_key) = match profile {
-                                            McpProfile::Observation => (
-                                                "mcp-profile-observation",
-                                                "mcp-profile-observation-help",
-                                            ),
-                                            McpProfile::Debug => {
-                                                ("mcp-profile-debug", "mcp-profile-debug-help")
-                                            }
-                                        };
-                                        let selected = current_profile == Some(profile);
-                                        let response = ui
-                                            .add_enabled(
-                                                draft.enabled && !saving,
-                                                mcp_choice_button(
-                                                    p,
-                                                    &t(label_key),
-                                                    selected,
-                                                    false,
-                                                ),
-                                            )
-                                            .on_hover_text(t(help_key));
-                                        if response.clicked() && !selected {
-                                            pending_profile = Some(profile);
-                                        }
-                                    }
-                                    let custom = current_profile.is_none();
+                        widgets::card_frame(p).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                widgets::section_title(ui, p, emoji::LOCK, &t("mcp-access-title"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let was_enabled = draft.enabled;
                                     if ui
                                         .add_enabled(
-                                            false,
-                                            mcp_choice_button(
-                                                p,
-                                                &t("mcp-profile-custom"),
-                                                custom,
-                                                false,
+                                            !saving,
+                                            egui::Checkbox::new(
+                                                &mut draft.enabled,
+                                                t("mcp-enabled"),
                                             ),
                                         )
-                                        .on_hover_text(t("mcp-profile-observation-help"))
-                                        .clicked()
-                                    {}
+                                        .changed()
+                                    {
+                                        changed = true;
+                                        if !was_enabled
+                                            && draft.enabled
+                                            && draft.mode == McpMode::Disabled
+                                            && draft
+                                                .namespace_rules
+                                                .iter()
+                                                .all(|rule| rule.mode == McpMode::Disabled)
+                                        {
+                                            draft.apply_profile(McpProfile::Observation);
+                                        }
+                                    }
                                 });
-                                if draft.enabled {
-                                    let mode = draft.summary_mode_at(now);
-                                    ui.label(
-                                        RichText::new(text_with_args(
-                                            "mcp-effective",
-                                            &[("mode", mcp_mode_label(mode))],
-                                        ))
-                                        .size(11.0)
+                            });
+                            if !draft.enabled {
+                                widgets::note(ui, p, &t("mcp-disabled-hint"));
+                            }
+                            if binding_changed {
+                                widgets::message(ui, p, Level::Warning, &t("mcp-binding-mismatch"));
+                            }
+                            if let Some(error) = &draft_error {
+                                widgets::message(ui, p, Level::Error, error.as_str());
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(t("mcp-profile"))
+                                        .size(text::DENSE)
                                         .color(p.text_primary),
-                                    );
-                                    if draft.is_expired_at(now) {
-                                        ui.label(
-                                            RichText::new(t("mcp-expired"))
-                                                .size(11.0)
-                                                .color(p.color_warning),
-                                        );
+                                );
+                                let current_profile = draft.profile();
+                                for profile in [McpProfile::Observation, McpProfile::Debug] {
+                                    let (mark, label_key, help_key) = match profile {
+                                        McpProfile::Observation => (
+                                            emoji::SEARCH,
+                                            "mcp-profile-observation",
+                                            "mcp-profile-observation-help",
+                                        ),
+                                        McpProfile::Debug => (
+                                            emoji::TOOLS,
+                                            "mcp-profile-debug",
+                                            "mcp-profile-debug-help",
+                                        ),
+                                    };
+                                    let selected = current_profile == Some(profile);
+                                    let clicked = ui
+                                        .add_enabled_ui(draft.enabled && !saving, |ui| {
+                                            widgets::segment(ui, p, mark, &t(label_key), selected)
+                                        });
+                                    clicked.response.on_hover_text(t(help_key));
+                                    if clicked.inner && !selected {
+                                        pending_profile = Some(profile);
                                     }
                                 }
-                            });
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(p.content_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(4.0)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(t("mcp-namespace-access"))
-                                            .strong()
-                                            .color(p.text_accent),
+                                let custom = current_profile.is_none();
+                                ui.add_enabled_ui(false, |ui| {
+                                    widgets::segment(
+                                        ui,
+                                        p,
+                                        emoji::EDIT,
+                                        &t("mcp-profile-custom"),
+                                        custom,
                                     );
+                                });
+                            });
+                            if draft.enabled {
+                                let mode = draft.summary_mode_at(now);
+                                widgets::note(
+                                    ui,
+                                    p,
+                                    &text_with_args(
+                                        "mcp-effective",
+                                        &[("mode", mcp_mode_label(mode))],
+                                    ),
+                                );
+                                if draft.is_expired_at(now) {
+                                    widgets::message(ui, p, Level::Warning, &t("mcp-expired"));
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                        widgets::card_frame(p).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                widgets::section_title(
+                                    ui,
+                                    p,
+                                    crate::nav::emoji("nav-namespaces"),
+                                    &t("mcp-namespace-access"),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            draft.enabled && !saving,
+                                            widgets::button(
+                                                p,
+                                                ButtonKind::Default,
+                                                emoji::ADD,
+                                                &t("mcp-add-rule"),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_editor = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.add_enabled_ui(draft.enabled && !saving, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(t("mcp-default-rule"))
+                                                .color(p.text_accent),
+                                        );
+                                    });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                draft.enabled && !saving,
-                                                egui::Button::new(t("mcp-add-rule")),
-                                            )
-                                            .clicked()
-                                        {
-                                            open_editor = true;
+                                        if mcp_mode_selector(ui, p, &mut draft.mode) {
+                                            changed = true;
                                         }
                                     });
                                 });
-                                ui.add_space(4.0);
-                                ui.separator();
-                                ui.add_enabled_ui(draft.enabled && !saving, |ui| {
+                                widgets::note(ui, p, &t("mcp-default-rule-help"));
+                                let mut remove_index: Option<usize> = None;
+                                for index in 0..draft.namespace_rules.len() {
+                                    ui.add_space(2.0);
+                                    ui.separator();
+                                    let pattern = draft.namespace_rules[index].pattern.clone();
+                                    let is_exact = draft.namespace_rules[index].is_exact();
+                                    let blocked =
+                                        draft.namespace_rules[index].mode == McpMode::Disabled;
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
-                                                RichText::new(t("mcp-default-rule"))
-                                                    .strong()
+                                                RichText::new(pattern.as_str())
                                                     .color(p.text_accent),
                                             );
-                                            ui.label(
-                                                RichText::new(t("mcp-default-rule-help"))
-                                                    .size(11.0)
-                                                    .color(p.text_primary),
-                                            );
+                                            let subtitle = if blocked {
+                                                t("mcp-rule-blocked")
+                                            } else if is_exact {
+                                                t("mcp-rule-subtitle-exact")
+                                            } else {
+                                                t("mcp-rule-subtitle-pattern")
+                                            };
+                                            widgets::note(ui, p, &subtitle);
                                         });
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                if mcp_mode_selector(ui, p, &mut draft.mode) {
+                                                if icon_button(
+                                                    ui,
+                                                    p,
+                                                    ph::X,
+                                                    &t("mcp-rule-remove"),
+                                                    ui.is_enabled(),
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_index = Some(index);
+                                                }
+                                                if mcp_mode_selector(
+                                                    ui,
+                                                    p,
+                                                    &mut draft.namespace_rules[index].mode,
+                                                ) {
                                                     changed = true;
                                                 }
                                             },
                                         );
                                     });
-                                    let mut remove_index: Option<usize> = None;
-                                    for index in 0..draft.namespace_rules.len() {
-                                        ui.add_space(2.0);
-                                        ui.separator();
-                                        let pattern = draft.namespace_rules[index].pattern.clone();
-                                        let is_exact = draft.namespace_rules[index].is_exact();
-                                        let blocked =
-                                            draft.namespace_rules[index].mode == McpMode::Disabled;
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(pattern.as_str())
-                                                        .strong()
-                                                        .color(p.text_accent),
-                                                );
-                                                let subtitle = if blocked {
-                                                    t("mcp-rule-blocked")
-                                                } else if is_exact {
-                                                    t("mcp-rule-subtitle-exact")
-                                                } else {
-                                                    t("mcp-rule-subtitle-pattern")
-                                                };
-                                                ui.label(
-                                                    RichText::new(subtitle)
-                                                        .size(11.0)
-                                                        .color(p.text_primary),
-                                                );
-                                            });
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .small_button("×")
-                                                        .on_hover_text(t("mcp-rule-remove"))
-                                                        .clicked()
-                                                    {
-                                                        remove_index = Some(index);
-                                                    }
-                                                    if mcp_mode_selector(
-                                                        ui,
-                                                        p,
-                                                        &mut draft.namespace_rules[index].mode,
-                                                    ) {
-                                                        changed = true;
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                    if let Some(index) = remove_index {
-                                        draft.namespace_rules.remove(index);
-                                        changed = true;
-                                    }
-                                    let editor_matches = editor
-                                        .as_ref()
-                                        .is_some_and(|ed| ed.context == entry.info.name);
-                                    if editor_matches {
-                                        let mut ed = editor.take().expect("checked above");
-                                        ui.add_space(6.0);
-                                        ui.separator();
-                                        let mut keep_editor = true;
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(t("mcp-rule-pattern"))
-                                                    .size(12.0)
-                                                    .color(p.text_primary),
-                                            );
-                                            let completion_id = ui.make_persistent_id((
-                                                "mcp-rule-pattern-editor",
-                                                entry.info.name.as_str(),
-                                            ));
-                                            let completion = egui::CompletionPopup::new(
-                                                completion_id,
-                                            )
+                                }
+                                if let Some(index) = remove_index {
+                                    draft.namespace_rules.remove(index);
+                                    changed = true;
+                                }
+                                let editor_matches = editor
+                                    .as_ref()
+                                    .is_some_and(|ed| ed.context == entry.info.name);
+                                if editor_matches {
+                                    let mut ed = editor.take().expect("checked above");
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    let mut keep_editor = true;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(t("mcp-rule-pattern"))
+                                                .size(text::DENSE)
+                                                .color(p.text_primary),
+                                        );
+                                        let completion_id = ui.make_persistent_id((
+                                            "mcp-rule-pattern-editor",
+                                            entry.info.name.as_str(),
+                                        ));
+                                        let completion = egui::CompletionPopup::new(completion_id)
                                             .show(
                                                 ui,
                                                 egui::TextEdit::singleline(&mut ed.pattern)
@@ -8296,50 +8289,40 @@ impl KubecraftApp {
                                                         .collect()
                                                 },
                                             );
-                                            if completion.accepted.is_some() {
-                                                ed.error = None;
-                                            }
-                                            mcp_mode_selector(ui, p, &mut ed.mode);
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(t("mcp-rule-known-namespaces"))
-                                                    .size(11.0)
-                                                    .color(p.text_primary),
-                                            );
-                                            if namespaces_loading {
-                                                ui.spinner();
-                                                ui.label(
-                                                    RichText::new(t("mcp-namespaces-loading"))
-                                                        .size(11.0)
-                                                        .color(p.text_primary),
-                                                );
-                                            } else if let Some(error) = &namespace_error {
-                                                ui.label(
-                                                    RichText::new(t("mcp-namespaces-unavailable"))
-                                                        .size(11.0)
-                                                        .color(p.color_soft_error),
-                                                )
-                                                .on_hover_text(error.as_str());
-                                            } else if namespace_options.is_empty() {
-                                                ui.label(
-                                                    RichText::new(t("mcp-namespaces-empty"))
-                                                        .size(11.0)
-                                                        .color(p.text_primary),
-                                                );
+                                        if completion.accepted.is_some() {
+                                            ed.error = None;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| mcp_mode_selector(ui, p, &mut ed.mode));
+                                    ui.horizontal_wrapped(|ui| {
+                                        widgets::note(ui, p, &t("mcp-rule-known-namespaces"));
+                                        if namespaces_loading {
+                                            widgets::loading(ui, p, &t("mcp-namespaces-loading"));
+                                        } else if let Some(error) = &namespace_error {
+                                            widgets::message(
+                                                ui,
+                                                p,
+                                                Level::Error,
+                                                &t("mcp-namespaces-unavailable"),
+                                            )
+                                            .on_hover_text(error.as_str());
+                                        } else if namespace_options.is_empty() {
+                                            widgets::note(ui, p, &t("mcp-namespaces-empty"));
+                                        } else {
+                                            let selected = if ed.pattern.trim().is_empty() {
+                                                t("mcp-rule-pick-namespace")
                                             } else {
-                                                let selected = if ed.pattern.trim().is_empty() {
-                                                    t("mcp-rule-pick-namespace")
-                                                } else {
-                                                    ed.pattern.clone()
-                                                };
-                                                egui::ComboBox::from_id_salt((
-                                                    "mcp-rule-namespace-combo",
-                                                    entry.info.name.as_str(),
-                                                ))
-                                                .selected_text(selected)
-                                                .width(180.0)
-                                                .show_ui(ui, |ui| {
+                                                ed.pattern.clone()
+                                            };
+                                            egui::ComboBox::from_id_salt((
+                                                "mcp-rule-namespace-combo",
+                                                entry.info.name.as_str(),
+                                            ))
+                                            .selected_text(selected)
+                                            .width(180.0)
+                                            .show_ui(
+                                                ui,
+                                                |ui| {
                                                     for namespace in &namespace_options {
                                                         if ui
                                                             .selectable_label(
@@ -8352,234 +8335,199 @@ impl KubecraftApp {
                                                             ed.error = None;
                                                         }
                                                     }
-                                                });
-                                            }
-                                            if ui
-                                                .small_button(ph::ARROW_CLOCKWISE)
-                                                .on_hover_text(t("mcp-namespaces-reload"))
-                                                .clicked()
-                                            {
-                                                reload_namespaces = true;
-                                            }
-                                            if ui.button(t("mcp-rule-add")).clicked() {
-                                                let pattern = ed.pattern.trim().to_owned();
-                                                let duplicate = draft
-                                                    .namespace_rules
-                                                    .iter()
-                                                    .any(|rule| rule.pattern == pattern);
-                                                if !kubecraft_core::mcp::is_valid_namespace_pattern(
-                                                    &pattern,
-                                                ) {
-                                                    ed.error = Some(t("mcp-rule-invalid"));
-                                                } else if duplicate {
-                                                    ed.error = Some(t("mcp-rule-duplicate"));
-                                                } else {
-                                                    draft.namespace_rules.push(
-                                                        kubecraft_core::mcp::NamespaceRule {
-                                                            pattern,
-                                                            mode: ed.mode,
-                                                        },
-                                                    );
-                                                    changed = true;
-                                                    keep_editor = false;
-                                                }
-                                            }
-                                            if ui.button(t("mcp-cancel")).clicked() {
-                                                keep_editor = false;
-                                            }
-                                        });
-                                        if let Some(error) = &ed.error {
-                                            ui.label(
-                                                RichText::new(error.as_str())
-                                                    .size(11.0)
-                                                    .color(p.color_soft_error),
+                                                },
                                             );
                                         }
-                                        if keep_editor {
-                                            editor = Some(ed);
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            ph::ARROW_CLOCKWISE,
+                                            &t("mcp-namespaces-reload"),
+                                            ui.is_enabled(),
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            reload_namespaces = true;
                                         }
+                                        if ui
+                                            .add(widgets::button(
+                                                p,
+                                                ButtonKind::Default,
+                                                emoji::ADD,
+                                                &t("mcp-rule-add"),
+                                            ))
+                                            .clicked()
+                                        {
+                                            let pattern = ed.pattern.trim().to_owned();
+                                            let duplicate = draft
+                                                .namespace_rules
+                                                .iter()
+                                                .any(|rule| rule.pattern == pattern);
+                                            if !kubecraft_core::mcp::is_valid_namespace_pattern(
+                                                &pattern,
+                                            ) {
+                                                ed.error = Some(t("mcp-rule-invalid"));
+                                            } else if duplicate {
+                                                ed.error = Some(t("mcp-rule-duplicate"));
+                                            } else {
+                                                draft.namespace_rules.push(
+                                                    kubecraft_core::mcp::NamespaceRule {
+                                                        pattern,
+                                                        mode: ed.mode,
+                                                    },
+                                                );
+                                                changed = true;
+                                                keep_editor = false;
+                                            }
+                                        }
+                                        if ui.button(t("mcp-cancel")).clicked() {
+                                            keep_editor = false;
+                                        }
+                                    });
+                                    if let Some(error) = &ed.error {
+                                        widgets::message(ui, p, Level::Error, error.as_str());
                                     }
-                                    if open_editor && editor.is_none() {
-                                        editor = Some(McpRuleEditor {
-                                            context: entry.info.name.clone(),
-                                            pattern: String::new(),
-                                            mode: McpMode::ReadOnly,
-                                            error: None,
-                                        });
+                                    if keep_editor {
+                                        editor = Some(ed);
                                     }
-                                });
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(t("mcp-rule-specificity"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new(t("mcp-rule-mode-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
+                                }
+                                if open_editor && editor.is_none() {
+                                    editor = Some(McpRuleEditor {
+                                        context: entry.info.name.clone(),
+                                        pattern: String::new(),
+                                        mode: McpMode::ReadOnly,
+                                        error: None,
+                                    });
+                                }
                             });
+                            ui.add_space(4.0);
+                            widgets::note(ui, p, &t("mcp-rule-specificity"));
+                            widgets::note(ui, p, &t("mcp-rule-mode-help"));
+                        });
                     });
                     ui.add_space(16.0);
                     ui.vertical(|ui| {
                         ui.set_width(right_width);
-                        Frame::new()
-                            .fill(p.content_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(4.0)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(t("mcp-safeguards-write"))
-                                        .strong()
-                                        .color(p.text_accent),
-                                );
-                                ui.add_space(4.0);
-                                ui.separator();
-                                let controls = draft.enabled && !saving;
-                                if ui
-                                    .add_enabled(
-                                        controls,
-                                        egui::Checkbox::new(
-                                            &mut draft.confirm_writes,
-                                            t("mcp-confirm-writes"),
+                        widgets::card_frame(p).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            widgets::section_title(
+                                ui,
+                                p,
+                                emoji::SHIELD,
+                                &t("mcp-safeguards-write"),
+                            );
+                            ui.add_space(6.0);
+                            let controls = draft.enabled && !saving;
+                            if ui
+                                .add_enabled(
+                                    controls,
+                                    egui::Checkbox::new(
+                                        &mut draft.confirm_writes,
+                                        t("mcp-confirm-writes"),
+                                    ),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            widgets::note(ui, p, &t("mcp-confirm-writes-help"));
+                            ui.add_space(4.0);
+                            for (allowed, key) in [
+                                (&mut draft.allow_exec, "mcp-allow-exec"),
+                                (&mut draft.allow_port_forward, "mcp-allow-port-forward"),
+                            ] {
+                                changed |= ui
+                                    .add_enabled(controls, egui::Checkbox::new(allowed, t(key)))
+                                    .changed();
+                            }
+                            widgets::note(ui, p, &t("mcp-allow-exec-help"));
+                            ui.add_space(4.0);
+                            let mut expires = draft.write_expires_at.is_some();
+                            if ui
+                                .add_enabled(
+                                    controls,
+                                    egui::Checkbox::new(&mut expires, t("mcp-expire-write")),
+                                )
+                                .changed()
+                            {
+                                draft.write_expires_at =
+                                    if expires { Some(now + 3600) } else { None };
+                                changed = true;
+                            }
+                            widgets::note(ui, p, &t("mcp-expire-write-help"));
+                            if let Some(deadline) = draft.write_expires_at {
+                                if now >= deadline {
+                                    widgets::message(ui, p, Level::Warning, &t("mcp-expired"));
+                                } else {
+                                    let minutes = ((deadline - now) as u64).div_ceil(60).max(1);
+                                    widgets::note(
+                                        ui,
+                                        p,
+                                        &text_with_args(
+                                            "mcp-expires-in",
+                                            &[("minutes", minutes.to_string())],
                                         ),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label(
-                                    RichText::new(t("mcp-confirm-writes-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.add_space(4.0);
-                                for (allowed, key) in [
-                                    (&mut draft.allow_exec, "mcp-allow-exec"),
-                                    (&mut draft.allow_port_forward, "mcp-allow-port-forward"),
-                                ] {
-                                    changed |= ui
-                                        .add_enabled(controls, egui::Checkbox::new(allowed, t(key)))
-                                        .changed();
-                                }
-                                ui.label(
-                                    RichText::new(t("mcp-allow-exec-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.add_space(4.0);
-                                let mut expires = draft.write_expires_at.is_some();
-                                if ui
-                                    .add_enabled(
-                                        controls,
-                                        egui::Checkbox::new(&mut expires, t("mcp-expire-write")),
-                                    )
-                                    .changed()
-                                {
-                                    draft.write_expires_at =
-                                        if expires { Some(now + 3600) } else { None };
-                                    changed = true;
-                                }
-                                ui.label(
-                                    RichText::new(t("mcp-expire-write-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                                if let Some(deadline) = draft.write_expires_at {
-                                    if now >= deadline {
-                                        ui.label(
-                                            RichText::new(t("mcp-expired"))
-                                                .size(11.0)
-                                                .color(p.color_warning),
-                                        );
-                                    } else {
-                                        let minutes = ((deadline - now) as u64).div_ceil(60).max(1);
-                                        ui.label(
-                                            RichText::new(text_with_args(
-                                                "mcp-expires-in",
-                                                &[("minutes", minutes.to_string())],
-                                            ))
-                                            .size(11.0)
-                                            .color(p.text_primary),
-                                        );
-                                    }
-                                    if ui
-                                        .add_enabled(controls, egui::Button::new(t("mcp-renew")))
-                                        .clicked()
-                                    {
-                                        draft.write_expires_at = Some(now + 3600);
-                                        changed = true;
-                                    }
-                                }
-                                if draft.write_expires_at.is_some() {
-                                    ui.label(
-                                        RichText::new(t("mcp-write-warning"))
-                                            .size(11.0)
-                                            .color(p.color_warning),
                                     );
                                 }
-                            });
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(p.content_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(4.0)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(t("mcp-data-scope"))
-                                        .strong()
-                                        .color(p.text_accent),
-                                );
-                                ui.add_space(4.0);
-                                ui.separator();
-                                let controls = draft.enabled && !saving;
-                                let mut locked = true;
-                                ui.add_enabled(
-                                    false,
-                                    egui::Checkbox::new(&mut locked, t("mcp-secrets-masked")),
-                                );
-                                ui.label(
-                                    RichText::new(t("mcp-secrets-masked-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.add_space(4.0);
                                 if ui
                                     .add_enabled(
                                         controls,
-                                        egui::Checkbox::new(&mut draft.logs, t("mcp-logs")),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label(
-                                    RichText::new(t("mcp-logs-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.add_space(4.0);
-                                if ui
-                                    .add_enabled(
-                                        controls,
-                                        egui::Checkbox::new(
-                                            &mut draft.cluster_resources,
-                                            t("mcp-cluster-resources"),
+                                        widgets::button(
+                                            p,
+                                            ButtonKind::Default,
+                                            emoji::REFRESH,
+                                            &t("mcp-renew"),
                                         ),
                                     )
-                                    .changed()
+                                    .clicked()
                                 {
+                                    draft.write_expires_at = Some(now + 3600);
                                     changed = true;
                                 }
-                                ui.label(
-                                    RichText::new(t("mcp-cluster-resources-help"))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                            });
+                            }
+                            if draft.write_expires_at.is_some() {
+                                widgets::message(ui, p, Level::Warning, &t("mcp-write-warning"));
+                            }
+                        });
+                        ui.add_space(10.0);
+                        widgets::card_frame(p).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            widgets::section_title(ui, p, emoji::DETAILS, &t("mcp-data-scope"));
+                            ui.add_space(6.0);
+                            let controls = draft.enabled && !saving;
+                            let mut locked = true;
+                            ui.add_enabled(
+                                false,
+                                egui::Checkbox::new(&mut locked, t("mcp-secrets-masked")),
+                            );
+                            widgets::note(ui, p, &t("mcp-secrets-masked-help"));
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled(
+                                    controls,
+                                    egui::Checkbox::new(&mut draft.logs, t("mcp-logs")),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            widgets::note(ui, p, &t("mcp-logs-help"));
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled(
+                                    controls,
+                                    egui::Checkbox::new(
+                                        &mut draft.cluster_resources,
+                                        t("mcp-cluster-resources"),
+                                    ),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            widgets::note(ui, p, &t("mcp-cluster-resources-help"));
+                        });
                     });
                 });
             });
@@ -8600,23 +8548,20 @@ impl KubecraftApp {
         }
         if show_bar {
             let dirty = self.mcp_drafts.len();
-            Frame::new()
-                .fill(p.content_bg)
+            widgets::card_frame(p)
                 .stroke(Stroke::new(1.0, p.primary))
-                .corner_radius(3.0)
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if self.mcp_saving {
-                            ui.spinner();
-                            ui.label(RichText::new(t("mcp-saving")).size(12.0));
+                            widgets::loading(ui, p, &t("mcp-saving"));
                         } else if dirty > 0 {
                             ui.label(
                                 RichText::new(text_with_args(
                                     "mcp-dirty",
                                     &[("count", dirty.to_string())],
                                 ))
-                                .size(12.0)
+                                .size(text::DENSE)
                                 .color(p.text_accent),
                             );
                         }
@@ -8624,7 +8569,12 @@ impl KubecraftApp {
                             if ui
                                 .add_enabled(
                                     dirty > 0 && !self.mcp_save_blocking() && !self.mcp_load_failed,
-                                    mcp_primary_button(p, &t("mcp-apply")),
+                                    widgets::button(
+                                        p,
+                                        ButtonKind::Primary,
+                                        emoji::SAVE,
+                                        &t("mcp-apply"),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -8634,7 +8584,12 @@ impl KubecraftApp {
                                 .add_enabled(
                                     (dirty > 0 || self.mcp_save_failed)
                                         && !self.mcp_save_blocking(),
-                                    egui::Button::new(t("mcp-discard")),
+                                    widgets::button(
+                                        p,
+                                        ButtonKind::Default,
+                                        emoji::UNDO,
+                                        &t("mcp-discard"),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -8664,62 +8619,49 @@ impl KubecraftApp {
         if !pending.is_empty() {
             for request in &pending {
                 let card_width = ui.available_width();
-                Frame::new()
-                    .fill(p.content_bg)
+                widgets::card_frame(p)
                     .stroke(Stroke::new(2.0, p.color_warning))
-                    .corner_radius(4.0)
                     .inner_margin(12)
                     .show(ui, |ui| {
                         // Inner margin plus the 2 px border on both sides.
                         ui.set_min_width((card_width - 28.0).max(120.0));
-                        ui.label(
-                            RichText::new(t("mcp-approval-title"))
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.label(
-                            RichText::new(mcp_approval_summary(request))
-                                .color(p.text_accent)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(text_with_args(
+                        widgets::section_title(ui, p, emoji::WARNING, &t("mcp-approval-title"));
+                        ui.label(RichText::new(mcp_approval_summary(request)).color(p.text_accent));
+                        widgets::note(
+                            ui,
+                            p,
+                            &text_with_args(
                                 "mcp-approval-by",
                                 &[("client", request.client.clone())],
-                            ))
-                            .size(11.0)
-                            .color(p.text_primary),
+                            ),
                         );
                         for detail in mcp_approval_details(request) {
-                            ui.label(RichText::new(detail).size(12.0).color(p.text_accent));
+                            ui.label(RichText::new(detail).size(text::DENSE).color(p.text_accent));
                         }
                         if let Some(diff) = &request.diff {
-                            Frame::new()
-                                .fill(p.layout_bg)
-                                .corner_radius(2.0)
-                                .inner_margin(8)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(if diff.is_empty() {
-                                                t("mcp-approval-diff-unchanged")
-                                            } else {
-                                                diff.clone()
-                                            })
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.text_primary),
-                                        )
-                                        .wrap(),
+                            widgets::inset_frame(p).show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if diff.is_empty() {
+                                            t("mcp-approval-diff-unchanged")
+                                        } else {
+                                            diff.clone()
+                                        })
+                                        .monospace()
+                                        .size(text::SMALL)
+                                        .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                                if request.diff_truncated {
+                                    widgets::message(
+                                        ui,
+                                        p,
+                                        Level::Warning,
+                                        &t("mcp-approval-diff-truncated"),
                                     );
-                                    if request.diff_truncated {
-                                        ui.label(
-                                            RichText::new(t("mcp-approval-diff-truncated"))
-                                                .size(11.0)
-                                                .color(p.color_warning),
-                                        );
-                                    }
-                                });
+                                }
+                            });
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -8727,29 +8669,39 @@ impl KubecraftApp {
                             if ui
                                 .add_enabled(
                                     undecided,
-                                    egui::Button::new(
-                                        RichText::new(t("mcp-approve-once")).color(Color32::WHITE),
-                                    )
-                                    .fill(p.color_warning),
+                                    widgets::button(
+                                        p,
+                                        ButtonKind::Caution,
+                                        emoji::SUCCESS,
+                                        &t("mcp-approve-once"),
+                                    ),
                                 )
                                 .clicked()
                             {
                                 decisions.push((request.id.clone(), true));
                             }
                             if ui
-                                .add_enabled(undecided, egui::Button::new(t("mcp-refuse")))
+                                .add_enabled(
+                                    undecided,
+                                    widgets::button(
+                                        p,
+                                        ButtonKind::Default,
+                                        emoji::ERROR,
+                                        &t("mcp-refuse"),
+                                    ),
+                                )
                                 .clicked()
                             {
                                 decisions.push((request.id.clone(), false));
                             }
                             let remaining = (request.expires_at - now).max(0);
-                            ui.label(
-                                RichText::new(text_with_args(
+                            widgets::note(
+                                ui,
+                                p,
+                                &text_with_args(
                                     "mcp-auto-refuse",
                                     &[("seconds", remaining.to_string())],
-                                ))
-                                .size(11.0)
-                                .color(p.text_primary),
+                                ),
                             );
                         });
                     });
@@ -8763,109 +8715,117 @@ impl KubecraftApp {
         let activity = self.mcp_activity.clone();
         let mut export_clicked = false;
         let mut clear_clicked = false;
-        Frame::new()
-            .fill(p.content_bg)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(4.0)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t("mcp-activity-log"))
-                            .strong()
-                            .color(p.text_accent),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(t("mcp-export")).clicked() {
-                            export_clicked = true;
-                        }
-                        if ui
-                            .selectable_label(self.mcp_activity_filter_open, t("mcp-filter"))
-                            .clicked()
-                        {
-                            self.mcp_activity_filter_open = !self.mcp_activity_filter_open;
-                        }
-                        if ui.button(t("mcp-clear")).clicked() {
-                            clear_clicked = true;
-                        }
-                    });
-                });
-                if self.mcp_activity_filter_open {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.mcp_activity_filter)
-                            .desired_width(300.0)
-                            .hint_text(t("mcp-search-activity")),
-                    );
-                }
-                ui.add_space(4.0);
-                ui.separator();
-                let filter = self.mcp_activity_filter.trim().to_lowercase();
-                let filtered: Vec<&ActivityEntry> = activity
-                    .iter()
-                    .rev()
-                    .filter(|entry| activity_matches(entry, &filter))
-                    .take(200)
-                    .collect();
-                if filtered.is_empty() {
-                    ui.label(
-                        RichText::new(t("mcp-activity-empty"))
-                            .size(12.0)
-                            .color(p.text_primary),
-                    );
-                } else {
-                    for entry in filtered {
-                        let target = activity_target(entry);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(kubecraft_core::mcp_runtime::format_time_hm(
-                                    entry.timestamp,
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(p.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(format!("{} {}", entry.tool, target))
-                                    .size(12.0)
-                                    .color(p.text_accent),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (text, color) = match entry.outcome {
-                                    ActivityOutcome::Allowed => {
-                                        (t("mcp-status-allowed"), p.color_success)
-                                    }
-                                    ActivityOutcome::Denied => (
-                                        text_with_args(
-                                            "mcp-status-denied",
-                                            &[("reason", entry.reason.clone().unwrap_or_default())],
-                                        ),
-                                        p.color_soft_error,
-                                    ),
-                                    ActivityOutcome::Failed => (
-                                        text_with_args(
-                                            "mcp-status-failed",
-                                            &[("reason", entry.reason.clone().unwrap_or_default())],
-                                        ),
-                                        p.color_warning,
-                                    ),
-                                };
-                                ui.label(RichText::new(text).size(11.0).strong().color(color));
-                                ui.label(
-                                    RichText::new(entry.client.as_str())
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                            });
-                        });
+        widgets::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::section_title(ui, p, emoji::LOGS, &t("mcp-activity-log"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(widgets::button(
+                            p,
+                            ButtonKind::Default,
+                            emoji::SAVE,
+                            &t("mcp-export"),
+                        ))
+                        .clicked()
+                    {
+                        export_clicked = true;
                     }
-                }
+                    if widgets::segment(
+                        ui,
+                        p,
+                        emoji::SEARCH,
+                        &t("mcp-filter"),
+                        self.mcp_activity_filter_open,
+                    ) {
+                        self.mcp_activity_filter_open = !self.mcp_activity_filter_open;
+                    }
+                    if ui
+                        .add(widgets::button(
+                            p,
+                            ButtonKind::Default,
+                            emoji::DELETE,
+                            &t("mcp-clear"),
+                        ))
+                        .clicked()
+                    {
+                        clear_clicked = true;
+                    }
+                });
             });
+            if self.mcp_activity_filter_open {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_activity_filter)
+                        .desired_width(300.0)
+                        .hint_text(t("mcp-search-activity")),
+                );
+            }
+            ui.add_space(6.0);
+            let filter = self.mcp_activity_filter.trim().to_lowercase();
+            let filtered: Vec<&ActivityEntry> = activity
+                .iter()
+                .rev()
+                .filter(|entry| activity_matches(entry, &filter))
+                .take(200)
+                .collect();
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new(t("mcp-activity-empty"))
+                        .size(text::DENSE)
+                        .color(p.text_primary),
+                );
+            } else {
+                for entry in filtered {
+                    let target = activity_target(entry);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(kubecraft_core::mcp_runtime::format_time_hm(
+                                entry.timestamp,
+                            ))
+                            .monospace()
+                            .size(text::SMALL)
+                            .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} {}", entry.tool, target))
+                                .size(text::DENSE)
+                                .color(p.text_accent),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (mark, status, color) = match entry.outcome {
+                                ActivityOutcome::Allowed => {
+                                    (emoji::SUCCESS, t("mcp-status-allowed"), p.color_success)
+                                }
+                                ActivityOutcome::Denied => (
+                                    emoji::STOPPED,
+                                    text_with_args(
+                                        "mcp-status-denied",
+                                        &[("reason", entry.reason.clone().unwrap_or_default())],
+                                    ),
+                                    p.color_error,
+                                ),
+                                ActivityOutcome::Failed => (
+                                    emoji::ERROR,
+                                    text_with_args(
+                                        "mcp-status-failed",
+                                        &[("reason", entry.reason.clone().unwrap_or_default())],
+                                    ),
+                                    p.color_warning,
+                                ),
+                            };
+                            ui.label(
+                                RichText::new(widgets::with_emoji(mark, &status))
+                                    .size(text::SMALL)
+                                    .color(color),
+                            );
+                            widgets::note(ui, p, entry.client.as_str());
+                        });
+                    });
+                }
+            }
+        });
         if let Some(status) = &self.mcp_export_status {
-            ui.label(
-                RichText::new(status.as_str())
-                    .size(11.0)
-                    .color(p.text_primary),
-            );
+            widgets::note(ui, p, status.as_str());
         }
         if export_clicked {
             let filtered: Vec<ActivityEntry> = activity
@@ -8919,291 +8879,247 @@ impl KubecraftApp {
             let right_width = (total_width - left_width - 16.0).max(260.0);
             ui.vertical(|ui| {
                 ui.set_width(left_width);
-                Frame::new()
-                    .fill(p.content_bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(4.0)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
+                widgets::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    widgets::section_title(ui, p, emoji::TERMINAL, &t("mcp-clients-title"));
+                    ui.add_space(6.0);
+                    if latest.is_empty() {
                         ui.label(
-                            RichText::new(t("mcp-clients-title"))
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        if latest.is_empty() {
-                            ui.label(
-                                RichText::new(t("mcp-clients-empty"))
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                            );
-                        } else {
-                            for (name, entry) in &latest {
-                                let is_blocked =
-                                    blocked_clients.iter().any(|client| client == name);
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(name.as_str())
-                                                .strong()
-                                                .color(p.text_accent),
-                                        );
-                                        let detail = if entry.client_version.is_empty() {
-                                            text_with_args(
-                                                "mcp-last-call",
-                                                &[(
-                                                    "time",
-                                                    if entry.timestamp == 0 {
-                                                        "—".to_owned()
-                                                    } else {
-                                                        kubecraft_core::mcp_runtime::format_time_hm(
-                                                            entry.timestamp,
-                                                        )
-                                                    },
-                                                )],
-                                            )
-                                        } else {
-                                            text_with_args(
-                                                "mcp-last-call-version",
-                                                &[
-                                                    ("version", entry.client_version.clone()),
-                                                    (
-                                                        "time",
-                                                        kubecraft_core::mcp_runtime::format_time_hm(
-                                                            entry.timestamp,
-                                                        ),
-                                                    ),
-                                                ],
-                                            )
-                                        };
-                                        ui.label(RichText::new(detail).size(11.0).color(
-                                            if is_blocked {
-                                                p.color_soft_error
-                                            } else {
-                                                p.text_primary
-                                            },
-                                        ));
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let label = if is_blocked {
-                                            t("mcp-unblock")
-                                        } else {
-                                            t("mcp-block")
-                                        };
-                                        if ui
-                                            .add_enabled(!saving, egui::Button::new(label))
-                                            .clicked()
-                                        {
-                                            let mut next = blocked_clients.clone();
-                                            if is_blocked {
-                                                next.retain(|client| client != name);
-                                            } else {
-                                                next.push(name.clone());
-                                            }
-                                            block_action = Some(next);
-                                        }
-                                    });
-                                });
-                                ui.add_space(2.0);
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t("mcp-client-name-note"))
-                                .size(11.0)
+                            RichText::new(t("mcp-clients-empty"))
+                                .size(text::DENSE)
                                 .color(p.text_primary),
                         );
-                    });
-                ui.add_space(10.0);
-                Frame::new()
-                    .fill(p.content_bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(4.0)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t("mcp-diagnostics"))
-                                    .strong()
-                                    .color(p.text_accent),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        !self.mcp_diagnostics_running,
-                                        egui::Button::new(t("mcp-rerun")),
-                                    )
-                                    .clicked()
-                                {
-                                    rerun = true;
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.separator();
-                        if self.mcp_diagnostics_running {
+                    } else {
+                        for (name, entry) in &latest {
+                            let is_blocked = blocked_clients.iter().any(|client| client == name);
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(name.as_str()).color(p.text_accent));
+                                    let detail = if entry.client_version.is_empty() {
+                                        text_with_args(
+                                            "mcp-last-call",
+                                            &[(
+                                                "time",
+                                                if entry.timestamp == 0 {
+                                                    "—".to_owned()
+                                                } else {
+                                                    kubecraft_core::mcp_runtime::format_time_hm(
+                                                        entry.timestamp,
+                                                    )
+                                                },
+                                            )],
+                                        )
+                                    } else {
+                                        text_with_args(
+                                            "mcp-last-call-version",
+                                            &[
+                                                ("version", entry.client_version.clone()),
+                                                (
+                                                    "time",
+                                                    kubecraft_core::mcp_runtime::format_time_hm(
+                                                        entry.timestamp,
+                                                    ),
+                                                ),
+                                            ],
+                                        )
+                                    };
+                                    ui.label(RichText::new(detail).size(text::SMALL).color(
+                                        if is_blocked {
+                                            p.color_error
+                                        } else {
+                                            p.text_primary
+                                        },
+                                    ));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (mark, label) = if is_blocked {
+                                        (emoji::UNDO, t("mcp-unblock"))
+                                    } else {
+                                        (emoji::STOPPED, t("mcp-block"))
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !saving,
+                                            widgets::button(p, ButtonKind::Default, mark, &label),
+                                        )
+                                        .clicked()
+                                    {
+                                        let mut next = blocked_clients.clone();
+                                        if is_blocked {
+                                            next.retain(|client| client != name);
+                                        } else {
+                                            next.push(name.clone());
+                                        }
+                                        block_action = Some(next);
+                                    }
+                                });
+                            });
+                            ui.add_space(2.0);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    widgets::note(ui, p, &t("mcp-client-name-note"));
+                });
+                ui.add_space(10.0);
+                widgets::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        widgets::section_title(ui, p, emoji::CHART, &t("mcp-diagnostics"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.mcp_diagnostics_running,
+                                    widgets::button(
+                                        p,
+                                        ButtonKind::Default,
+                                        emoji::REFRESH,
+                                        &t("mcp-rerun"),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                rerun = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if self.mcp_diagnostics_running {
+                        widgets::loading(ui, p, &t("mcp-diagnostic-running"));
+                    } else {
+                        match &self.mcp_diagnostics {
+                            Some(Ok(report)) => {
+                                mcp_diagnostic_row(
+                                    ui,
+                                    p,
+                                    &t("mcp-diagnostic-stdio"),
+                                    report.stdio_ok,
+                                    &report.stdio_detail,
+                                );
+                                mcp_diagnostic_row(
+                                    ui,
+                                    p,
+                                    &t("mcp-diagnostic-policy"),
+                                    report.policy_ok,
+                                    &report.policy_detail,
+                                );
+                                mcp_diagnostic_row(
+                                    ui,
+                                    p,
+                                    &t("mcp-diagnostic-cluster"),
+                                    report.cluster_ok,
+                                    &report.cluster_detail,
+                                );
+                            }
+                            Some(Err(error)) => {
+                                widgets::message(ui, p, Level::Error, error.as_str());
+                            }
+                            None => {
                                 ui.label(
-                                    RichText::new(t("mcp-diagnostic-running"))
-                                        .size(12.0)
+                                    RichText::new(t("mcp-diagnostics-stale"))
+                                        .size(text::DENSE)
                                         .color(p.text_primary),
                                 );
-                            });
-                        } else {
-                            match &self.mcp_diagnostics {
-                                Some(Ok(report)) => {
-                                    mcp_diagnostic_row(
-                                        ui,
-                                        p,
-                                        &t("mcp-diagnostic-stdio"),
-                                        report.stdio_ok,
-                                        &report.stdio_detail,
-                                    );
-                                    mcp_diagnostic_row(
-                                        ui,
-                                        p,
-                                        &t("mcp-diagnostic-policy"),
-                                        report.policy_ok,
-                                        &report.policy_detail,
-                                    );
-                                    mcp_diagnostic_row(
-                                        ui,
-                                        p,
-                                        &t("mcp-diagnostic-cluster"),
-                                        report.cluster_ok,
-                                        &report.cluster_detail,
-                                    );
-                                }
-                                Some(Err(error)) => {
-                                    ui.label(
-                                        RichText::new(error.as_str())
-                                            .size(12.0)
-                                            .color(p.color_soft_error),
-                                    );
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new(t("mcp-diagnostics-stale"))
-                                            .size(12.0)
-                                            .color(p.text_primary),
-                                    );
-                                }
                             }
                         }
-                    });
+                    }
+                });
             });
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 ui.set_width(right_width);
-                Frame::new()
-                    .fill(p.content_bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(4.0)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(t("mcp-add-client"))
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for choice in McpClientChoice::ALL {
-                                let selected = self.mcp_client_choice == choice;
-                                if ui
-                                    .add(mcp_choice_button(
-                                        p,
-                                        &t(choice.label_key()),
-                                        selected,
-                                        false,
-                                    ))
-                                    .clicked()
-                                {
-                                    self.mcp_client_choice = choice;
-                                }
+                widgets::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    widgets::section_title(ui, p, emoji::ADD, &t("mcp-add-client"));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for choice in McpClientChoice::ALL {
+                            let selected = self.mcp_client_choice == choice;
+                            if widgets::segment(
+                                ui,
+                                p,
+                                emoji::TERMINAL,
+                                &t(choice.label_key()),
+                                selected,
+                            ) {
+                                self.mcp_client_choice = choice;
                             }
-                        });
-                        ui.add_space(6.0);
-                        let hint_key = match self.mcp_client_choice {
-                            McpClientChoice::ClaudeCode => "mcp-client-claude-code-hint",
-                            McpClientChoice::Codex => "mcp-client-codex-hint",
-                            McpClientChoice::OpenCode => "mcp-client-opencode-hint",
-                            McpClientChoice::ClaudeDesktop
-                            | McpClientChoice::Cursor
-                            | McpClientChoice::Other => "mcp-client-json-hint",
-                        };
-                        ui.label(RichText::new(t(hint_key)).size(11.0).color(p.text_primary));
-                        let snippet = self.mcp_client_snippet();
-                        Frame::new()
-                            .fill(p.layout_bg)
-                            .corner_radius(2.0)
-                            .inner_margin(8)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(snippet.as_str())
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.text_primary),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui.button(t("mcp-copy")).clicked() {
-                                ui.ctx().copy_text(snippet);
-                                self.mcp_copied_at = Some(Instant::now());
-                            }
-                            if self
-                                .mcp_copied_at
-                                .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
-                            {
-                                ui.label(
-                                    RichText::new(t("mcp-copied"))
-                                        .size(11.0)
-                                        .color(p.color_success),
-                                );
-                                ui.ctx().request_repaint_after(Duration::from_millis(500));
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.mcp_diagnostics_running,
-                                    egui::Button::new(t("mcp-test-connection")),
-                                )
-                                .clicked()
-                            {
-                                test_connection = true;
-                            }
-                        });
+                        }
                     });
+                    ui.add_space(6.0);
+                    let hint_key = match self.mcp_client_choice {
+                        McpClientChoice::ClaudeCode => "mcp-client-claude-code-hint",
+                        McpClientChoice::Codex => "mcp-client-codex-hint",
+                        McpClientChoice::OpenCode => "mcp-client-opencode-hint",
+                        McpClientChoice::ClaudeDesktop
+                        | McpClientChoice::Cursor
+                        | McpClientChoice::Other => "mcp-client-json-hint",
+                    };
+                    widgets::note(ui, p, &t(hint_key));
+                    let snippet = self.mcp_client_snippet();
+                    widgets::inset_frame(p).show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(snippet.as_str())
+                                    .monospace()
+                                    .size(text::SMALL)
+                                    .color(p.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Default,
+                                emoji::DETAILS,
+                                &t("mcp-copy"),
+                            ))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(snippet);
+                            self.mcp_copied_at = Some(Instant::now());
+                        }
+                        if self
+                            .mcp_copied_at
+                            .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
+                        {
+                            ui.label(
+                                RichText::new(widgets::with_emoji(
+                                    emoji::SUCCESS,
+                                    &t("mcp-copied"),
+                                ))
+                                .size(text::SMALL)
+                                .color(p.color_success),
+                            );
+                            ui.ctx().request_repaint_after(Duration::from_millis(500));
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.mcp_diagnostics_running,
+                                widgets::button(
+                                    p,
+                                    ButtonKind::Default,
+                                    emoji::NETWORK,
+                                    &t("mcp-test-connection"),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            test_connection = true;
+                        }
+                    });
+                });
                 ui.add_space(10.0);
-                Frame::new()
-                    .fill(p.content_bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(4.0)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(t("mcp-tools")).strong().color(p.text_accent));
-                        ui.label(
-                            RichText::new(t("mcp-tools-read"))
-                                .size(11.0)
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            RichText::new(t("mcp-tools-write"))
-                                .size(11.0)
-                                .color(p.text_primary),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t("mcp-redaction"))
-                                .size(11.0)
-                                .color(p.text_primary),
-                        );
-                    });
+                widgets::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    widgets::section_title(ui, p, emoji::TOOLS, &t("mcp-tools"));
+                    widgets::note(ui, p, &t("mcp-tools-read"));
+                    widgets::note(ui, p, &t("mcp-tools-write"));
+                    ui.add_space(4.0);
+                    widgets::note(ui, p, &t("mcp-redaction"));
+                });
             });
         });
         if let Some(next) = block_action {
@@ -9250,12 +9166,14 @@ impl KubecraftApp {
             };
             let mut cancel = false;
             let mut apply = false;
-            egui::Window::new(t("mcp-profile-confirm-title"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(420.0);
+            cancel |= widgets::dialog(
+                ctx,
+                p,
+                "mcp-profile-dialog",
+                emoji::LOCK,
+                &t("mcp-profile-confirm-title"),
+                420.0,
+                |ui| {
                     ui.label(
                         RichText::new(text_with_args(
                             "mcp-profile-confirm-body",
@@ -9263,19 +9181,18 @@ impl KubecraftApp {
                         ))
                         .color(p.text_primary),
                     );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t("mcp-cancel")).clicked() {
-                            cancel = true;
-                        }
-                        if ui
-                            .add(mcp_primary_button(p, &t("mcp-profile-confirm-apply")))
-                            .clicked()
-                        {
-                            apply = true;
-                        }
-                    });
-                });
+                    (apply, cancel) = widgets::dialog_actions(
+                        ui,
+                        widgets::button(
+                            p,
+                            ButtonKind::Primary,
+                            emoji::SUCCESS,
+                            &t("mcp-profile-confirm-apply"),
+                        ),
+                        &t("mcp-cancel"),
+                    );
+                },
+            );
             if apply {
                 if let Some(entry) = self
                     .mcp_context_entries()
@@ -9293,40 +9210,36 @@ impl KubecraftApp {
             let mut cancel = false;
             let mut apply = false;
             let can_apply = !self.mcp_save_blocking() && !self.mcp_load_failed;
-            egui::Window::new(t("mcp-apply-confirm-title"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(460.0);
+            cancel |= widgets::dialog(
+                ctx,
+                p,
+                "mcp-apply-dialog",
+                emoji::WARNING,
+                &t("mcp-apply-confirm-title"),
+                460.0,
+                |ui| {
                     ui.label(RichText::new(t("mcp-apply-confirm-body")).color(p.text_primary));
                     ui.add_space(6.0);
                     for context in &confirm.write_contexts {
-                        ui.label(
-                            RichText::new(format!("• {context}"))
-                                .strong()
-                                .color(p.color_warning),
-                        );
+                        ui.label(RichText::new(format!("• {context}")).color(p.color_warning));
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t("mcp-cancel")).clicked() {
-                            cancel = true;
-                        }
-                        if ui
-                            .add_enabled(
+                    (apply, cancel) = widgets::dialog_actions(
+                        ui,
+                        |ui: &mut egui::Ui| {
+                            ui.add_enabled(
                                 can_apply,
-                                egui::Button::new(
-                                    RichText::new(t("mcp-grant-write")).color(Color32::WHITE),
-                                )
-                                .fill(p.color_warning),
+                                widgets::button(
+                                    p,
+                                    ButtonKind::Caution,
+                                    emoji::EDIT,
+                                    &t("mcp-grant-write"),
+                                ),
                             )
-                            .clicked()
-                        {
-                            apply = true;
-                        }
-                    });
-                });
+                        },
+                        &t("mcp-cancel"),
+                    );
+                },
+            );
             if apply {
                 self.mcp_apply_confirm = Some(confirm);
                 self.confirm_mcp_apply();
@@ -9339,80 +9252,56 @@ impl KubecraftApp {
     fn resource_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette, title_key: &'static str) {
         let mut refresh = false;
         let mut retry = false;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(Margin::same(0))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        if self.resource_toolbar(ui, p) {
-                            refresh = true;
-                        }
-                        let failure = match &self.resource_load {
-                            ResourceLoad::Failed(message) => Some(message.clone()),
-                            _ => None,
-                        };
-                        if let Some(message) = failure {
-                            Frame::new().inner_margin(16).show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(t("error-title"))
-                                        .strong()
-                                        .color(p.color_soft_error),
-                                );
-                                ui.label(RichText::new(message).color(p.text_primary));
-                                ui.add_space(8.0);
-                                if ui.button(t("retry")).clicked() {
-                                    retry = true;
-                                }
-                            });
-                        } else if matches!(self.resource_load, ResourceLoad::Loading) {
-                            Frame::new().inner_margin(32).show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new(t("loading-pods")).color(p.text_primary),
-                                    );
-                                });
-                            });
-                        } else if matches!(self.resource_load, ResourceLoad::Idle) {
-                            Frame::new().inner_margin(32).show(ui, |ui| {
-                                ui.spinner();
-                            });
-                        } else {
-                            let clicked = {
-                                let ResourceLoad::Ready(list) = &self.resource_load else {
-                                    return;
-                                };
-                                let namespace_filter = if list.namespaced {
-                                    self.namespace_filter.as_deref()
-                                } else {
-                                    None
-                                };
-                                let filtered = filtered_resources(
-                                    &list.rows,
-                                    namespace_filter,
-                                    &self.pod_filter,
-                                );
-                                resources_table(
-                                    ui,
-                                    p,
-                                    &list.columns,
-                                    list.namespaced,
-                                    list.has_age,
-                                    &filtered,
-                                    self.selected_resource.as_ref(),
-                                )
-                            };
-                            if clicked.is_some() {
-                                self.selected_resource = clicked;
-                            }
-                        }
+        widgets::page_frame(p).show(ui, |ui| {
+            widgets::panel_frame(p).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                if self.resource_toolbar(ui, p) {
+                    refresh = true;
+                }
+                let failure = match &self.resource_load {
+                    ResourceLoad::Failed(message) => Some(message.clone()),
+                    _ => None,
+                };
+                if let Some(message) = failure {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        retry = error_banner(ui, p, &t("error-resources-title"), &message);
                     });
+                } else if matches!(self.resource_load, ResourceLoad::Loading) {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        widgets::loading(ui, p, &t("loading-resources"));
+                    });
+                } else if matches!(self.resource_load, ResourceLoad::Idle) {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        widgets::loading(ui, p, &t("loading-resources"));
+                    });
+                } else {
+                    let clicked = {
+                        let ResourceLoad::Ready(list) = &self.resource_load else {
+                            return;
+                        };
+                        let namespace_filter = if list.namespaced {
+                            self.namespace_filter.as_deref()
+                        } else {
+                            None
+                        };
+                        let filtered =
+                            filtered_resources(&list.rows, namespace_filter, &self.pod_filter);
+                        resources_table(
+                            ui,
+                            p,
+                            &list.columns,
+                            list.namespaced,
+                            list.has_age,
+                            &filtered,
+                            self.selected_resource.as_ref(),
+                        )
+                    };
+                    if clicked.is_some() {
+                        self.selected_resource = clicked;
+                    }
+                }
             });
+        });
         if refresh || retry {
             self.start_resource_load(ui.ctx(), title_key);
         }
@@ -9473,24 +9362,29 @@ impl KubecraftApp {
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(ph::CUBE).size(20.0).color(p.primary));
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(selected.1.as_str())
-                                        .strong()
-                                        .color(p.text_accent),
-                                );
-                                ui.label(
-                                    RichText::new(t(title_key)).size(11.0).color(p.text_primary),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(ph::X).size(16.0))
-                                            .frame(false),
+                            ui.label(
+                                RichText::new(crate::nav::emoji(title_key))
+                                    .size(text::TITLE)
+                                    .color(p.primary),
+                            );
+                            let actions_width = 4.0 * (widgets::ICON_BUTTON + 8.0);
+                            ui.allocate_ui_with_layout(
+                                vec2((ui.available_width() - actions_width).max(80.0), 36.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(selected.1.as_str()).color(p.text_accent),
+                                        )
+                                        .truncate(),
                                     )
-                                    .on_hover_text(t("close-details"))
+                                    .on_hover_text(selected.1.as_str());
+                                    widgets::note(ui, p, &t(title_key));
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(ui, p, ph::X, &t("close-details"), true, false)
                                     .clicked()
                                 {
                                     close = true;
@@ -9520,24 +9414,14 @@ impl KubecraftApp {
                     .fill(p.layout_tabs_bg)
                     .inner_margin(Margin::symmetric(16, 6))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            for (label, yaml) in [(t("pod-details"), false), (t("yaml-tab"), true)]
-                            {
+                            for (mark, label, yaml) in [
+                                (emoji::DETAILS, t("pod-details"), false),
+                                (emoji::EDIT, t("yaml-tab"), true),
+                            ] {
                                 let active = self.show_yaml == yaml;
-                                let color = if active {
-                                    p.text_accent
-                                } else {
-                                    p.text_primary
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).size(13.0).color(color),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
+                                if widgets::segment(ui, p, mark, &label, active) {
                                     self.show_yaml = yaml;
                                 }
                             }
@@ -9548,25 +9432,26 @@ impl KubecraftApp {
                     let editor_line_numbers = self.preferences.editor_line_numbers;
                     Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
                         ui.set_min_size(vec2(ui.available_width(), 300.0));
-                        Frame::new()
-                            .fill(p.input_bg)
-                            .stroke(Stroke::new(1.0, p.input_border))
-                            .corner_radius(3.0)
-                            .inner_margin(8)
-                            .show(ui, |ui| {
-                                code_editor_ui(
-                                    ui,
-                                    p,
-                                    "yaml-editor",
-                                    &mut self.yaml_buffer,
-                                    18,
-                                    editor_font_pt,
-                                    editor_line_numbers,
-                                    None,
-                                );
-                            });
+                        code_editor_ui(
+                            ui,
+                            p,
+                            "yaml-editor",
+                            &mut self.yaml_buffer,
+                            18,
+                            editor_font_pt,
+                            editor_line_numbers,
+                            None,
+                        );
                         ui.add_space(8.0);
-                        if ui.button(t("save-yaml")).clicked() {
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Primary,
+                                emoji::SAVE,
+                                &t("save-yaml"),
+                            ))
+                            .clicked()
+                        {
                             save_yaml = true;
                         }
                     });
@@ -9603,7 +9488,11 @@ impl KubecraftApp {
                                 .zip(&row.cells)
                                 .filter(|(key, _)| !(hide_service_ports && **key == "col-ports"))
                                 .map(|(key, cell)| {
-                                    (t(key), cell.text.clone(), Some(tone_color(p, cell.tone)))
+                                    (
+                                        t(key),
+                                        tone_text(&cell.text, cell.tone),
+                                        Some(tone_color(p, cell.tone)),
+                                    )
                                 })
                                 .collect();
                             let cells: Vec<(&str, String, Option<Color32>)> = filtered
@@ -9745,24 +9634,21 @@ impl KubecraftApp {
                                 vec2((ui.available_width() - actions_width).max(80.0), 36.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    ui.label(RichText::new(ph::PLUG).size(18.0).color(p.primary));
+                                    ui.label(
+                                        RichText::new(crate::nav::emoji("nav-portforwarding"))
+                                            .size(text::TITLE)
+                                            .color(p.primary),
+                                    );
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(title.clone())
-                                                .strong()
-                                                .color(p.text_accent),
+                                            RichText::new(title.clone()).color(p.text_accent),
                                         )
                                         .truncate(),
                                     );
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(ph::X).size(16.0))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text(t("close-details"))
+                                if icon_button(ui, p, ph::X, &t("close-details"), true, false)
                                     .clicked()
                                 {
                                     close = true;
@@ -9858,10 +9744,10 @@ impl KubecraftApp {
                     .fill(p.layout_tabs_bg)
                     .inner_margin(Margin::symmetric(16, 8))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.label(
-                            RichText::new(t("pod-details"))
-                                .size(13.0)
-                                .strong()
+                            RichText::new(widgets::with_emoji(emoji::DETAILS, &t("pod-details")))
+                                .size(text::DENSE)
                                 .color(p.text_accent),
                         );
                     });
@@ -9901,11 +9787,7 @@ impl KubecraftApp {
                         detail_section(ui, p, &t("pod-details"), &row_refs);
                         if let Some(message) = &error {
                             ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(message.as_str())
-                                    .size(12.0)
-                                    .color(p.color_soft_error),
-                            );
+                            widgets::message(ui, p, Level::Error, message);
                         }
                         if let Some(pod) = &resolved_pod {
                             ui.add_space(8.0);
@@ -9914,19 +9796,20 @@ impl KubecraftApp {
                                     "portforward-detail-pod",
                                     &[("pod", pod.clone())],
                                 ))
-                                .size(12.0)
+                                .size(text::SMALL)
                                 .color(p.text_primary),
                             );
                         }
                         if let Some(message) = &store_error {
                             ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(text_with_args(
+                            widgets::message(
+                                ui,
+                                p,
+                                Level::Error,
+                                &text_with_args(
                                     "portforward-store-error",
                                     &[("message", message.clone())],
-                                ))
-                                .size(12.0)
-                                .color(p.color_soft_error),
+                                ),
                             );
                         }
                     });
@@ -9999,144 +9882,110 @@ impl KubecraftApp {
         let mut column_widths = self.port_forward_column_widths;
         let mut reload_store = false;
         let mut orphan_delete = None;
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(Margin::same(0))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        Frame::new()
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
+        widgets::page_frame(p).show(ui, |ui| {
+            widgets::panel_frame(p).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                widgets::page_toolbar(
+                    ui,
+                    p,
+                    crate::nav::emoji("nav-portforwarding"),
+                    &t("portforward-title"),
+                    &text_with_args_and_numbers(
+                        "portforward-items-count",
+                        &[],
+                        &[("count", count as i64)],
+                    ),
+                    |ui| {
+                        toolbar_search(ui, p, "port-forward-search", &mut self.port_forward_filter);
+                    },
+                );
+                if let Some(message) = &self.port_forward_store_error {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(16, 0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                widgets::message(
+                                    ui,
+                                    p,
+                                    Level::Error,
+                                    &text_with_args(
+                                        "portforward-store-error",
+                                        &[("message", message.clone())],
+                                    ),
+                                );
+                                if !self.port_forward_store_loaded
+                                    && ui
+                                        .add(widgets::button(
+                                            p,
+                                            ButtonKind::Default,
+                                            emoji::REFRESH,
+                                            &t("portforward-store-reload"),
+                                        ))
+                                        .clicked()
+                                {
+                                    reload_store = true;
+                                }
+                            });
+                        });
+                }
+                let query = self.port_forward_filter.trim().to_lowercase();
+                let entries: Vec<&PortForwardEntry> =
+                    self.port_forwards
+                        .iter()
+                        .filter(|entry| {
+                            active.as_ref().is_some_and(|active| {
+                                port_forward_spec_matches(&entry.spec, active)
+                            }) && port_forward_matches_filter(entry, &query)
+                        })
+                        .collect();
+                action = port_forwards_table(
+                    ui,
+                    p,
+                    &entries,
+                    &mut column_widths,
+                    self.selected_port_forward,
+                );
+                if !orphan_entries.is_empty() {
+                    ui.add_space(12.0);
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(16, 8))
+                        .show(ui, |ui| {
+                            widgets::section_title(
+                                ui,
+                                p,
+                                emoji::SECTION_CONTEXTS,
+                                &t("portforward-other-contexts"),
+                            );
+                            ui.label(
+                                RichText::new(t("portforward-other-contexts-help"))
+                                    .size(text::SMALL)
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            for (id, label) in &orphan_entries {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(t("portforward-title"))
-                                            .size(20.0)
-                                            .strong()
-                                            .color(p.text_accent),
-                                    );
-                                    ui.label(
-                                        RichText::new(kubecraft_l10n::text_with_args_and_numbers(
-                                            "portforward-items-count",
-                                            &[],
-                                            &[("count", count as i64)],
-                                        ))
-                                        .size(12.0)
-                                        .color(p.text_primary),
+                                        RichText::new(label.as_str())
+                                            .size(text::SMALL)
+                                            .color(p.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        Frame::new()
-                                            .fill(p.input_bg)
-                                            .stroke(Stroke::new(1.0, p.input_border))
-                                            .corner_radius(3.0)
-                                            .inner_margin(Margin::symmetric(8, 4))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(ph::MAGNIFYING_GLASS)
-                                                            .size(14.0)
-                                                            .color(p.text_primary),
-                                                    );
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.port_forward_filter,
-                                                        )
-                                                        .frame(Frame::NONE)
-                                                        .desired_width(220.0)
-                                                        .hint_text(
-                                                            t("search-resource-placeholder"),
-                                                        ),
-                                                    );
-                                                });
-                                            });
-                                    });
-                                });
-                            });
-                        if let Some(message) = &self.port_forward_store_error {
-                            Frame::new()
-                                .inner_margin(Margin::symmetric(16, 0))
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(text_with_args(
-                                                "portforward-store-error",
-                                                &[("message", message.clone())],
-                                            ))
-                                            .size(12.0)
-                                            .color(p.color_soft_error),
+                                        let button = widgets::button(
+                                            p,
+                                            ButtonKind::Danger,
+                                            emoji::DELETE,
+                                            &t("portforward-delete"),
                                         );
-                                        if !self.port_forward_store_loaded
-                                            && ui.button(t("portforward-store-reload")).clicked()
-                                        {
-                                            reload_store = true;
+                                        if ui.add(button).clicked() {
+                                            orphan_delete = Some(*id);
                                         }
                                     });
                                 });
-                        }
-                        ui.separator();
-                        let query = self.port_forward_filter.trim().to_lowercase();
-                        let entries: Vec<&PortForwardEntry> = self
-                            .port_forwards
-                            .iter()
-                            .filter(|entry| {
-                                active.as_ref().is_some_and(|active| {
-                                    port_forward_spec_matches(&entry.spec, active)
-                                }) && port_forward_matches_filter(entry, &query)
-                            })
-                            .collect();
-                        action = port_forwards_table(
-                            ui,
-                            p,
-                            &entries,
-                            &mut column_widths,
-                            self.selected_port_forward,
-                        );
-                        if !orphan_entries.is_empty() {
-                            ui.add_space(12.0);
-                            Frame::new()
-                                .inner_margin(Margin::symmetric(16, 8))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(t("portforward-other-contexts"))
-                                            .strong()
-                                            .color(p.text_accent),
-                                    );
-                                    ui.label(
-                                        RichText::new(t("portforward-other-contexts-help"))
-                                            .size(11.0)
-                                            .color(p.text_primary),
-                                    );
-                                    ui.add_space(4.0);
-                                    for (id, label) in &orphan_entries {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(label.as_str())
-                                                    .size(12.0)
-                                                    .color(p.text_primary),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    let button = egui::Button::new(
-                                                        RichText::new(t("portforward-delete"))
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(p.color_error_bg);
-                                                    if ui.add(button).clicked() {
-                                                        orphan_delete = Some(*id);
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                    });
+                            }
+                        });
+                }
             });
+        });
         self.port_forward_column_widths = column_widths;
         if reload_store {
             match self.reload_port_forward_store() {
@@ -10335,28 +10184,31 @@ impl KubecraftApp {
         };
         let mut start = false;
         let mut cancel = false;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.add_space(4.0);
+        let escape = widgets::dialog(
+            ctx,
+            p,
+            "portforward-dialog",
+            crate::nav::emoji("nav-portforwarding"),
+            &title,
+            440.0,
+            |ui| {
                 egui::Grid::new("pf-dialog-fields")
                     .num_columns(2)
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new(t("portforward-remote-port")).color(p.text_primary));
+                        let label = ui.label(t("portforward-remote-port"));
                         ui.add(
-                            egui::TextEdit::singleline(&mut draft.remote_port).desired_width(100.0),
-                        );
+                            egui::TextEdit::singleline(&mut draft.remote_port).desired_width(120.0),
+                        )
+                        .labelled_by(label.id);
                         ui.end_row();
-                        ui.label(RichText::new(t("portforward-local-port")).color(p.text_primary));
+                        let label = ui.label(t("portforward-local-port"));
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.local_port)
-                                .desired_width(100.0)
+                                .desired_width(120.0)
                                 .hint_text(t("portforward-local-port-hint")),
-                        );
+                        )
+                        .labelled_by(label.id);
                         ui.end_row();
                         ui.label(
                             RichText::new(t("portforward-listen-address")).color(p.text_primary),
@@ -10367,34 +10219,24 @@ impl KubecraftApp {
                         ui.end_row();
                     });
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(t("portforward-local-port-help"))
-                        .size(11.0)
-                        .color(p.text_primary),
-                );
+                widgets::note(ui, p, &t("portforward-local-port-help"));
                 if let Some(error) = &draft.error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error.as_str()).color(p.color_soft_error));
+                    widgets::message(ui, p, Level::Error, error);
                 }
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 28.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        let start_button =
-                            egui::Button::new(RichText::new(t(submit_key)).color(Color32::WHITE))
-                                .fill(p.primary);
-                        if ui.add(start_button).clicked() {
-                            start = true;
-                        }
-                        if ui.button(t("cancel")).clicked() {
-                            cancel = true;
-                        }
-                    },
+                let mark = if draft.edit_id.is_some() {
+                    emoji::SAVE
+                } else {
+                    emoji::RUN
+                };
+                (start, cancel) = widgets::dialog_actions(
+                    ui,
+                    widgets::button(p, ButtonKind::Primary, mark, &t(submit_key)),
+                    &t("cancel"),
                 );
-            });
+            },
+        );
+        cancel |= escape;
         if cancel {
             return;
         }
@@ -10418,51 +10260,35 @@ impl KubecraftApp {
     }
 
     fn placeholder_ui(&mut self, ui: &mut egui::Ui, p: &Palette, title_key: &str) {
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                Frame::new()
-                    .fill(p.content_bg)
-                    .corner_radius(3.0)
-                    .inner_margin(16)
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        ui.label(
-                            RichText::new(t(title_key))
-                                .size(18.0)
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(40.0);
-                        ui.vertical_centered(|ui| {
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(icon_rect.center(), 34.0, p.layout_bg);
-                            ui.painter().text(
-                                icon_rect.center(),
-                                Align2::CENTER_CENTER,
-                                ph::CUBE,
-                                FontId::new(28.0, FontFamily::Proportional),
-                                p.primary,
-                            );
-                            ui.add_space(14.0);
-                            ui.label(
-                                RichText::new(t("not-implemented-title"))
-                                    .size(18.0)
-                                    .strong()
-                                    .color(p.text_accent),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(t("not-implemented-body")).color(p.text_primary),
-                            );
-                        });
-                    });
+        widgets::page_frame(p).show(ui, |ui| {
+            widgets::card_frame(p).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                widgets::page_title(ui, p, crate::nav::emoji(title_key), &t(title_key));
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(icon_rect.center(), 34.0, p.layout_bg);
+                    ui.painter().text(
+                        icon_rect.center(),
+                        Align2::CENTER_CENTER,
+                        ph::CUBE,
+                        widgets::font(text::DISPLAY),
+                        p.primary,
+                    );
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(t("not-implemented-title"))
+                            .size(text::HEADING)
+                            .color(p.text_accent),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t("not-implemented-body")).color(p.text_primary));
+                });
             });
+        });
     }
 
     fn add_cluster_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -10472,97 +10298,84 @@ impl KubecraftApp {
         let editor_font_pt = self.preferences.editor_font_pt();
         let editor_line_numbers = self.preferences.editor_line_numbers;
         let editor_hint = t("add-cluster-editor-hint");
-        Frame::new()
-            .fill(p.main_bg)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                egui::ScrollArea::vertical()
-                    .id_salt("add-cluster-scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        Frame::new()
-                            .fill(p.content_bg)
-                            .corner_radius(3.0)
-                            .inner_margin(24)
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(t("add-cluster-title"))
-                                        .size(20.0)
-                                        .strong()
-                                        .color(p.text_accent),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(t("add-cluster-note")).color(p.text_secondary),
-                                );
-                                ui.add_space(12.0);
-                                if ui.button(t("add-cluster-choose-file")).clicked() {
-                                    browse = true;
-                                }
-                                ui.add_space(10.0);
-                                Frame::new()
-                                    .fill(p.input_bg)
-                                    .stroke(Stroke::new(1.0, p.input_border))
-                                    .corner_radius(3.0)
-                                    .inner_margin(8)
-                                    .show(ui, |ui| {
-                                        let response = code_editor_ui(
-                                            ui,
-                                            p,
-                                            "add-cluster-editor",
-                                            &mut self.add_yaml,
-                                            18,
-                                            editor_font_pt,
-                                            editor_line_numbers,
-                                            Some(&editor_hint),
-                                        );
-                                        changed = response.changed();
-                                    });
-                                if changed {
-                                    self.validate_add_cluster();
-                                }
-                                ui.add_space(8.0);
-                                if let Some(error) = &self.add_error {
-                                    ui.label(
-                                        RichText::new(t("add-cluster-errors"))
-                                            .strong()
-                                            .color(p.color_soft_error),
-                                    );
-                                    ui.label(
-                                        RichText::new(error.as_str()).color(p.color_soft_error),
-                                    );
-                                    ui.add_space(8.0);
-                                }
-                                if !self.add_contexts.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}: {}",
-                                            t("add-cluster-contexts"),
-                                            self.add_contexts.join(", ")
-                                        ))
-                                        .color(p.text_primary),
-                                    );
-                                    ui.add_space(8.0);
-                                }
-                                let label = if self.add_contexts.len() == 1 {
-                                    t("add-cluster-single")
-                                } else {
-                                    t("add-cluster-plural")
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !self.add_contexts.is_empty(),
-                                        egui::Button::new(label),
-                                    )
-                                    .clicked()
-                                {
-                                    save = true;
-                                }
-                            });
+        widgets::page_frame(p).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            egui::ScrollArea::vertical()
+                .id_salt("add-cluster-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    widgets::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        widgets::page_title(ui, p, emoji::ADD, &t("add-cluster-title"));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t("add-cluster-note")).color(p.text_secondary));
+                        ui.add_space(12.0);
+                        if ui
+                            .add(widgets::button(
+                                p,
+                                ButtonKind::Default,
+                                emoji::OPEN_FILE,
+                                &t("add-cluster-choose-file"),
+                            ))
+                            .clicked()
+                        {
+                            browse = true;
+                        }
+                        ui.add_space(10.0);
+                        let response = code_editor_ui(
+                            ui,
+                            p,
+                            "add-cluster-editor",
+                            &mut self.add_yaml,
+                            18,
+                            editor_font_pt,
+                            editor_line_numbers,
+                            Some(&editor_hint),
+                        );
+                        changed = response.changed();
+                        if changed {
+                            self.validate_add_cluster();
+                        }
+                        ui.add_space(8.0);
+                        if let Some(error) = &self.add_error {
+                            widgets::banner(
+                                ui,
+                                p,
+                                Level::Error,
+                                &t("add-cluster-errors"),
+                                error,
+                                |_| {},
+                            );
+                            ui.add_space(8.0);
+                        }
+                        if !self.add_contexts.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    t("add-cluster-contexts"),
+                                    self.add_contexts.join(", ")
+                                ))
+                                .color(p.text_primary),
+                            );
+                            ui.add_space(8.0);
+                        }
+                        let label = if self.add_contexts.len() == 1 {
+                            t("add-cluster-single")
+                        } else {
+                            t("add-cluster-plural")
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.add_contexts.is_empty(),
+                                widgets::button(p, ButtonKind::Primary, emoji::ADD, &label),
+                            )
+                            .clicked()
+                        {
+                            save = true;
+                        }
                     });
-            });
+                });
+        });
         if browse
             && let Some(path) = rfd::FileDialog::new()
                 .set_title(t("add-cluster-choose-file"))
@@ -10691,26 +10504,33 @@ impl KubecraftApp {
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(ph::CUBE).size(20.0).color(p.primary));
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(selected.1.as_str())
-                                        .strong()
-                                        .color(p.text_accent),
-                                );
-                                ui.label(
-                                    RichText::new(format!("{} · {}", t("pod-name"), selected.0))
-                                        .size(11.0)
-                                        .color(p.text_primary),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(ph::X).size(16.0))
-                                            .frame(false),
+                            ui.label(
+                                RichText::new(crate::nav::emoji("nav-pods"))
+                                    .size(text::TITLE)
+                                    .color(p.primary),
+                            );
+                            let actions_width = 4.0 * (widgets::ICON_BUTTON + 8.0);
+                            ui.allocate_ui_with_layout(
+                                vec2((ui.available_width() - actions_width).max(80.0), 36.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(selected.1.as_str()).color(p.text_accent),
+                                        )
+                                        .truncate(),
                                     )
-                                    .on_hover_text(t("close-details"))
+                                    .on_hover_text(selected.1.as_str());
+                                    widgets::note(
+                                        ui,
+                                        p,
+                                        &format!("{} · {}", t("pod-name"), selected.0),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(ui, p, ph::X, &t("close-details"), true, false)
                                     .clicked()
                                 {
                                     close = true;
@@ -10744,10 +10564,10 @@ impl KubecraftApp {
                     .fill(p.layout_tabs_bg)
                     .inner_margin(Margin::symmetric(16, 8))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.label(
-                            RichText::new(t("pod-details"))
-                                .size(13.0)
-                                .strong()
+                            RichText::new(widgets::with_emoji(emoji::DETAILS, &t("pod-details")))
+                                .size(text::DENSE)
                                 .color(p.text_accent),
                         );
                     });
@@ -10786,7 +10606,10 @@ impl KubecraftApp {
                                 &[
                                     (
                                         &t("pod-status"),
-                                        pod.phase.clone(),
+                                        widgets::with_emoji(
+                                            widgets::phase_emoji(&pod.phase),
+                                            &pod.phase,
+                                        ),
                                         Some(p.phase_color(&pod.phase)),
                                     ),
                                     (&t("pod-ready"), pod.ready.clone(), None),
@@ -10865,22 +10688,22 @@ impl KubecraftApp {
                         ui.spinner();
                         ui.label(
                             RichText::new(t("terminal-starting"))
-                                .size(12.0)
+                                .size(text::SMALL)
                                 .color(p.text_primary),
                         );
                     }
                     TerminalState::Running => {
                         ui.label(
                             RichText::new(t("terminal-connected"))
-                                .size(12.0)
+                                .size(text::SMALL)
                                 .color(p.color_success),
                         );
                     }
                     TerminalState::Closed(error) => {
                         ui.label(
                             RichText::new(format!("{}: {error}", t("terminal-closed")))
-                                .size(12.0)
-                                .color(p.color_soft_error),
+                                .size(text::SMALL)
+                                .color(p.color_error),
                         );
                     }
                 });
@@ -11059,25 +10882,38 @@ impl KubecraftApp {
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.add_space(8.0);
-                ui.menu_button(RichText::new(ph::PLUS).size(15.0), |ui| {
+                let menu = ui.menu_button(RichText::new(ph::PLUS).size(text::BODY), |ui| {
                     if ui
-                        .button(format!("{}  {}", ph::TERMINAL_WINDOW, t("dock-terminal")))
+                        .button(widgets::with_emoji(emoji::TERMINAL, &t("dock-terminal")))
                         .clicked()
                     {
                         add_kind = Some(DockKind::Terminal);
                         ui.close();
                     }
                     if ui
-                        .button(format!("{}  {}", ph::LIST, t("dock-pod-logs")))
+                        .button(widgets::with_emoji(emoji::LOGS, &t("dock-pod-logs")))
                         .clicked()
                     {
                         add_kind = Some(DockKind::Logs);
                         ui.close();
                     }
                 });
+                menu.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::accesskit::Role::Button,
+                        true,
+                        t("dock-new-tab"),
+                    )
+                });
+                let _ = menu.response.on_hover_text(t("dock-new-tab"));
                 for tab in &self.dock.tabs {
                     let active = self.dock.active == Some(tab.id);
-                    let (response, close_clicked) = dock_tab(ui, p, tab, active);
+                    let mark = match tab.kind {
+                        DockKind::Terminal => emoji::TERMINAL,
+                        DockKind::Logs => emoji::LOGS,
+                    };
+                    let (response, close_clicked) =
+                        widgets::dock_tab(ui, p, mark, &tab.title, &t("dock-close-tab"), active);
                     if close_clicked {
                         close_tab = Some(tab.id);
                     } else if response.clicked() {
@@ -11150,10 +10986,7 @@ impl KubecraftApp {
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
                                 ui.set_min_size(vec2(ui.available_width(), 150.0));
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space(56.0);
-                                    ui.label(RichText::new(message).color(p.text_primary));
-                                });
+                                widgets::empty_state(ui, p, emoji::TERMINAL, &message);
                             });
                     }
                 }
@@ -11178,19 +11011,10 @@ impl KubecraftApp {
                             }
                             match &self.logs_load {
                                 TextLoad::Loading => {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(t("loading-pods")).color(p.text_primary),
-                                        );
-                                    });
+                                    widgets::loading(ui, p, &t("loading-logs"));
                                 }
                                 TextLoad::Failed(message) => {
-                                    ui.label(
-                                        RichText::new(message.as_str()).color(p.color_soft_error),
-                                    );
-                                    ui.add_space(6.0);
-                                    if ui.button(t("retry")).clicked() {
+                                    if error_banner(ui, p, &t("error-logs-title"), message) {
                                         reload_logs = true;
                                     }
                                 }
@@ -11198,14 +11022,14 @@ impl KubecraftApp {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(t("dock-pod-logs"))
-                                                .size(12.0)
+                                                .size(text::SMALL)
                                                 .color(p.text_primary),
                                         );
                                         if icon_button(
                                             ui,
                                             p,
                                             ph::ARROW_CLOCKWISE,
-                                            &t("refresh-pods"),
+                                            &t("refresh-logs"),
                                             true,
                                             false,
                                         )
@@ -11230,9 +11054,7 @@ impl KubecraftApp {
                                     );
                                 }
                                 TextLoad::Idle => {
-                                    ui.label(
-                                        RichText::new(t("dock-pod-logs")).color(p.text_primary),
-                                    );
+                                    widgets::empty_state(ui, p, emoji::LOGS, &t("logs-hint"));
                                 }
                             }
                         });
@@ -11299,6 +11121,7 @@ impl eframe::App for KubecraftApp {
             }
         }
         self.sync_theme(ui.ctx());
+        self.handle_search_shortcut(ui.ctx());
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
@@ -11344,7 +11167,7 @@ impl eframe::App for KubecraftApp {
         let status_fill = if matches!(self.connection, LoadState::Failed(_)) {
             p.color_error_bg
         } else {
-            p.primary
+            p.primary_fill
         };
         let window_maximized = self.window_maximized(ui.ctx());
         let top_bar_margin = if self.integrated_titlebar {
@@ -11717,26 +11540,6 @@ fn mcp_mode_label(mode: McpMode) -> String {
     }
 }
 
-fn mcp_tab_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> egui::Response {
-    let fill = if active {
-        p.primary
-    } else {
-        p.button_default_bg
-    };
-    let text_color = if active {
-        p.text_on_primary
-    } else {
-        p.text_primary
-    };
-    let border = if active { p.primary } else { p.button_border };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(text_color))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(3.0),
-    )
-}
-
 fn shell_quote_argument(arg: &str) -> String {
     if !arg.is_empty()
         && arg.bytes().all(|byte| {
@@ -11795,40 +11598,6 @@ fn mcp_client_snippet_for(choice: McpClientChoice, args: &[String]) -> String {
     }
 }
 
-fn mcp_choice_button(
-    p: &Palette,
-    label: &str,
-    selected: bool,
-    warning: bool,
-) -> egui::Button<'static> {
-    let fill = if selected {
-        if warning { p.color_warning } else { p.primary }
-    } else {
-        p.button_default_bg
-    };
-    let text_color = if selected {
-        p.text_on_primary
-    } else {
-        p.text_primary
-    };
-    let border = if selected { fill } else { p.button_border };
-    egui::Button::new(RichText::new(label.to_owned()).size(12.0).color(text_color))
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(3.0)
-}
-
-fn mcp_primary_button(p: &Palette, label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_owned())
-            .size(12.0)
-            .color(p.text_on_primary),
-    )
-    .fill(p.primary)
-    .stroke(Stroke::new(1.0, p.primary))
-    .corner_radius(3.0)
-}
-
 fn mcp_mode_selector(ui: &mut egui::Ui, p: &Palette, current: &mut McpMode) -> bool {
     let mut changed = false;
     ui.scope(|ui| {
@@ -11844,36 +11613,14 @@ fn mcp_mode_selector(ui: &mut egui::Ui, p: &Palette, current: &mut McpMode) -> b
         }
         for (mode, key) in modes {
             let selected = *current == mode;
-            let fill = if selected {
-                match mode {
-                    McpMode::Disabled => p.sidebar_item_hover,
-                    McpMode::ReadOnly => p.primary,
-                    McpMode::Modify | McpMode::Full => p.color_warning,
-                }
-            } else {
-                p.button_default_bg
+            // Modes that can write stand out from the read-only ones.
+            let (mark, fill) = match mode {
+                McpMode::Disabled => (emoji::STOPPED, p.primary_fill),
+                McpMode::ReadOnly => (emoji::SEARCH, p.primary_fill),
+                McpMode::Modify => (emoji::EDIT, p.warning_fill),
+                McpMode::Full => (emoji::WARNING, p.warning_fill),
             };
-            let text_color = if selected && mode != McpMode::Disabled {
-                p.text_on_primary
-            } else {
-                p.text_primary
-            };
-            let border = if selected {
-                match mode {
-                    McpMode::Disabled => p.border,
-                    McpMode::ReadOnly => p.primary,
-                    McpMode::Modify | McpMode::Full => p.color_warning,
-                }
-            } else {
-                p.button_border
-            };
-            let response = ui.add(
-                egui::Button::new(RichText::new(t(key)).size(11.0).color(text_color))
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(2.0),
-            );
-            if response.clicked() && !selected {
+            if widgets::segment_filled(ui, p, mark, &t(key), selected, fill) && !selected {
                 *current = mode;
                 changed = true;
             }
@@ -11984,21 +11731,25 @@ fn csv_escape(value: &str) -> String {
 
 fn mcp_diagnostic_row(ui: &mut egui::Ui, p: &Palette, label: &str, ok: bool, detail: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(p.text_primary));
+        ui.label(RichText::new(label).size(text::DENSE).color(p.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (text, color) = if ok {
-                (t("mcp-diagnostic-ok"), p.color_success)
+            let (mark, status, color) = if ok {
+                (emoji::SUCCESS, t("mcp-diagnostic-ok"), p.color_success)
             } else {
-                (t("mcp-diagnostic-failed"), p.color_soft_error)
+                (emoji::ERROR, t("mcp-diagnostic-failed"), p.color_error)
             };
-            ui.label(RichText::new(text).size(11.0).strong().color(color));
+            ui.label(
+                RichText::new(widgets::with_emoji(mark, &status))
+                    .size(text::SMALL)
+                    .color(color),
+            );
         });
     });
     if !detail.is_empty() {
         ui.add(
             egui::Label::new(
                 RichText::new(detail)
-                    .size(11.0)
+                    .size(text::SMALL)
                     .monospace()
                     .color(p.text_primary),
             )
@@ -12006,53 +11757,6 @@ fn mcp_diagnostic_row(ui: &mut egui::Ui, p: &Palette, label: &str, ok: bool, det
         );
     }
     ui.add_space(4.0);
-}
-
-fn icon_button(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    icon: &str,
-    tooltip: &str,
-    enabled: bool,
-    active: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(28.0, 28.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hovered = enabled && response.hovered();
-    let bg = if active || hovered {
-        p.sidebar_item_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg.a() > 0 {
-        ui.painter().rect_filled(rect, 3.0, bg);
-    }
-    let color = if !enabled {
-        p.border
-    } else if active || hovered {
-        p.text_accent
-    } else {
-        p.text_primary
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::new(17.0, FontFamily::Proportional),
-        color,
-    );
-    let response = response.on_hover_cursor(if enabled {
-        CursorIcon::PointingHand
-    } else {
-        CursorIcon::Default
-    });
-    response.on_hover_text(tooltip)
 }
 
 fn window_control_button(
@@ -12066,7 +11770,7 @@ fn window_control_button(
     let hovered = response.hovered();
     if hovered {
         let bg = if danger {
-            p.color_error
+            p.color_error_bg
         } else {
             p.sidebar_item_hover
         };
@@ -12083,9 +11787,12 @@ fn window_control_button(
         rect.center(),
         Align2::CENTER_CENTER,
         icon,
-        FontId::new(14.0, FontFamily::Proportional),
+        widgets::font(text::BODY),
         color,
     );
+    widgets::focus_ring(ui, p, &response, rect);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, tooltip));
     response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
@@ -12249,8 +11956,8 @@ fn cluster_header(ui: &mut egui::Ui, p: &Palette, name: &str) -> (egui::Response
         avatar_center,
         Align2::CENTER_CENTER,
         initials(name),
-        FontId::new(13.0, FontFamily::Proportional),
-        Color32::WHITE,
+        widgets::font(text::DENSE),
+        p.text_on_primary,
     );
     let text_left = rect.left() + 56.0;
     let clip = Rect::from_min_max(
@@ -12261,14 +11968,14 @@ fn cluster_header(ui: &mut egui::Ui, p: &Palette, name: &str) -> (egui::Response
         pos2(text_left, rect.center().y),
         Align2::LEFT_CENTER,
         name,
-        FontId::new(15.0, FontFamily::Proportional),
+        widgets::font(text::BODY),
         p.text_accent,
     );
     ui.painter().text(
         pos2(rect.right() - 16.0, rect.center().y),
         Align2::CENTER_CENTER,
         ph::CARET_DOWN,
-        FontId::new(14.0, FontFamily::Proportional),
+        widgets::font(text::BODY),
         p.text_primary,
     );
     (response.on_hover_cursor(CursorIcon::PointingHand), rect)
@@ -12295,144 +12002,20 @@ fn initials(name: &str) -> String {
     }
 }
 
-fn sidebar_search(ui: &mut egui::Ui, p: &Palette, query: &mut String) {
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width() - 8.0, 30.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                Frame::new()
-                    .fill(p.input_bg)
-                    .stroke(Stroke::new(1.0, p.input_border))
-                    .corner_radius(3.0)
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(ph::MAGNIFYING_GLASS)
-                                    .size(14.0)
-                                    .color(p.text_primary),
-                            );
-                            let width = (ui.available_width() - 48.0).max(40.0);
-                            ui.add(
-                                egui::TextEdit::singleline(query)
-                                    .frame(Frame::NONE)
-                                    .desired_width(width)
-                                    .hint_text(t("search-placeholder")),
-                            );
-                            ui.label(RichText::new("Ctrl+K").size(11.0).color(p.text_primary));
-                        });
-                    });
-            },
-        );
-    });
-    ui.add_space(6.0);
+const SEARCH_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+
+fn sidebar_search_id() -> egui::Id {
+    egui::Id::unique("sidebar-search")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn nav_row(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    icon: Option<&str>,
-    label: &str,
-    active: bool,
-    expandable: bool,
-    indent: f32,
-    expanded: Option<bool>,
-    favorite: bool,
-    show_pin: bool,
-) -> (egui::Response, bool) {
-    let width = ui.available_width();
-    let height = if icon.is_some() { 32.0 } else { 28.0 };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let bg = if active {
-        p.primary
-    } else if response.hovered() {
-        p.sidebar_item_hover
+fn pin_label(name: &str, pinned: bool) -> String {
+    let key = if pinned {
+        "favorite-remove"
     } else {
-        Color32::TRANSPARENT
+        "favorite-add"
     };
-    if bg.a() > 0 {
-        ui.painter().rect_filled(rect, 0.0, bg);
-    }
-    let color = if active {
-        p.sidebar_active_text
-    } else if response.hovered() {
-        p.text_accent
-    } else {
-        p.text_primary
-    };
-    let left = rect.left() + 10.0 + indent;
-    if let Some(icon) = icon {
-        ui.painter().text(
-            pos2(left + 9.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            icon,
-            FontId::new(16.0, FontFamily::Proportional),
-            if active { color } else { p.text_primary },
-        );
-    }
-    let text_x = if icon.is_some() {
-        left + 30.0
-    } else {
-        left + 10.0
-    };
-    let clip = Rect::from_min_max(
-        pos2(rect.left(), rect.top()),
-        pos2(rect.right() - 28.0, rect.bottom()),
-    );
-    ui.painter().with_clip_rect(clip).text(
-        pos2(text_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(
-            if icon.is_some() { 14.0 } else { 13.5 },
-            FontFamily::Proportional,
-        ),
-        color,
-    );
-    if expandable {
-        let caret = if expanded.unwrap_or(false) {
-            ph::CARET_UP
-        } else {
-            ph::CARET_DOWN
-        };
-        ui.painter().text(
-            pos2(rect.right() - 16.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            caret,
-            FontId::new(13.0, FontFamily::Proportional),
-            if active { color } else { p.text_primary },
-        );
-    } else if show_pin {
-        // Active rows sit on the teal primary, so keep the pin on the active foreground.
-        let pin_color = if active {
-            p.sidebar_active_text
-        } else if favorite {
-            p.color_warning
-        } else {
-            p.text_primary
-        };
-        ui.painter().text(
-            pos2(rect.right() - 16.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            ph::STAR,
-            FontId::new(13.0, FontFamily::Proportional),
-            pin_color,
-        );
-    }
-    let pin_clicked = show_pin
-        && response.clicked()
-        && response
-            .interact_pointer_pos()
-            .is_some_and(|pos| pos.x > rect.right() - 30.0);
-    (
-        response.on_hover_cursor(CursorIcon::PointingHand),
-        pin_clicked,
-    )
+    text_with_args(key, &[("name", name.to_owned())])
 }
 
 fn nav_leaf_key(section: &NavSection) -> Option<&'static str> {
@@ -12442,69 +12025,6 @@ fn nav_leaf_key(section: &NavSection) -> Option<&'static str> {
         Page::Resource(key) => Some(key),
         Page::Welcome | Page::AddCluster => None,
     }
-}
-
-fn menu_item(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    icon: &str,
-    label: &str,
-    subtitle: Option<&str>,
-    active: bool,
-) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
-    let bg = if active {
-        p.primary
-    } else if response.hovered() {
-        p.sidebar_item_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg.a() > 0 {
-        ui.painter().rect_filled(rect, 2.0, bg);
-    }
-    let fg = if active {
-        p.sidebar_active_text
-    } else {
-        p.text_accent
-    };
-    ui.painter().text(
-        pos2(rect.left() + 16.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::new(14.0, FontFamily::Proportional),
-        fg,
-    );
-    let label_clip = Rect::from_min_max(
-        pos2(rect.left() + 30.0, rect.top()),
-        pos2(rect.right() - 6.0, rect.top() + 19.0),
-    );
-    ui.painter().with_clip_rect(label_clip).text(
-        pos2(rect.left() + 30.0, rect.top() + 11.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(13.5, FontFamily::Proportional),
-        fg,
-    );
-    if let Some(subtitle) = subtitle {
-        let clip = Rect::from_min_max(
-            pos2(rect.left() + 30.0, rect.top() + 16.0),
-            pos2(rect.right() - 6.0, rect.bottom()),
-        );
-        ui.painter().with_clip_rect(clip).text(
-            pos2(rect.left() + 30.0, rect.top() + 25.0),
-            Align2::LEFT_CENTER,
-            subtitle,
-            FontId::new(11.0, FontFamily::Proportional),
-            if active {
-                p.text_on_primary
-            } else {
-                p.text_primary
-            },
-        );
-    }
-    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn default_kubeconfig_paths() -> Vec<PathBuf> {
@@ -12522,96 +12042,85 @@ fn default_kubeconfig_paths() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn welcome_context_row(ui: &mut egui::Ui, p: &Palette, entry: &ContextEntry) -> egui::Response {
-    let context = &entry.info;
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
-    let bg = if response.hovered() {
-        p.sidebar_item_hover
-    } else {
-        p.layout_bg
-    };
-    ui.painter().rect_filled(rect, 4.0, bg);
-    ui.painter().text(
-        pos2(rect.left() + 18.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        ph::CUBE,
-        FontId::new(17.0, FontFamily::Proportional),
-        p.primary,
+/// The search field of a page toolbar; it narrows with the window.
+fn toolbar_search(ui: &mut egui::Ui, p: &Palette, id: &'static str, query: &mut String) {
+    let width = (ui.available_width() * 0.32).clamp(120.0, 260.0);
+    widgets::search_field(
+        ui,
+        p,
+        egui::Id::unique(id),
+        query,
+        &t("search-resource-placeholder"),
+        None,
+        width,
     );
-    let clip = Rect::from_min_max(
-        pos2(rect.left() + 38.0, rect.top()),
-        pos2(rect.right() - 30.0, rect.bottom()),
+}
+
+/// A failed load with its Retry button; returns whether that was clicked.
+fn error_banner(ui: &mut egui::Ui, p: &Palette, title: &str, message: &str) -> bool {
+    widgets::banner(ui, p, Level::Error, title, message, |ui| {
+        ui.add_space(8.0);
+        ui.add(widgets::button(
+            p,
+            ButtonKind::Default,
+            emoji::REFRESH,
+            &t("retry"),
+        ))
+        .clicked()
+    })
+}
+
+/// The time range menu of a chart.
+fn range_menu(ui: &mut egui::Ui, range: &mut TimeRange) {
+    ui.menu_button(
+        format!("{}  {}", t(range.label_key()), ph::CARET_DOWN),
+        |ui| {
+            for candidate in TimeRange::ALL {
+                let current = *range == candidate;
+                if widgets::menu_choice(ui, &t(candidate.label_key()), current) {
+                    *range = candidate;
+                }
+            }
+        },
     );
-    let painter = ui.painter().with_clip_rect(clip);
-    painter.text(
-        pos2(rect.left() + 38.0, rect.top() + 18.0),
-        Align2::LEFT_CENTER,
-        context.name.as_str(),
-        FontId::new(14.5, FontFamily::Proportional),
-        p.text_accent,
-    );
-    let mut subtitle = context
-        .server
-        .clone()
-        .unwrap_or_else(|| context.cluster.clone());
-    if entry.custom {
-        subtitle = format!("{subtitle} · {}", t("custom-badge"));
-    }
-    painter.text(
-        pos2(rect.left() + 38.0, rect.top() + 36.0),
-        Align2::LEFT_CENTER,
-        subtitle,
-        FontId::new(11.5, FontFamily::Proportional),
-        p.text_primary,
-    );
-    ui.painter().text(
-        pos2(rect.right() - 16.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        ph::CARET_RIGHT,
-        FontId::new(14.0, FontFamily::Proportional),
-        p.text_primary,
-    );
-    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn info_strip(ui: &mut egui::Ui, p: &Palette, facts: &[(&str, String)]) {
-    Frame::new()
-        .fill(p.content_bg)
-        .corner_radius(4.0)
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(32.0, 8.0);
-                for (label_key, value) in facts {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(t(label_key)).size(11.0).color(p.text_primary));
-                        ui.label(
-                            RichText::new(value.as_str())
-                                .size(13.0)
-                                .strong()
-                                .color(p.text_accent),
-                        );
-                    });
-                }
-            });
+    widgets::card_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(32.0, 8.0);
+            for (label_key, value) in facts {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(t(label_key))
+                            .size(text::SMALL)
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(value.as_str())
+                            .size(text::DENSE)
+                            .color(p.text_accent),
+                    );
+                });
+            }
         });
+    });
 }
 
 fn card(ui: &mut egui::Ui, p: &Palette, width: f32, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(vec2(width, 216.0), Layout::top_down(Align::LEFT), |ui| {
-        Frame::new()
-            .fill(p.content_bg)
-            .corner_radius(4.0)
-            .inner_margin(16)
-            .show(ui, |ui| {
-                ui.set_min_size(vec2((width - 32.0).max(100.0), 184.0));
-                ui.label(RichText::new(title).size(13.0).color(p.text_primary));
-                ui.add_space(4.0);
-                add(ui);
-            });
+    ui.allocate_ui_with_layout(vec2(width, 196.0), Layout::top_down(Align::LEFT), |ui| {
+        widgets::card_frame(p).show(ui, |ui| {
+            ui.set_min_size(vec2((width - 34.0).max(100.0), 164.0));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(
+                RichText::new(title)
+                    .size(text::DENSE)
+                    .color(p.text_secondary),
+            );
+            add(ui);
+        });
     });
 }
 
@@ -12626,42 +12135,33 @@ fn metrics_panel(
         vec2(width, min_height),
         Layout::top_down(Align::LEFT),
         |ui| {
-            Frame::new()
-                .fill(p.content_bg)
-                .corner_radius(4.0)
-                .inner_margin(16)
-                .show(ui, |ui| {
-                    ui.set_min_size(vec2((width - 32.0).max(80.0), (min_height - 32.0).max(0.0)));
-                    add(ui);
-                });
+            widgets::card_frame(p).show(ui, |ui| {
+                ui.set_min_size(vec2((width - 34.0).max(80.0), (min_height - 34.0).max(0.0)));
+                add(ui);
+            });
         },
     );
 }
 
 fn metrics_unavailable_card(ui: &mut egui::Ui, p: &Palette, message: &str) {
-    Frame::new()
-        .fill(p.content_bg)
-        .corner_radius(4.0)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(t("metrics-unavailable"))
-                    .strong()
-                    .color(p.color_soft_error),
-            );
-            ui.label(RichText::new(message).size(12.0).color(p.text_primary));
-        });
+    widgets::banner(
+        ui,
+        p,
+        Level::Warning,
+        &t("metrics-unavailable"),
+        message,
+        |_| {},
+    );
 }
 
 fn metric_warning(ui: &mut egui::Ui, p: &Palette, label_key: &str, message: &str) {
     ui.horizontal_wrapped(|ui| {
+        widgets::message(ui, p, Level::Warning, &t(label_key));
         ui.label(
-            RichText::new(t(label_key))
-                .size(11.0)
-                .strong()
-                .color(p.color_soft_error),
+            RichText::new(message)
+                .size(text::SMALL)
+                .color(p.text_primary),
         );
-        ui.label(RichText::new(message).size(11.0).color(p.text_primary));
     });
 }
 
@@ -12799,49 +12299,11 @@ fn metric_snapshot_warnings(
 }
 
 fn metrics_pending_hint(ui: &mut egui::Ui, p: &Palette, state: &MetricsState) {
-    Frame::new()
-        .fill(p.main_bg)
-        .corner_radius(3.0)
-        .inner_margin(12)
-        .show(ui, |ui| match state {
-            MetricsState::Failed(message) => {
-                ui.label(
-                    RichText::new(t("metrics-unavailable"))
-                        .size(12.0)
-                        .strong()
-                        .color(p.color_soft_error),
-                );
-                ui.label(
-                    RichText::new(message.as_str())
-                        .size(11.0)
-                        .color(p.text_primary),
-                );
-            }
-            _ => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(t("metrics-loading"))
-                            .size(12.0)
-                            .color(p.text_primary),
-                    );
-                });
-            }
-        });
-}
-
-fn tab_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(if active {
-            p.text_on_primary
-        } else {
-            p.text_accent
-        }))
-        .fill(if active { p.primary } else { p.layout_bg })
-        .stroke(Stroke::NONE)
-        .corner_radius(3.0),
-    )
-    .clicked()
+    ui.add_space(4.0);
+    match state {
+        MetricsState::Failed(message) => metrics_unavailable_card(ui, p, message),
+        _ => widgets::loading(ui, p, &t("metrics-loading")),
+    }
 }
 
 fn overview_donut_cards(ui: &mut egui::Ui, p: &Palette, totals: &ClusterTotals, width: f32) {
@@ -12896,7 +12358,7 @@ fn resource_donut_card(
     let colors = chart_colors(p);
     metrics_panel(ui, p, width, 310.0, |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(title).size(12.0).color(p.text_primary));
+            ui.label(RichText::new(title).size(text::SMALL).color(p.text_primary));
             let diameter = (width - 48.0).clamp(76.0, 128.0);
             let denominator = capacity
                 .filter(|value| *value > 0.0)
@@ -12969,7 +12431,7 @@ fn pods_donut_card(
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new(t("graph-pods"))
-                    .size(12.0)
+                    .size(text::SMALL)
                     .color(p.text_primary),
             );
             let diameter = (width - 48.0).clamp(76.0, 128.0);
@@ -13169,7 +12631,7 @@ fn metric_bars(
     format: impl Fn(f64) -> String,
     color: Color32,
 ) {
-    ui.label(RichText::new(title).size(12.0).color(p.text_primary));
+    ui.label(RichText::new(title).size(text::SMALL).color(p.text_primary));
     let mut sorted: Vec<(&MetricSample, f64)> = samples
         .iter()
         .filter_map(|sample| value(sample).map(|amount| (sample, amount)))
@@ -13194,7 +12656,7 @@ fn metric_bars(
                     ui.add(
                         egui::Label::new(
                             RichText::new(shorten_name(&label, 28))
-                                .size(12.0)
+                                .size(text::SMALL)
                                 .color(p.text_primary),
                         )
                         .selectable(false),
@@ -13214,7 +12676,7 @@ fn metric_bars(
             }
             ui.label(
                 RichText::new(format(amount))
-                    .size(12.0)
+                    .size(text::SMALL)
                     .color(p.text_accent),
             );
         });
@@ -13460,10 +12922,7 @@ fn port_forwards_table(
         .show(ui, |ui| {
             ui.set_min_width(table_width);
             ui.set_max_width(table_width);
-            let (header_rect, _) =
-                ui.allocate_exact_size(vec2(table_width, ROW_HEIGHT), Sense::hover());
-            ui.painter()
-                .rect_filled(header_rect, 0.0, p.table_header_bg);
+            let header_rect = widgets::table_header(ui, p, table_width);
             let header_left = header_rect.left() + PAD;
             let mut x = header_left;
             for (column, (heading, width)) in headings.iter().zip(widths).enumerate() {
@@ -13472,15 +12931,7 @@ fn port_forwards_table(
                     pos2(x + left_pad, header_rect.top()),
                     vec2((width - left_pad).max(0.0), ROW_HEIGHT),
                 );
-                draw_cell(
-                    ui,
-                    header_rect,
-                    cell,
-                    heading,
-                    p.table_header_color,
-                    13.0,
-                    Align2::LEFT_CENTER,
-                );
+                widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
                 x += width;
             }
             let mut boundary_x = header_left + widths[0];
@@ -13525,42 +12976,24 @@ fn port_forwards_table(
                 boundary_x += widths[boundary + 1];
             }
             if entries.is_empty() {
-                let (empty_rect, _) =
-                    ui.allocate_exact_size(vec2(table_width, 160.0), Sense::hover());
-                ui.painter().text(
-                    empty_rect.center(),
-                    Align2::CENTER_CENTER,
-                    t("portforward-empty"),
-                    FontId::new(13.0, FontFamily::Proportional),
-                    p.text_primary,
+                widgets::empty_state(
+                    ui,
+                    p,
+                    crate::nav::emoji("nav-portforwarding"),
+                    &t("portforward-empty"),
                 );
                 return;
             }
             for (index, entry) in entries.iter().enumerate() {
-                let is_selected = selected_id == Some(entry.id);
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(table_width, ROW_HEIGHT), Sense::click());
-                let bg = if is_selected || response.hovered() {
-                    p.table_selected
-                } else if index % 2 == 1 {
-                    p.table_stripe
-                } else {
-                    p.content_bg
-                };
-                ui.painter().rect_filled(rect, 0.0, bg);
-                if is_selected {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(rect.left_top(), vec2(4.0, rect.height())),
-                        0.0,
-                        p.primary,
-                    );
-                }
                 let (name, kind) = match &entry.spec.target {
                     PortForwardTarget::Pod { name } => (name.as_str(), "portforward-kind-pod"),
                     PortForwardTarget::Service { name } => {
                         (name.as_str(), "portforward-kind-service")
                     }
                 };
+                let is_selected = selected_id == Some(entry.id);
+                let (rect, response) =
+                    widgets::table_row(ui, p, table_width, index, is_selected, name);
                 let mut x = rect.left() + PAD;
                 {
                     let mut column = 0;
@@ -13570,7 +13003,7 @@ fn port_forwards_table(
                             pos2(x + left_pad, rect.top()),
                             vec2((width - left_pad).max(0.0), ROW_HEIGHT),
                         );
-                        draw_cell(ui, rect, cell, text, color, 13.0, Align2::LEFT_CENTER);
+                        widgets::cell(ui, rect, cell, text, color);
                         x += width;
                         column += 1;
                     };
@@ -13607,40 +13040,16 @@ fn port_forwards_table(
                         let address_response = ui
                             .interact(address_cell, address_id, Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand);
-                        draw_cell(
-                            ui,
-                            rect,
-                            address_cell,
-                            &address,
-                            p.text_accent,
-                            13.0,
-                            Align2::LEFT_CENTER,
-                        );
+                        widgets::cell(ui, rect, address_cell, &address, p.text_accent);
                         if address_response.clicked() {
                             ui.ctx()
                                 .open_url(egui::OpenUrl::new_tab(format!("{scheme}://{address}")));
                         }
                     } else {
-                        draw_cell(
-                            ui,
-                            rect,
-                            address_cell,
-                            &address,
-                            p.text_primary,
-                            13.0,
-                            Align2::LEFT_CENTER,
-                        );
+                        widgets::cell(ui, rect, address_cell, &address, p.text_primary);
                     }
                 } else {
-                    draw_cell(
-                        ui,
-                        rect,
-                        address_cell,
-                        &t("no-value"),
-                        p.text_primary,
-                        13.0,
-                        Align2::LEFT_CENTER,
-                    );
+                    widgets::cell(ui, rect, address_cell, &t("no-value"), p.text_primary);
                 }
                 x += widths[6];
 
@@ -13651,15 +13060,7 @@ fn port_forwards_table(
                 let (status, color) = port_forward_status(entry, p);
                 let status_id = ui.make_persistent_id(("pf-status", entry.id));
                 let status_response = ui.interact(status_cell, status_id, Sense::hover());
-                draw_cell(
-                    ui,
-                    rect,
-                    status_cell,
-                    &status,
-                    color,
-                    13.0,
-                    Align2::LEFT_CENTER,
-                );
+                widgets::cell(ui, rect, status_cell, &status, color);
                 let hover_text = entry
                     .error
                     .clone()
@@ -13697,7 +13098,7 @@ fn port_forwards_table(
 fn port_forward_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(format!("{icon}  {label}")).size(13.0)).frame(false),
+        egui::Button::new(RichText::new(format!("{icon}  {label}")).size(text::DENSE)).frame(false),
     )
     .clicked()
 }
@@ -13708,67 +13109,70 @@ fn port_forward_actions_menu(
     action: &mut PortForwardTableAction,
 ) {
     ui.push_id(entry.id, |ui| {
-        let response = ui.menu_button(RichText::new(ph::DOTS_THREE_VERTICAL).size(16.0), |ui| {
-            ui.set_min_width(170.0);
-            let address = (entry.status == PortForwardStatus::Active)
-                .then_some(entry.local_port)
-                .flatten()
-                .map(|port| format!("127.0.0.1:{port}"));
-            let scheme = port_forward_scheme(entry);
-            if port_forward_menu_item(
-                ui,
-                ph::ARROW_SQUARE_OUT,
-                &t("portforward-open"),
-                address.is_some() && scheme.is_some(),
-            ) {
-                if let (Some(address), Some(scheme)) = (address.clone(), scheme) {
-                    action.open_url = Some(format!("{scheme}://{address}"));
+        let response = ui.menu_button(
+            RichText::new(ph::DOTS_THREE_VERTICAL).size(text::HEADING),
+            |ui| {
+                ui.set_min_width(170.0);
+                let address = (entry.status == PortForwardStatus::Active)
+                    .then_some(entry.local_port)
+                    .flatten()
+                    .map(|port| format!("127.0.0.1:{port}"));
+                let scheme = port_forward_scheme(entry);
+                if port_forward_menu_item(
+                    ui,
+                    ph::ARROW_SQUARE_OUT,
+                    &t("portforward-open"),
+                    address.is_some() && scheme.is_some(),
+                ) {
+                    if let (Some(address), Some(scheme)) = (address.clone(), scheme) {
+                        action.open_url = Some(format!("{scheme}://{address}"));
+                    }
+                    ui.close();
                 }
-                ui.close();
-            }
-            if port_forward_menu_item(ui, ph::COPY, &t("portforward-copy"), address.is_some()) {
-                if let Some(address) = address.clone() {
-                    action.copy_address = Some(address);
+                if port_forward_menu_item(ui, ph::COPY, &t("portforward-copy"), address.is_some()) {
+                    if let Some(address) = address.clone() {
+                        action.copy_address = Some(address);
+                    }
+                    ui.close();
                 }
-                ui.close();
-            }
-            if port_forward_menu_item(ui, ph::PENCIL, &t("portforward-edit"), true) {
-                action.edit_id = Some(entry.id);
-                ui.close();
-            }
-            ui.separator();
-            match entry.status {
-                PortForwardStatus::Idle => {
-                    if port_forward_menu_item(ui, ph::PLAY, &t("portforward-start"), true) {
-                        action.start_id = Some(entry.id);
-                        ui.close();
+                if port_forward_menu_item(ui, ph::PENCIL, &t("portforward-edit"), true) {
+                    action.edit_id = Some(entry.id);
+                    ui.close();
+                }
+                ui.separator();
+                match entry.status {
+                    PortForwardStatus::Idle => {
+                        if port_forward_menu_item(ui, ph::PLAY, &t("portforward-start"), true) {
+                            action.start_id = Some(entry.id);
+                            ui.close();
+                        }
+                    }
+                    PortForwardStatus::Failed => {
+                        if port_forward_menu_item(
+                            ui,
+                            ph::ARROW_CLOCKWISE,
+                            &t("portforward-retry"),
+                            true,
+                        ) {
+                            action.start_id = Some(entry.id);
+                            ui.close();
+                        }
+                    }
+                    PortForwardStatus::Active
+                    | PortForwardStatus::Starting
+                    | PortForwardStatus::Queued => {
+                        if port_forward_menu_item(ui, ph::STOP, &t("portforward-stop"), true) {
+                            action.stop_id = Some(entry.id);
+                            ui.close();
+                        }
                     }
                 }
-                PortForwardStatus::Failed => {
-                    if port_forward_menu_item(
-                        ui,
-                        ph::ARROW_CLOCKWISE,
-                        &t("portforward-retry"),
-                        true,
-                    ) {
-                        action.start_id = Some(entry.id);
-                        ui.close();
-                    }
+                if port_forward_menu_item(ui, ph::TRASH, &t("portforward-delete"), true) {
+                    action.delete_id = Some(entry.id);
+                    ui.close();
                 }
-                PortForwardStatus::Active
-                | PortForwardStatus::Starting
-                | PortForwardStatus::Queued => {
-                    if port_forward_menu_item(ui, ph::STOP, &t("portforward-stop"), true) {
-                        action.stop_id = Some(entry.id);
-                        ui.close();
-                    }
-                }
-            }
-            if port_forward_menu_item(ui, ph::TRASH, &t("portforward-delete"), true) {
-                action.delete_id = Some(entry.id);
-                ui.close();
-            }
-        });
+            },
+        );
         let _ = response
             .response
             .on_hover_text(t("portforward-col-actions"));
@@ -13776,19 +13180,42 @@ fn port_forward_actions_menu(
 }
 
 fn port_forward_status(entry: &PortForwardEntry, p: &Palette) -> (String, Color32) {
-    match entry.status {
-        PortForwardStatus::Idle if entry.stop_unsaved => {
-            (t("portforward-status-stopped-unsaved"), p.color_warning)
-        }
-        PortForwardStatus::Idle => (t("portforward-status-inactive"), p.text_primary),
-        PortForwardStatus::Queued => (t("portforward-status-queued"), p.text_primary),
-        PortForwardStatus::Starting => (t("portforward-status-starting"), p.color_warning),
+    let (mark, key, color) = match entry.status {
+        PortForwardStatus::Idle if entry.stop_unsaved => (
+            emoji::WARNING,
+            "portforward-status-stopped-unsaved",
+            p.color_warning,
+        ),
+        PortForwardStatus::Idle => (
+            emoji::STOPPED,
+            "portforward-status-inactive",
+            p.text_primary,
+        ),
+        PortForwardStatus::Queued => (emoji::PENDING, "portforward-status-queued", p.text_primary),
+        PortForwardStatus::Starting => (
+            emoji::PENDING,
+            "portforward-status-starting",
+            p.color_warning,
+        ),
         PortForwardStatus::Active if entry.connection_error.is_some() => {
-            (t("portforward-status-active"), p.color_warning)
+            (emoji::WARNING, "portforward-status-active", p.color_warning)
         }
-        PortForwardStatus::Active => (t("portforward-status-active"), p.color_success),
-        PortForwardStatus::Failed => (t("portforward-status-failed"), p.color_soft_error),
-    }
+        PortForwardStatus::Active => (emoji::SUCCESS, "portforward-status-active", p.color_success),
+        PortForwardStatus::Failed => (emoji::ERROR, "portforward-status-failed", p.color_error),
+    };
+    (widgets::with_emoji(mark, &t(key)), color)
+}
+
+/// Prefixes a status value with a mark, so its tone does not depend on colour alone.
+fn tone_text(value: &str, tone: Tone) -> String {
+    let mark = match tone {
+        _ if value.is_empty() => return String::new(),
+        Tone::Normal | Tone::Muted => return value.to_owned(),
+        Tone::Success => emoji::SUCCESS,
+        Tone::Warning => emoji::WARNING,
+        Tone::Error => emoji::ERROR,
+    };
+    widgets::with_emoji(mark, value)
 }
 
 fn tone_color(p: &Palette, tone: Tone) -> Color32 {
@@ -13875,9 +13302,7 @@ fn resources_table(
             let widths: Vec<f32> = std::iter::once(name_width)
                 .chain(other.iter().map(|(_, width)| *width))
                 .collect();
-            let (header_rect, _) = ui.allocate_exact_size(vec2(table_width, 32.0), Sense::hover());
-            ui.painter()
-                .rect_filled(header_rect, 0.0, p.table_header_bg);
+            let header_rect = widgets::table_header(ui, p, table_width);
             {
                 let mut x = header_rect.left() + PAD;
                 for (heading, width) in headings.iter().zip(&widths) {
@@ -13885,24 +13310,13 @@ fn resources_table(
                         pos2(x, header_rect.top()),
                         vec2(*width, header_rect.height()),
                     );
-                    draw_cell(
-                        ui,
-                        header_rect,
-                        cell,
-                        heading,
-                        p.table_header_color,
-                        13.0,
-                        Align2::LEFT_CENTER,
-                    );
+                    widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
                     x += width;
                 }
             }
 
             if rows.is_empty() {
-                ui.add_space(40.0);
-                ui.vertical_centered_justified(|ui| {
-                    ui.label(RichText::new(t("no-resources")).color(p.text_primary));
-                });
+                widgets::empty_state(ui, p, emoji::SEARCH, &t("no-resources"));
                 return;
             }
 
@@ -13911,32 +13325,13 @@ fn resources_table(
                     namespace == &row.namespace && name == &row.name
                 });
                 let (rect, response) =
-                    ui.allocate_exact_size(vec2(table_width, 32.0), Sense::click());
-                let bg = if is_selected || response.hovered() {
-                    p.table_selected
-                } else if index % 2 == 1 {
-                    p.table_stripe
-                } else {
-                    p.content_bg
-                };
-                ui.painter().rect_filled(rect, 0.0, bg);
-                if is_selected {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(rect.left_top(), vec2(4.0, rect.height())),
-                        0.0,
-                        p.primary,
-                    );
-                }
-                let name_color = if is_selected {
-                    p.table_header_color
-                } else {
-                    p.text_accent
-                };
+                    widgets::table_row(ui, p, table_width, index, is_selected, &row.name);
+                let name_color = p.text_accent;
                 let mut x = rect.left() + PAD;
                 let mut column = 0;
                 let mut draw = |text: &str, color: Color32, width: f32| {
                     let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
-                    draw_cell(ui, rect, cell, text, color, 13.0, Align2::LEFT_CENTER);
+                    widgets::cell(ui, rect, cell, text, color);
                     x += width;
                 };
                 draw(&row.name, name_color, widths[column]);
@@ -13944,31 +13339,23 @@ fn resources_table(
                 if namespaced {
                     draw(
                         row.namespace.as_deref().unwrap_or("—"),
-                        if is_selected {
-                            p.table_header_color
-                        } else {
-                            p.text_primary
-                        },
+                        p.text_primary,
                         widths[column],
                     );
                     column += 1;
                 }
                 for (cell_index, _) in columns.iter().enumerate() {
                     if let Some(cell) = row.cells.get(cell_index) {
-                        draw(&cell.text, tone_color(p, cell.tone), widths[column]);
+                        draw(
+                            &tone_text(&cell.text, cell.tone),
+                            tone_color(p, cell.tone),
+                            widths[column],
+                        );
                     }
                     column += 1;
                 }
                 if has_age {
-                    draw(
-                        &row.age,
-                        if is_selected {
-                            p.table_header_color
-                        } else {
-                            p.text_primary
-                        },
-                        widths[column],
-                    );
+                    draw(&row.age, p.text_primary, widths[column]);
                 }
                 if response.clicked() {
                     clicked = Some((row.namespace.clone(), row.name.clone()));
@@ -14023,9 +13410,7 @@ fn pods_table(
             ui.set_min_width(table_width);
             ui.set_max_width(table_width);
 
-            let (header_rect, _) = ui.allocate_exact_size(vec2(table_width, 32.0), Sense::hover());
-            ui.painter()
-                .rect_filled(header_rect, 0.0, p.table_header_bg);
+            let header_rect = widgets::table_header(ui, p, table_width);
             {
                 let mut x = header_rect.left() + PAD;
                 for (heading, width) in headings.iter().zip(column_widths) {
@@ -14033,24 +13418,13 @@ fn pods_table(
                         pos2(x, header_rect.top()),
                         vec2(width, header_rect.height()),
                     );
-                    draw_cell(
-                        ui,
-                        header_rect,
-                        cell,
-                        heading,
-                        p.table_header_color,
-                        13.0,
-                        Align2::LEFT_CENTER,
-                    );
+                    widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
                     x += width;
                 }
             }
 
             if pods.is_empty() {
-                ui.add_space(40.0);
-                ui.vertical_centered_justified(|ui| {
-                    ui.label(RichText::new(t("no-pods")).color(p.text_primary));
-                });
+                widgets::empty_state(ui, p, crate::nav::emoji("nav-pods"), &t("no-pods"));
                 return;
             }
 
@@ -14058,28 +13432,10 @@ fn pods_table(
                 let is_selected = selected.is_some_and(|(namespace, name)| {
                     namespace == &pod.namespace && name == &pod.name
                 });
+                let pod_label = format!("{}/{}, {}", pod.namespace, pod.name, pod.phase);
                 let (rect, response) =
-                    ui.allocate_exact_size(vec2(table_width, 32.0), Sense::click());
-                let bg = if is_selected || response.hovered() {
-                    p.table_selected
-                } else if index % 2 == 1 {
-                    p.table_stripe
-                } else {
-                    p.content_bg
-                };
-                ui.painter().rect_filled(rect, 0.0, bg);
-                if is_selected {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(rect.left_top(), vec2(4.0, rect.height())),
-                        0.0,
-                        p.primary,
-                    );
-                }
-                let name_color = if is_selected {
-                    p.table_header_color
-                } else {
-                    p.text_accent
-                };
+                    widgets::table_row(ui, p, table_width, index, is_selected, &pod_label);
+                let name_color = p.text_accent;
                 let mut x = rect.left() + PAD;
                 let restarts = pod.restarts.to_string();
                 let cells = [
@@ -14096,26 +13452,16 @@ fn pods_table(
                     let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
                     if column == 3 {
                         let color = p.phase_color(&pod.phase);
-                        let dot = pos2(cell.left() + 5.0, cell.center().y);
-                        ui.painter().circle_filled(dot, 4.0, color);
-                        let text_cell =
-                            Rect::from_min_max(pos2(cell.left() + 16.0, cell.top()), cell.max);
-                        draw_cell(
-                            ui,
-                            rect,
-                            text_cell,
-                            cell_text,
-                            color,
-                            13.0,
-                            Align2::LEFT_CENTER,
-                        );
+                        let status =
+                            widgets::with_emoji(widgets::phase_emoji(cell_text), cell_text);
+                        widgets::cell(ui, rect, cell, &status, color);
                     } else {
                         let color = if column == 0 {
                             name_color
                         } else {
                             p.text_primary
                         };
-                        draw_cell(ui, rect, cell, cell_text, color, 13.0, Align2::LEFT_CENTER);
+                        widgets::cell(ui, rect, cell, cell_text, color);
                     }
                     x += width;
                 }
@@ -14127,31 +13473,22 @@ fn pods_table(
     clicked
 }
 
-fn draw_cell(
-    ui: &egui::Ui,
-    row_rect: Rect,
-    cell: Rect,
-    text: &str,
-    color: Color32,
-    size: f32,
-    align: Align2,
-) {
-    let clip = cell.intersect(row_rect).intersect(ui.clip_rect());
-    if clip.width() <= 0.0 {
-        return;
+fn forward_button(p: &Palette, existing: bool) -> egui::Button<'static> {
+    if existing {
+        widgets::button(
+            p,
+            ButtonKind::Danger,
+            emoji::DELETE,
+            &t("portforward-remove-button"),
+        )
+    } else {
+        widgets::button(
+            p,
+            ButtonKind::Primary,
+            emoji::NETWORK,
+            &t("portforward-forward-button"),
+        )
     }
-    let pos = match align {
-        Align2::LEFT_CENTER => pos2(cell.left(), cell.center().y),
-        Align2::RIGHT_CENTER => pos2(cell.right(), cell.center().y),
-        _ => cell.center(),
-    };
-    ui.painter().with_clip_rect(clip).text(
-        pos,
-        align,
-        text,
-        FontId::new(size, FontFamily::Proportional),
-        color,
-    );
 }
 
 fn port_forward_ports_section(
@@ -14161,12 +13498,7 @@ fn port_forward_ports_section(
     existing_ports: &HashSet<u16>,
     allow_manual_tcp: bool,
 ) -> Option<PortForwardPortsAction> {
-    ui.label(
-        RichText::new(t("portforward-ports"))
-            .size(12.0)
-            .strong()
-            .color(p.text_primary),
-    );
+    widgets::section_title(ui, p, emoji::NETWORK, &t("portforward-ports"));
     ui.add_space(6.0);
     let mut clicked = None;
     let has_tcp_option = entries.iter().any(|option| option.tcp);
@@ -14175,23 +13507,11 @@ fn port_forward_ports_section(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(t("no-value"))
-                    .size(13.0)
+                    .size(text::DENSE)
                     .color(p.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if existing {
-                    t("portforward-remove-button")
-                } else {
-                    t("portforward-forward-button")
-                };
-                let fill = if existing {
-                    p.color_error_bg
-                } else {
-                    p.primary
-                };
-                let button =
-                    egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
-                if ui.add(button).clicked() {
+                if ui.add(forward_button(p, existing)).clicked() {
                     clicked = Some(if existing {
                         PortForwardPortsAction::RemoveAll
                     } else {
@@ -14206,7 +13526,7 @@ fn port_forward_ports_section(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(option.label.as_str())
-                        .size(13.0)
+                        .size(text::DENSE)
                         .color(if option.tcp {
                             p.text_accent
                         } else {
@@ -14217,19 +13537,7 @@ fn port_forward_ports_section(
                     return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if existing {
-                        t("portforward-remove-button")
-                    } else {
-                        t("portforward-forward-button")
-                    };
-                    let fill = if existing {
-                        p.color_error_bg
-                    } else {
-                        p.primary
-                    };
-                    let button =
-                        egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
-                    let response = ui.add(button);
+                    let response = ui.add(forward_button(p, existing));
                     let response = if existing {
                         response.on_hover_text(t("portforward-delete"))
                     } else {
@@ -14252,23 +13560,11 @@ fn port_forward_ports_section(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(t("portforward-manual-tcp"))
-                    .size(13.0)
+                    .size(text::DENSE)
                     .color(p.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if existing {
-                    t("portforward-remove-button")
-                } else {
-                    t("portforward-forward-button")
-                };
-                let fill = if existing {
-                    p.color_error_bg
-                } else {
-                    p.primary
-                };
-                let button =
-                    egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill);
-                let response = ui.add(button);
+                let response = ui.add(forward_button(p, existing));
                 let response = if existing {
                     response.on_hover_text(t("portforward-delete"))
                 } else {
@@ -14324,81 +13620,26 @@ fn detail_section(
     title: &str,
     rows: &[(&str, String, Option<Color32>)],
 ) {
-    ui.label(
-        RichText::new(title)
-            .size(12.0)
-            .strong()
-            .color(p.text_primary),
-    );
+    widgets::section_title(ui, p, emoji::LABEL, title);
     ui.add_space(6.0);
     egui::Grid::new(title)
         .num_columns(2)
-        .spacing([18.0, 8.0])
+        .min_row_height(20.0)
+        .spacing([18.0, 6.0])
         .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
             for (label, value, color) in rows {
-                ui.label(RichText::new(*label).size(13.0).color(p.text_primary));
+                ui.label(
+                    RichText::new(*label)
+                        .size(text::DENSE)
+                        .color(p.text_primary),
+                );
                 let color = color.unwrap_or(p.text_accent);
-                ui.label(RichText::new(value.as_str()).size(13.0).color(color));
+                ui.label(RichText::new(value.as_str()).size(text::DENSE).color(color));
                 ui.end_row();
             }
         });
     ui.separator();
-}
-
-fn dock_tab(ui: &mut egui::Ui, p: &Palette, tab: &DockTab, active: bool) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(150.0, 28.0), Sense::click());
-    let bg = if active {
-        p.table_selected
-    } else if response.hovered() {
-        p.sidebar_item_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg.a() > 0 {
-        ui.painter().rect_filled(rect, 2.0, bg);
-    }
-    let color = if active {
-        p.text_accent
-    } else {
-        p.text_primary
-    };
-    let icon = match tab.kind {
-        DockKind::Terminal => ph::TERMINAL_WINDOW,
-        DockKind::Logs => ph::LIST,
-    };
-    ui.painter().text(
-        pos2(rect.left() + 12.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::new(13.0, FontFamily::Proportional),
-        color,
-    );
-    let text_clip = Rect::from_min_max(
-        pos2(rect.left() + 24.0, rect.top()),
-        pos2(rect.right() - 26.0, rect.bottom()),
-    );
-    ui.painter().with_clip_rect(text_clip).text(
-        pos2(rect.left() + 24.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        tab.title.as_str(),
-        FontId::new(12.5, FontFamily::Proportional),
-        color,
-    );
-    ui.painter().text(
-        pos2(rect.right() - 13.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        ph::X,
-        FontId::new(11.0, FontFamily::Proportional),
-        color,
-    );
-    let close_clicked = response.clicked()
-        && response
-            .interact_pointer_pos()
-            .is_some_and(|pos| pos.x > rect.right() - 24.0);
-    (
-        response.on_hover_cursor(CursorIcon::PointingHand),
-        close_clicked,
-    )
 }
 
 #[cfg(test)]

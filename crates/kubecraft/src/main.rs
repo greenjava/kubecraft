@@ -7,6 +7,7 @@ mod app;
 mod charts;
 mod nav;
 mod theme;
+mod widgets;
 
 use std::path::PathBuf;
 use std::process::Stdio;

@@ -1,0 +1,1 @@
+Give every screen the same buttons, cards, tabs, messages, tables and dialogs, with one text scale, aligned search fields and evenly spaced table rows, and add emoji to pages, sections, statuses and buttons.

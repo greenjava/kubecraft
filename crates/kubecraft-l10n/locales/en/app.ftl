@@ -170,3 +170,6 @@ extensions-no-view = Select a command to run its view.
 extensions-render-error = Could not render extension view
 extensions-loading = Running extension…
 extensions-logs = Extension logs
+favorite-add = Add { $name } to favorites
+favorite-remove = Remove { $name } from favorites
+logs-hint = Select a pod and choose Logs to read its output.
