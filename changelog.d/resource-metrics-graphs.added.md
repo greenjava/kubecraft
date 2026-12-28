@@ -1,1 +1,0 @@
-Add Freelens-style resource graphs on the cluster overview and in node and pod details, with CPU, memory and pod counts, usage history, requests, limits, allocatable capacity and capacity legends, plus cluster CPU/memory/pods donut gauges.

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+### Added
+
+- Add an optional integrated title bar in Settings that folds window dragging and minimize, maximize and close controls into the top bar to save vertical space; the choice is saved across launches.
+- Manage MCP access per cluster and namespace with Disabled, Read-only, Modify and Full rules, Observation and Debug profiles, write approvals, expiry and exec/port-forward safeguards, plus an Activity tab (approvals and local journal) and a Clients tab (snippets, blocking guardrail and diagnostics).
+- Add a read-only Model Context Protocol server over stdio (`kubecraft mcp --stdio`) with an MCP page in the app to enable contexts per policy bound to their server URL, filter allowed namespaces for namespaced resources/logs/metrics (cluster-scoped kinds remain readable), redact Secret `data`/`stringData` values and last-applied annotations, and cap response sizes.
+- Add Port Forwarding for pods and services: start a forward from the Ports section of a Service or Pod details panel, choose or auto-assign a loopback local port, then manage forwards in the Port Forwarding list with resizable columns, search, an actions menu (Open, Copy, Edit, Start/Retry, Stop, Delete), a details panel on row selection, status/address display and automatic reconnect when the context opens again.
+- Expand Preferences into a tabbed Settings dialog with application (interface language, integrated title bar, maximized startup, locale timezone and status-bar clock), appearance (System/Dark/Light theme, zoom), Kubernetes (Helm binary path), editor (font size and line numbers), terminal (shell, font size, scrollback) and extensions (custom folder, reload and counts) settings. Add French translations and remove the redundant top-bar theme toggle now that appearance is configured in Settings.
+- Add Freelens-style resource graphs on the cluster overview and in node and pod details, with CPU, memory and pod counts, usage history, requests, limits, allocatable capacity and capacity legends, plus cluster CPU/memory/pods donut gauges.
+- Support screen readers, show which control has the keyboard focus, open the sidebar search with Ctrl+K, close dialogs with Escape, and mark statuses and chart lines with shapes as well as colours.
+
+### Changed
+
+- Give every screen the same buttons, cards, tabs, messages, tables and dialogs, with one text scale, aligned search fields and evenly spaced table rows, and add emoji to pages, sections, statuses and buttons.
+
+### Fixed
+
+- Raise the contrast of white text on teal in the dark theme, and of placeholders, disabled icons, selected rows, chart lines and coloured log text in both themes.
+- Terminate exec-auth plugin descendants on a best-effort timeout (detached/daemonized helpers and a narrow PID-reuse window are not guaranteed to be handled), surface runtime warnings in the app status bar, and classify raw resource validation and non-zero exec exits with neutral error messages.
+- Fix unreadable light-theme buttons, menu buttons and selectors by using a white default button surface with a high-contrast border, align input borders with the same control border, improve warning, error, success and info text contrast and darken the primary teal in the light theme, and use the active foreground for sidebar pins on active rows.
+- Close a pod terminal tab automatically when its shell exits, and open every new pod terminal in its own dock tab instead of replacing the previous session.
+- Render ANSI colors in the pod logs dock, make the add-cluster page scrollable so its action button stays reachable, and explain the `get`/`create` RBAC verbs required when pod exec is forbidden.
+- Allow the integrated title bar on Wayland windows instead of keeping the system title bar.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
