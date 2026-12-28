@@ -5855,10 +5855,7 @@ impl KubecraftApp {
         let theme_override = self.theme_override;
         let language_override = self.language_override.clone();
 
-        // Escape first leaves an open menu or the field being edited, then closes the dialog.
-        let escape_closes = !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|memory| memory.focused().is_none())
-            && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let escape_closes = escape_closes_window(ctx);
 
         let available = ctx.content_rect().size();
         let dialog_width = 740.0_f32.min((available.x - 16.0).max(320.0));
@@ -9271,9 +9268,7 @@ impl KubecraftApp {
                         widgets::loading(ui, p, &t("loading-resources"));
                     });
                 } else if matches!(self.resource_load, ResourceLoad::Idle) {
-                    Frame::new().inner_margin(16).show(ui, |ui| {
-                        widgets::loading(ui, p, &t("loading-resources"));
-                    });
+                    widgets::empty_state(ui, p, emoji::STOPPED, &t("status-idle"));
                 } else {
                     let clicked = {
                         let ResourceLoad::Ready(list) = &self.resource_load else {
@@ -11943,6 +11938,15 @@ fn window_resize_interactions(ui: &mut egui::Ui, enabled: bool, maximized: bool)
     }
 }
 
+/// Whether Escape was pressed for a window rather than for an open menu or the terminal.
+/// egui drops the focus of ordinary widgets, text fields included, before the frame that
+/// sees Escape; only a widget that captures the key, such as the terminal, keeps it.
+fn escape_closes_window(ctx: &egui::Context) -> bool {
+    !egui::Popup::is_any_open(ctx)
+        && ctx.memory(|memory| memory.focused().is_none())
+        && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+}
+
 fn cluster_header(ui: &mut egui::Ui, p: &Palette, name: &str) -> (egui::Response, Rect) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 58.0), Sense::click());
@@ -13180,6 +13184,13 @@ fn port_forward_actions_menu(
                 }
             },
         );
+        response.response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::accesskit::Role::Button,
+                true,
+                t("portforward-col-actions"),
+            )
+        });
         let _ = response
             .response
             .on_hover_text(t("portforward-col-actions"));
@@ -15446,5 +15457,43 @@ mod tests {
             names.iter().any(|name| name.contains("demo-staging")),
             "the switcher is missing from {names:?}"
         );
+    }
+
+    #[test]
+    fn escape_closes_a_window_unless_the_focused_widget_captures_it() {
+        for (captures, expected) in [(false, true), (true, false)] {
+            let ctx = egui::Context::default();
+            let mut closes = false;
+            for pressed in [false, false, true] {
+                let mut input = egui::RawInput::default();
+                if pressed {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    closes = escape_closes_window(ui.ctx());
+                    let response = ui.button("Settings");
+                    if !pressed {
+                        response.request_focus();
+                    }
+                    ui.memory_mut(|memory| {
+                        memory.set_focus_lock_filter(
+                            response.id,
+                            egui::EventFilter {
+                                escape: captures,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(closes, expected, "captures={captures}");
+        }
     }
 }
