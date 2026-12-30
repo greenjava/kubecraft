@@ -31,6 +31,9 @@ use kubecraft_core::portforward::{
     MAX_PORT_FORWARDS, PortForwardEvent, PortForwardSpec, PortForwardTarget,
 };
 use kubecraft_core::preferences::{Preferences, ThemeMode};
+use kubecraft_core::prometheus::{
+    HistoryMetric, HistoryTarget, PrometheusEndpoint, PrometheusSetting, SeriesKind,
+};
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::{
     ContextInfo, KubeconfigStore, MetricSample, MetricsSnapshot, NodeMetricSample, PodPort, PodRow,
@@ -41,9 +44,10 @@ use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
 use crate::ansi::ansi_log_job;
 use crate::charts::{
-    ChartData, ChartSeries, MetricUnit, UsagePoint, chart_colors, chart_legend, donut_chart,
-    legend_row, time_series_chart,
+    ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
+    donut_chart, legend_row, time_series_chart,
 };
+use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette, radius, text};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
@@ -950,6 +954,10 @@ enum WorkerEvent {
         request: u64,
         message: String,
     },
+    HistoryFinished {
+        request: u64,
+        result: Result<HistoryChart, String>,
+    },
     ExtensionAccessReady {
         context: ActiveContext,
         run_id: u64,
@@ -979,54 +987,6 @@ enum MetricsState {
     Loading,
     Ready(Arc<MetricsSnapshot>),
     Failed(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResourceMetric {
-    Cpu,
-    Memory,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NodeGraphTab {
-    Cpu,
-    Memory,
-    Pods,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TimeRange {
-    FiveMinutes,
-    FifteenMinutes,
-    OneHour,
-}
-
-impl TimeRange {
-    const ALL: [TimeRange; 3] = [Self::FiveMinutes, Self::FifteenMinutes, Self::OneHour];
-
-    fn secs(self) -> f64 {
-        match self {
-            Self::FiveMinutes => 300.0,
-            Self::FifteenMinutes => 900.0,
-            Self::OneHour => 3600.0,
-        }
-    }
-
-    fn label_key(self) -> &'static str {
-        match self {
-            Self::FiveMinutes => "range-5m",
-            Self::FifteenMinutes => "range-15m",
-            Self::OneHour => "range-1h",
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::FiveMinutes => 0,
-            Self::FifteenMinutes => 1,
-            Self::OneHour => 2,
-        }
-    }
 }
 
 const HISTORY_RETENTION_SECS: f64 = 3600.0;
@@ -1211,8 +1171,6 @@ impl NodePodSummary {
     }
 }
 
-type SeriesPoints = Arc<Vec<(f64, Option<f64>)>>;
-
 struct MetricsViewCache {
     fallback_pods: Option<usize>,
     totals: ClusterTotals,
@@ -1220,6 +1178,7 @@ struct MetricsViewCache {
     top_memory: Vec<MetricSample>,
     cpu_series: [SeriesPoints; 3],
     memory_series: [SeriesPoints; 3],
+    pods_series: [SeriesPoints; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1736,6 +1695,67 @@ enum PortForwardPortsAction {
 /// Default widths of the fixed port-forward table columns (everything except Name).
 const PORT_FORWARD_COLUMN_WIDTHS: [f32; 8] = [100.0, 72.0, 72.0, 75.0, 68.0, 145.0, 75.0, 96.0];
 
+/// The Prometheus settings dialog while it is open.
+struct PrometheusDraft {
+    mode: PrometheusMode,
+    namespace: String,
+    service: String,
+    port: String,
+    path_prefix: String,
+    https: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrometheusMode {
+    Auto,
+    Manual,
+    Disabled,
+}
+
+impl PrometheusDraft {
+    /// Starts from the stored setting; `detected` prefills the manual fields.
+    fn new(setting: PrometheusSetting, detected: Option<PrometheusEndpoint>) -> Self {
+        let (mode, endpoint) = match setting {
+            PrometheusSetting::Auto => (PrometheusMode::Auto, detected),
+            PrometheusSetting::Manual { endpoint } => (PrometheusMode::Manual, Some(endpoint)),
+            PrometheusSetting::Disabled => (PrometheusMode::Disabled, detected),
+        };
+        let endpoint = endpoint.unwrap_or_else(|| PrometheusEndpoint {
+            namespace: String::new(),
+            service: String::new(),
+            port: "9090".to_owned(),
+            https: false,
+            path_prefix: String::new(),
+        });
+        Self {
+            mode,
+            namespace: endpoint.namespace,
+            service: endpoint.service,
+            port: endpoint.port,
+            path_prefix: endpoint.path_prefix,
+            https: endpoint.https,
+            error: None,
+        }
+    }
+
+    fn setting(&self) -> PrometheusSetting {
+        match self.mode {
+            PrometheusMode::Auto => PrometheusSetting::Auto,
+            PrometheusMode::Disabled => PrometheusSetting::Disabled,
+            PrometheusMode::Manual => PrometheusSetting::Manual {
+                endpoint: PrometheusEndpoint {
+                    namespace: self.namespace.trim().to_owned(),
+                    service: self.service.trim().to_owned(),
+                    port: self.port.trim().to_owned(),
+                    https: self.https,
+                    path_prefix: self.path_prefix.trim().trim_end_matches('/').to_owned(),
+                },
+            },
+        }
+    }
+}
+
 /// Where a context came from: the user's kubeconfig (`--kubeconfig` or `$KUBECONFIG`
 /// and `~/.kube/config`) or one of the custom kubeconfigs stored by the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1942,12 +1962,16 @@ pub struct KubecraftApp {
     node_pod_summaries: HashMap<String, NodePodSummary>,
     pod_history: HashMap<PodKey, VecDeque<UsagePoint>>,
     last_metrics_refresh: Instant,
-    overview_metric: ResourceMetric,
+    histories: Histories,
+    prometheus_draft: Option<PrometheusDraft>,
+    overview_metric: HistoryMetric,
     overview_range: TimeRange,
-    node_tab: NodeGraphTab,
+    node_tab: HistoryMetric,
     node_range: TimeRange,
-    pod_tab: ResourceMetric,
+    pod_tab: HistoryMetric,
     pod_range: TimeRange,
+    service_tab: HistoryMetric,
+    service_range: TimeRange,
     extension_host: ExtensionHost,
     extension_host_request: u64,
     extension_host_loading: bool,
@@ -2664,12 +2688,16 @@ impl KubecraftApp {
             node_pod_summaries: HashMap::new(),
             pod_history: HashMap::new(),
             last_metrics_refresh: Instant::now() - Duration::from_secs(10),
-            overview_metric: ResourceMetric::Cpu,
+            histories: Histories::default(),
+            prometheus_draft: None,
+            overview_metric: HistoryMetric::Cpu,
             overview_range: TimeRange::OneHour,
-            node_tab: NodeGraphTab::Cpu,
+            node_tab: HistoryMetric::Cpu,
             node_range: TimeRange::OneHour,
-            pod_tab: ResourceMetric::Cpu,
+            pod_tab: HistoryMetric::Cpu,
             pod_range: TimeRange::OneHour,
+            service_tab: HistoryMetric::Cpu,
+            service_range: TimeRange::OneHour,
             extension_host: ExtensionHost::load(extensions_dir),
             extension_host_request: 0,
             extension_host_loading: false,
@@ -3793,6 +3821,9 @@ impl KubecraftApp {
                         }
                     }
                 }
+                WorkerEvent::HistoryFinished { request, result } => {
+                    self.histories.finished(request, result, Instant::now());
+                }
                 WorkerEvent::ExtensionAccessReady {
                     context,
                     run_id,
@@ -4854,6 +4885,8 @@ impl KubecraftApp {
     fn reset_metrics(&mut self) {
         self.metrics_generation = self.metrics_generation.wrapping_add(1);
         self.metrics = MetricsState::Idle;
+        self.histories.reset();
+        self.prometheus_draft = None;
         self.metrics_refresh_error = None;
         self.metrics_in_flight = false;
         self.metrics_view_cache = None;
@@ -5514,6 +5547,7 @@ impl KubecraftApp {
         }
 
         self.port_forward_dialog(ctx, p);
+        self.prometheus_dialog(ctx, p);
 
         if let Some(message) = &self.action_error {
             let mut close = false;
@@ -6871,13 +6905,14 @@ impl KubecraftApp {
         if !cache_current {
             let history = &self.cluster_history;
             let build_series = |pick: fn(&UsagePoint) -> Option<f64>| {
-                TimeRange::ALL.map(|range| {
-                    let points = filter_history(history, now, range.secs());
+                TimeRange::LIVE.map(|range| {
+                    let points = filter_history(history, now, range.secs() as f64);
                     Arc::new(series_points(&points, pick))
                 })
             };
             let cpu_series = build_series(|point| point.cpu);
             let memory_series = build_series(|point| point.memory);
+            let pods_series = build_series(|point| point.pods);
             self.metrics_view_cache = Some(MetricsViewCache {
                 fallback_pods,
                 totals: cluster_totals(&snapshot, fallback_pods),
@@ -6885,6 +6920,7 @@ impl KubecraftApp {
                 top_memory: top_pod_samples(&snapshot.pod_usage, |sample| sample.memory_bytes),
                 cpu_series,
                 memory_series,
+                pods_series,
             });
         }
         let cache = self
@@ -6892,10 +6928,19 @@ impl KubecraftApp {
             .as_ref()
             .expect("metrics view cache was just populated");
         let totals = cache.totals;
-        let colors = chart_colors(p);
-
         let mut metric = self.overview_metric;
         let mut range = self.overview_range;
+        let live = range.live_index().and_then(|index| match metric {
+            HistoryMetric::Cpu => Some(cache.cpu_series[index].clone()),
+            HistoryMetric::Memory => Some(cache.memory_series[index].clone()),
+            HistoryMetric::Pods => Some(cache.pods_series[index].clone()),
+            HistoryMetric::Network | HistoryMetric::Filesystem => None,
+        });
+        let shown = HistoryKey {
+            target: HistoryTarget::Cluster,
+            metric,
+            range,
+        };
         let total_width = ui.available_width().max(260.0);
         let gap = 12.0;
         let wide = total_width >= 760.0;
@@ -6909,62 +6954,31 @@ impl KubecraftApp {
         } else {
             total_width
         };
-        let draw_chart = |ui: &mut egui::Ui, metric: &mut ResourceMetric, range: &mut TimeRange| {
-            ui.horizontal(|ui| {
-                for (candidate, mark, label) in [
-                    (ResourceMetric::Cpu, emoji::CPU, t("metrics-cpu")),
-                    (ResourceMetric::Memory, emoji::MEMORY, t("metrics-memory")),
-                ] {
-                    let active = *metric == candidate;
-                    if widgets::segment(ui, p, mark, &label, active) {
-                        *metric = candidate;
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    range_menu(ui, range);
-                });
-            });
-            ui.add_space(6.0);
-            let (unit, usage_points, requests, limits, allocatable, capacity) = match *metric {
-                ResourceMetric::Cpu => (
-                    MetricUnit::Cpu,
-                    cache.cpu_series[range.index()].clone(),
-                    totals.cpu_requests,
-                    totals.cpu_limits,
-                    totals.cpu_allocatable,
-                    totals.cpu_capacity,
-                ),
-                ResourceMetric::Memory => (
-                    MetricUnit::Memory,
-                    cache.memory_series[range.index()].clone(),
-                    totals.memory_requests,
-                    totals.memory_limits,
-                    totals.memory_allocatable,
-                    totals.memory_capacity,
-                ),
-            };
-            let mut series = vec![ChartSeries::new(
-                t("graph-usage"),
-                colors.usage,
-                ChartData::History(usage_points),
-            )];
-            for (label_key, value, color) in [
-                ("graph-requests", requests, colors.requests),
-                ("graph-limits", limits, colors.limits),
-                ("graph-allocatable", allocatable, colors.allocatable),
-                ("graph-capacity", capacity, colors.capacity),
-            ] {
-                if let Some(value) = value {
-                    series.push(ChartSeries::new(
-                        t(label_key),
-                        color,
-                        ChartData::Constant(value),
-                    ));
-                }
+        let mut draw_chart = |ui: &mut egui::Ui| {
+            if graph_controls(ui, p, &NODE_METRICS, &mut metric, &mut range) {
+                self.open_prometheus_dialog();
             }
-            time_series_chart(ui, p, &series, now, range.secs(), unit, 220.0);
-            ui.add_space(4.0);
-            chart_legend(ui, p, &series, unit, now);
+            ui.add_space(6.0);
+            let references = match shown.metric {
+                HistoryMetric::Cpu => References {
+                    requests: totals.cpu_requests,
+                    limits: totals.cpu_limits,
+                    allocatable: totals.cpu_allocatable,
+                    capacity: totals.cpu_capacity,
+                },
+                HistoryMetric::Memory => References {
+                    requests: totals.memory_requests,
+                    limits: totals.memory_limits,
+                    allocatable: totals.memory_allocatable,
+                    capacity: totals.memory_capacity,
+                },
+                HistoryMetric::Pods => References {
+                    capacity: totals.pods_capacity,
+                    ..References::default()
+                },
+                HistoryMetric::Network | HistoryMetric::Filesystem => References::default(),
+            };
+            self.usage_chart(ui, p, shown.clone(), live.clone(), references, 220.0);
         };
 
         if wide {
@@ -6974,7 +6988,7 @@ impl KubecraftApp {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 metrics_panel(ui, p, chart_width, 310.0, |ui| {
-                    draw_chart(ui, &mut metric, &mut range);
+                    draw_chart(ui);
                 });
                 overview_donut_cards(ui, p, &totals, donut_column_width);
             });
@@ -6982,7 +6996,7 @@ impl KubecraftApp {
             widgets::section_title(ui, p, emoji::CHART, &t("metrics-title"));
             ui.add_space(8.0);
             metrics_panel(ui, p, chart_width, 310.0, |ui| {
-                draw_chart(ui, &mut metric, &mut range);
+                draw_chart(ui);
             });
             ui.add_space(12.0);
             ui.horizontal_top(|ui| {
@@ -6995,6 +7009,9 @@ impl KubecraftApp {
 
         metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 8.0);
 
+        let Some(cache) = &self.metrics_view_cache else {
+            return;
+        };
         ui.add_space(16.0);
         metrics_panel(ui, p, ui.available_width(), 180.0, |ui| {
             metric_bars(
@@ -7026,25 +7043,9 @@ impl KubecraftApp {
             MetricsState::Ready(snapshot) => Some(snapshot.clone()),
             _ => None,
         };
-        ui.horizontal(|ui| {
-            for (candidate, mark, label) in [
-                (NodeGraphTab::Cpu, emoji::CPU, t("metrics-cpu")),
-                (NodeGraphTab::Memory, emoji::MEMORY, t("metrics-memory")),
-                (
-                    NodeGraphTab::Pods,
-                    crate::nav::emoji("nav-pods"),
-                    t("graph-pods"),
-                ),
-            ] {
-                if widgets::segment(ui, p, mark, &label, tab == candidate) {
-                    tab = candidate;
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            range_menu(ui, &mut range);
-        });
+        if graph_controls(ui, p, &NODE_METRICS, &mut tab, &mut range) {
+            self.open_prometheus_dialog();
+        }
         self.node_tab = tab;
         self.node_range = range;
         let Some(snapshot) = snapshot else {
@@ -7055,7 +7056,7 @@ impl KubecraftApp {
         let points = self
             .node_history
             .get(node_name)
-            .map(|history| filter_history(history, now, range.secs()))
+            .map(|history| filter_history(history, now, range.secs() as f64))
             .unwrap_or_default();
         let node = if snapshot.node_resources_available() {
             snapshot
@@ -7076,57 +7077,47 @@ impl KubecraftApp {
         let pod_requests_memory = summary.map(|summary| summary.memory_requests);
         let pod_limits_cpu = summary.and_then(|summary| summary.cpu_limits.into_option());
         let pod_limits_memory = summary.and_then(|summary| summary.memory_limits.into_option());
-        let colors = chart_colors(p);
-        let (unit, usage_points, requests, limits, allocatable, capacity) = match tab {
-            NodeGraphTab::Cpu => (
-                MetricUnit::Cpu,
-                series_points(&points, |point| point.cpu),
-                pod_requests_cpu,
-                pod_limits_cpu,
-                node.and_then(|node| node.cpu_allocatable_millicores),
-                node.and_then(|node| node.cpu_capacity_millicores),
+        let (usage, references) = match tab {
+            HistoryMetric::Cpu => (
+                Some(series_points(&points, |point| point.cpu)),
+                References {
+                    requests: pod_requests_cpu,
+                    limits: pod_limits_cpu,
+                    allocatable: node.and_then(|node| node.cpu_allocatable_millicores),
+                    capacity: node.and_then(|node| node.cpu_capacity_millicores),
+                },
             ),
-            NodeGraphTab::Memory => (
-                MetricUnit::Memory,
-                series_points(&points, |point| point.memory),
-                pod_requests_memory,
-                pod_limits_memory,
-                node.and_then(|node| node.memory_allocatable_bytes),
-                node.and_then(|node| node.memory_capacity_bytes),
+            HistoryMetric::Memory => (
+                Some(series_points(&points, |point| point.memory)),
+                References {
+                    requests: pod_requests_memory,
+                    limits: pod_limits_memory,
+                    allocatable: node.and_then(|node| node.memory_allocatable_bytes),
+                    capacity: node.and_then(|node| node.memory_capacity_bytes),
+                },
             ),
-            NodeGraphTab::Pods => (
-                MetricUnit::Pods,
-                series_points(&points, |point| point.pods),
-                None,
-                None,
-                node.and_then(|node| node.pods_allocatable)
-                    .map(|pods| pods as f64),
-                node.and_then(|node| node.pods_capacity)
-                    .map(|pods| pods as f64),
+            HistoryMetric::Pods => (
+                Some(series_points(&points, |point| point.pods)),
+                References {
+                    allocatable: node
+                        .and_then(|node| node.pods_allocatable)
+                        .map(|pods| pods as f64),
+                    capacity: node
+                        .and_then(|node| node.pods_capacity)
+                        .map(|pods| pods as f64),
+                    ..References::default()
+                },
             ),
+            HistoryMetric::Network | HistoryMetric::Filesystem => (None, References::default()),
         };
-        let mut series = vec![ChartSeries::new(
-            t("graph-usage"),
-            colors.usage,
-            ChartData::History(Arc::new(usage_points)),
-        )];
-        for (label_key, value, color) in [
-            ("graph-requests", requests, colors.requests),
-            ("graph-limits", limits, colors.limits),
-            ("graph-allocatable", allocatable, colors.allocatable),
-            ("graph-capacity", capacity, colors.capacity),
-        ] {
-            if let Some(value) = value {
-                series.push(ChartSeries::new(
-                    t(label_key),
-                    color,
-                    ChartData::Constant(value),
-                ));
-            }
-        }
-        time_series_chart(ui, p, &series, now, range.secs(), unit, 170.0);
-        ui.add_space(4.0);
-        chart_legend(ui, p, &series, unit, now);
+        let key = HistoryKey {
+            target: HistoryTarget::Node {
+                name: node_name.to_owned(),
+            },
+            metric: tab,
+            range,
+        };
+        self.usage_chart(ui, p, key, usage.map(Arc::new), references, 170.0);
         metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 6.0);
     }
 
@@ -7137,20 +7128,9 @@ impl KubecraftApp {
             MetricsState::Ready(snapshot) => Some(snapshot.clone()),
             _ => None,
         };
-        ui.horizontal(|ui| {
-            for (candidate, mark, label) in [
-                (ResourceMetric::Cpu, emoji::CPU, t("metrics-cpu")),
-                (ResourceMetric::Memory, emoji::MEMORY, t("metrics-memory")),
-            ] {
-                if widgets::segment(ui, p, mark, &label, tab == candidate) {
-                    tab = candidate;
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            range_menu(ui, &mut range);
-        });
+        if graph_controls(ui, p, &POD_METRICS, &mut tab, &mut range) {
+            self.open_prometheus_dialog();
+        }
         self.pod_tab = tab;
         self.pod_range = range;
         let Some(snapshot) = snapshot else {
@@ -7161,7 +7141,7 @@ impl KubecraftApp {
         let points = self
             .pod_history
             .get(&(namespace.to_owned(), name.to_owned()))
-            .map(|history| filter_history(history, now, range.secs()))
+            .map(|history| filter_history(history, now, range.secs() as f64))
             .unwrap_or_default();
         let pod = if snapshot.pod_resources_available() {
             snapshot
@@ -7174,42 +7154,405 @@ impl KubecraftApp {
         } else {
             None
         };
-        let colors = chart_colors(p);
-        let (unit, usage, requests, limits) = match tab {
-            ResourceMetric::Cpu => (
-                MetricUnit::Cpu,
-                series_points(&points, |point| point.cpu),
-                pod.map(|pod| pod.cpu_request_millicores),
-                pod.and_then(|pod| pod.cpu_limit_millicores),
+        let (usage, references) = match tab {
+            HistoryMetric::Cpu => (
+                Some(series_points(&points, |point| point.cpu)),
+                References {
+                    requests: pod.map(|pod| pod.cpu_request_millicores),
+                    limits: pod.and_then(|pod| pod.cpu_limit_millicores),
+                    ..References::default()
+                },
             ),
-            ResourceMetric::Memory => (
-                MetricUnit::Memory,
-                series_points(&points, |point| point.memory),
-                pod.map(|pod| pod.memory_request_bytes),
-                pod.and_then(|pod| pod.memory_limit_bytes),
+            HistoryMetric::Memory => (
+                Some(series_points(&points, |point| point.memory)),
+                References {
+                    requests: pod.map(|pod| pod.memory_request_bytes),
+                    limits: pod.and_then(|pod| pod.memory_limit_bytes),
+                    ..References::default()
+                },
             ),
+            _ => (None, References::default()),
         };
+        let key = HistoryKey {
+            target: HistoryTarget::Pod {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            },
+            metric: tab,
+            range,
+        };
+        self.usage_chart(ui, p, key, usage.map(Arc::new), references, 160.0);
+        metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 6.0);
+    }
+
+    /// Usage of the pods behind a Service. Only Prometheus can sum them over time.
+    fn service_graph_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        namespace: &str,
+        raw: &serde_json::Value,
+    ) {
+        let selector = service_selector(raw);
+        if selector.is_empty() {
+            widgets::note(ui, p, &t("prometheus-no-selector"));
+            return;
+        }
+        let mut tab = self.service_tab;
+        let mut range = self.service_range;
+        if graph_controls(ui, p, &POD_METRICS, &mut tab, &mut range) {
+            self.open_prometheus_dialog();
+        }
+        self.service_tab = tab;
+        self.service_range = range;
+        let key = HistoryKey {
+            target: HistoryTarget::Service {
+                namespace: namespace.to_owned(),
+                selector,
+            },
+            metric: tab,
+            range,
+        };
+        self.usage_chart(ui, p, key, None, References::default(), 160.0);
+    }
+
+    /// Draws a usage graph from Prometheus or from `live`, the metrics-server samples of the
+    /// same metric and range, when it has any.
+    fn usage_chart(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        key: HistoryKey,
+        live: Option<SeriesPoints>,
+        references: References,
+        height: f32,
+    ) {
+        let live = live.filter(|_| key.range.live_index().is_some());
+        if let Some(points) = &live
+            && !key.range.prefers_prometheus()
+        {
+            self.live_chart(ui, p, &key, points, references, height);
+            return;
+        }
+        let (chart, error) = match self.prometheus_setting() {
+            Ok(PrometheusSetting::Disabled) => (None, Some(t("prometheus-disabled"))),
+            Ok(_) => {
+                self.histories.wanted = Some(key.clone());
+                self.histories.get(&key)
+            }
+            Err(message) => (None, Some(message)),
+        };
+        let chart = match (chart, &live) {
+            (Some(chart), Some(points)) if chart.is_empty() => {
+                self.live_chart(ui, p, &key, points, references, height);
+                live_fallback_note(ui, p, &t("prometheus-no-samples"));
+                return;
+            }
+            (Some(chart), _) => chart,
+            (None, Some(points)) => {
+                self.live_chart(ui, p, &key, points, references, height);
+                match error {
+                    Some(reason) => live_fallback_note(ui, p, &reason),
+                    None => {
+                        ui.add_space(4.0);
+                        widgets::loading(ui, p, &t("prometheus-loading"));
+                    }
+                }
+                return;
+            }
+            (None, None) => {
+                match error {
+                    Some(reason) => {
+                        let configure = widgets::banner(
+                            ui,
+                            p,
+                            Level::Warning,
+                            &t("prometheus-unavailable"),
+                            &reason,
+                            |ui| {
+                                ui.add_space(8.0);
+                                ui.add(widgets::button(
+                                    p,
+                                    ButtonKind::Default,
+                                    emoji::TOOLS,
+                                    &t("prometheus-configure"),
+                                ))
+                                .clicked()
+                            },
+                        );
+                        if configure {
+                            self.open_prometheus_dialog();
+                        }
+                    }
+                    None => widgets::loading(ui, p, &t("prometheus-loading")),
+                }
+                return;
+            }
+        };
+
+        let colors = chart_colors(p);
+        let mut series: Vec<ChartSeries> = chart
+            .series
+            .iter()
+            .filter(|(kind, points)| *kind != SeriesKind::Capacity || !points.is_empty())
+            .map(|(kind, points)| {
+                let (label, color) = match kind {
+                    SeriesKind::Usage => ("graph-usage", colors.usage),
+                    SeriesKind::Receive => ("graph-receive", colors.usage),
+                    SeriesKind::Transmit => ("graph-transmit", colors.requests),
+                    SeriesKind::Capacity => ("graph-capacity", colors.capacity),
+                };
+                let series = ChartSeries::new(t(label), color, ChartData::History(points.clone()));
+                if *kind == SeriesKind::Capacity {
+                    series.without_fill()
+                } else {
+                    series
+                }
+            })
+            .collect();
+        series.extend(references.series(p));
+        let axis = TimeAxis::clock(
+            chart.end,
+            key.range.secs() as f64,
+            chart.step,
+            &self.preferences.timezone,
+        );
+        let unit = history::metric_unit(key.metric);
+        time_series_chart(ui, p, &series, &axis, unit, height);
+        ui.add_space(4.0);
+        chart_legend(ui, p, &series, unit, &axis);
+        ui.add_space(4.0);
+        widgets::note(
+            ui,
+            p,
+            &text_with_args(
+                "prometheus-source",
+                &[("endpoint", chart.endpoint.to_string())],
+            ),
+        );
+        if chart.is_empty() {
+            widgets::note(ui, p, &t("prometheus-no-samples"));
+        }
+        if let Some(message) = error {
+            widgets::message(
+                ui,
+                p,
+                Level::Warning,
+                &text_with_args("prometheus-refresh-failed", &[("message", message)]),
+            );
+        }
+    }
+
+    fn live_chart(
+        &self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        key: &HistoryKey,
+        points: &SeriesPoints,
+        references: References,
+        height: f32,
+    ) {
         let mut series = vec![ChartSeries::new(
             t("graph-usage"),
-            colors.usage,
-            ChartData::History(Arc::new(usage)),
+            chart_colors(p).usage,
+            ChartData::History(points.clone()),
         )];
-        for (label_key, value, color) in [
-            ("graph-requests", requests, colors.requests),
-            ("graph-limits", limits, colors.limits),
-        ] {
-            if let Some(value) = value {
-                series.push(ChartSeries::new(
-                    t(label_key),
-                    color,
-                    ChartData::Constant(value),
-                ));
+        series.extend(references.series(p));
+        let axis = TimeAxis::live(
+            self.started_at.elapsed().as_secs_f64(),
+            key.range.secs() as f64,
+        );
+        let unit = history::metric_unit(key.metric);
+        time_series_chart(ui, p, &series, &axis, unit, height);
+        ui.add_space(4.0);
+        chart_legend(ui, p, &series, unit, &axis);
+    }
+
+    // ------------------------------------------------------------- Prometheus
+
+    /// The stored setting of the open context, read once per context.
+    fn prometheus_setting(&mut self) -> Result<PrometheusSetting, String> {
+        let selected = &self.selected;
+        self.histories
+            .setting
+            .get_or_insert_with(|| match selected {
+                Some(active) => kubecraft_core::prometheus::load_setting(
+                    &active.name,
+                    context_source_path(&active.source).as_deref(),
+                )
+                .map_err(|error| error.to_string()),
+                None => Ok(PrometheusSetting::Auto),
+            })
+            .clone()
+    }
+
+    /// Requests the history shown in this frame when it is missing or old, and drops a
+    /// request whose graph is no longer on screen.
+    fn ensure_history(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.histories.wanted.take() else {
+            self.histories.stop();
+            return;
+        };
+        if self.histories.is_loading(&key) {
+            return;
+        }
+        self.histories.stop();
+        let fresh_for = self.histories.fresh_for(&key, Instant::now());
+        if !fresh_for.is_zero() {
+            ctx.request_repaint_after(fresh_for);
+            return;
+        }
+        let endpoint = match self.prometheus_setting() {
+            Ok(PrometheusSetting::Auto) => self.histories.detected.clone(),
+            Ok(PrometheusSetting::Manual { endpoint }) => Some(endpoint),
+            Ok(PrometheusSetting::Disabled) | Err(_) => return,
+        };
+        let (Some(active), Some(runtime)) = (self.selected.clone(), self.runtime.as_ref()) else {
+            return;
+        };
+        const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
+        let request = self.histories.next_request();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        let wanted = key.clone();
+        let task = runtime.spawn(async move {
+            let kubeconfig = context_source_path(&active.source);
+            let fetch = kubecraft_core::prometheus::fetch_usage_history(
+                kubeconfig.as_deref(),
+                &active.name,
+                endpoint,
+                &wanted.target,
+                wanted.metric,
+                wanted.range.secs(),
+            );
+            let result = match tokio::time::timeout(HISTORY_TIMEOUT, fetch).await {
+                Ok(result) => result
+                    .map(HistoryChart::from)
+                    .map_err(|error| history::error_text(&error)),
+                Err(_) => Err(text_with_args(
+                    "prometheus-timeout",
+                    &[("seconds", HISTORY_TIMEOUT.as_secs().to_string())],
+                )),
+            };
+            let _ = tx.send(WorkerEvent::HistoryFinished { request, result });
+            repaint.request_repaint();
+        });
+        self.histories.started(key, request, task.abort_handle());
+    }
+
+    fn open_prometheus_dialog(&mut self) {
+        let setting = self.prometheus_setting();
+        let error = setting.as_ref().err().cloned();
+        let mut draft =
+            PrometheusDraft::new(setting.unwrap_or_default(), self.histories.detected.clone());
+        draft.error = error;
+        self.prometheus_draft = Some(draft);
+    }
+
+    fn prometheus_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut draft) = self.prometheus_draft.take() else {
+            return;
+        };
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let escape = widgets::dialog(
+            ctx,
+            p,
+            "prometheus-dialog",
+            emoji::CHART,
+            &t("prometheus-title"),
+            460.0,
+            |ui| {
+                widgets::note(ui, p, &t("prometheus-help"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (mode, mark, key) in [
+                        (PrometheusMode::Auto, emoji::SEARCH, "prometheus-mode-auto"),
+                        (
+                            PrometheusMode::Manual,
+                            emoji::EDIT,
+                            "prometheus-mode-manual",
+                        ),
+                        (
+                            PrometheusMode::Disabled,
+                            emoji::STOPPED,
+                            "prometheus-mode-disabled",
+                        ),
+                    ] {
+                        if widgets::segment(ui, p, mark, &t(key), draft.mode == mode) {
+                            draft.mode = mode;
+                            draft.error = None;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                match draft.mode {
+                    PrometheusMode::Auto => {
+                        widgets::note(ui, p, &t("prometheus-auto-help"));
+                    }
+                    PrometheusMode::Disabled => {}
+                    PrometheusMode::Manual => {
+                        egui::Grid::new("prometheus-fields")
+                            .num_columns(2)
+                            .spacing([14.0, 8.0])
+                            .show(ui, |ui| {
+                                for (key, value, hint) in [
+                                    ("prometheus-namespace", &mut draft.namespace, None),
+                                    ("prometheus-service", &mut draft.service, None),
+                                    ("prometheus-port", &mut draft.port, None),
+                                    (
+                                        "prometheus-path",
+                                        &mut draft.path_prefix,
+                                        Some("prometheus-path-hint"),
+                                    ),
+                                ] {
+                                    let label = ui.label(t(key));
+                                    ui.add(
+                                        egui::TextEdit::singleline(value)
+                                            .desired_width(260.0)
+                                            .hint_text(hint.map(t).unwrap_or_default()),
+                                    )
+                                    .labelled_by(label.id);
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut draft.https, t("prometheus-https"));
+                    }
+                }
+                if let Some(error) = &draft.error {
+                    ui.add_space(4.0);
+                    widgets::message(ui, p, Level::Error, error);
+                }
+                (save, cancel) = widgets::dialog_actions(
+                    ui,
+                    widgets::button(p, ButtonKind::Primary, emoji::SAVE, &t("prometheus-save")),
+                    &t("cancel"),
+                );
+            },
+        );
+        if cancel || escape {
+            return;
+        }
+        if save {
+            let setting = draft.setting();
+            match kubecraft_core::prometheus::save_setting(
+                &active.name,
+                context_source_path(&active.source).as_deref(),
+                &setting,
+            ) {
+                Ok(()) => {
+                    self.histories.reset();
+                    self.histories.setting = Some(Ok(setting));
+                    return;
+                }
+                Err(error) => draft.error = Some(error.to_string()),
             }
         }
-        time_series_chart(ui, p, &series, now, range.secs(), unit, 160.0);
-        ui.add_space(4.0);
-        chart_legend(ui, p, &series, unit, now);
-        metric_snapshot_warnings(ui, p, &snapshot, self.metrics_refresh_error.as_deref(), 6.0);
+        self.prometheus_draft = Some(draft);
     }
 
     fn pods_page_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -9463,6 +9806,14 @@ impl KubecraftApp {
                                 });
                                 ui.add_space(16.0);
                             }
+                            if title_key == "nav-services"
+                                && let Some(namespace) = &selected.0
+                            {
+                                metrics_panel(ui, p, ui.available_width(), 0.0, |ui| {
+                                    self.service_graph_ui(ui, p, namespace, &row.raw);
+                                });
+                                ui.add_space(16.0);
+                            }
                             let name_label = t("pod-name");
                             let namespace_label = t("pod-namespace");
                             let age_label = t("pod-created-label");
@@ -11212,6 +11563,7 @@ impl eframe::App for KubecraftApp {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.main_bg).inner_margin(central_margin))
                 .show(ui, |ui| self.welcome_ui(ui, &p));
+            self.ensure_history(ui.ctx());
             window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
             self.settings_dialog(ui.ctx(), &p);
             return;
@@ -11301,6 +11653,7 @@ impl eframe::App for KubecraftApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.main_bg).inner_margin(central_margin))
             .show(ui, |ui| self.page_ui(ui, &p));
+        self.ensure_history(ui.ctx());
         window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
         self.action_dialogs(ui.ctx(), &p);
         self.settings_dialog(ui.ctx(), &p);
@@ -12075,6 +12428,97 @@ fn error_banner(ui: &mut egui::Ui, p: &Palette, title: &str, message: &str) -> b
         ))
         .clicked()
     })
+}
+
+const POD_METRICS: [HistoryMetric; 4] = [
+    HistoryMetric::Cpu,
+    HistoryMetric::Memory,
+    HistoryMetric::Network,
+    HistoryMetric::Filesystem,
+];
+/// Metrics of a node and of the whole cluster.
+const NODE_METRICS: [HistoryMetric; 5] = [
+    HistoryMetric::Cpu,
+    HistoryMetric::Memory,
+    HistoryMetric::Network,
+    HistoryMetric::Filesystem,
+    HistoryMetric::Pods,
+];
+
+/// The metric tabs, time range and Prometheus button above a graph. Returns whether the
+/// Prometheus settings were asked for.
+fn graph_controls(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    metrics: &[HistoryMetric],
+    metric: &mut HistoryMetric,
+    range: &mut TimeRange,
+) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        for candidate in metrics {
+            let (mark, key) = match candidate {
+                HistoryMetric::Cpu => (emoji::CPU, "metrics-cpu"),
+                HistoryMetric::Memory => (emoji::MEMORY, "metrics-memory"),
+                HistoryMetric::Network => (crate::nav::emoji("nav-network"), "metrics-network"),
+                HistoryMetric::Filesystem => (emoji::OPEN_FILE, "metrics-filesystem"),
+                HistoryMetric::Pods => (crate::nav::emoji("nav-pods"), "graph-pods"),
+            };
+            if widgets::segment(ui, p, mark, &t(key), metric == candidate) {
+                *metric = *candidate;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        range_menu(ui, range);
+        icon_button(ui, p, ph::GEAR, &t("prometheus-configure"), true, false).clicked()
+    })
+    .inner
+}
+
+/// Constant lines drawn beside a usage history.
+#[derive(Clone, Copy, Default)]
+struct References {
+    requests: Option<f64>,
+    limits: Option<f64>,
+    allocatable: Option<f64>,
+    capacity: Option<f64>,
+}
+
+impl References {
+    fn series(self, p: &Palette) -> impl Iterator<Item = ChartSeries> {
+        let colors = chart_colors(p);
+        [
+            ("graph-requests", self.requests, colors.requests),
+            ("graph-limits", self.limits, colors.limits),
+            ("graph-allocatable", self.allocatable, colors.allocatable),
+            ("graph-capacity", self.capacity, colors.capacity),
+        ]
+        .into_iter()
+        .filter_map(|(key, value, color)| {
+            Some(ChartSeries::new(t(key), color, ChartData::Constant(value?)))
+        })
+    }
+}
+
+/// Tells why a graph shows the short metrics-server history instead of Prometheus.
+fn live_fallback_note(ui: &mut egui::Ui, p: &Palette, reason: &str) {
+    ui.add_space(4.0);
+    widgets::note(
+        ui,
+        p,
+        &text_with_args("prometheus-live-fallback", &[("reason", reason.to_owned())]),
+    );
+}
+
+/// The pod labels a Service selects.
+fn service_selector(raw: &serde_json::Value) -> BTreeMap<String, String> {
+    raw.pointer("/spec/selector")
+        .and_then(|selector| selector.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+        .collect()
 }
 
 /// The time range menu of a chart.
@@ -14107,6 +14551,34 @@ mod tests {
         let tracked_sorted =
             bounded_series_keys(["b", "a", "c"].into_iter(), &["c", "b", "a"], None, 2);
         assert_eq!(tracked_sorted, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn service_selector_reads_labels_only() {
+        let raw = serde_json::json!({ "spec": { "selector": { "app": "api" } } });
+        assert_eq!(
+            service_selector(&raw),
+            BTreeMap::from([("app".to_owned(), "api".to_owned())])
+        );
+        assert!(service_selector(&serde_json::json!({ "spec": {} })).is_empty());
+    }
+
+    #[test]
+    fn prometheus_draft_round_trips_a_manual_setting() {
+        let setting = PrometheusSetting::Manual {
+            endpoint: PrometheusEndpoint {
+                namespace: "monitoring".to_owned(),
+                service: "prometheus".to_owned(),
+                port: "9090".to_owned(),
+                https: true,
+                path_prefix: "/prometheus".to_owned(),
+            },
+        };
+        let mut draft = PrometheusDraft::new(setting.clone(), None);
+        draft.path_prefix.push('/');
+        assert_eq!(draft.setting(), setting);
+        draft.mode = PrometheusMode::Auto;
+        assert_eq!(draft.setting(), PrometheusSetting::Auto);
     }
 
     #[test]

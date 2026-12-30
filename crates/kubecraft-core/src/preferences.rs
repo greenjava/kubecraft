@@ -333,6 +333,13 @@ pub fn current_clock(timezone: &str) -> String {
     format_clock(timezone, Timestamp::now())
 }
 
+/// Formats a Unix time like [`format_clock`]; one out of range reads as empty.
+pub fn format_unix_clock(timezone: &str, unix_secs: i64) -> String {
+    Timestamp::from_second(unix_secs)
+        .map(|timestamp| format_clock(timezone, timestamp))
+        .unwrap_or_default()
+}
+
 /// Formats `timestamp` as `YYYY-MM-DD HH:MM` in the configured timezone,
 /// falling back to the system timezone when the name is unknown.
 pub fn format_clock(timezone: &str, timestamp: Timestamp) -> String {
