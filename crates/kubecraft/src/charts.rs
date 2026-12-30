@@ -483,7 +483,16 @@ pub fn time_series_chart(
     for (line, (at, value)) in &samples {
         clip.circle_filled(position(*at, *value), 3.5, line.color);
     }
-    response.on_hover_ui_at_pointer(|ui| {
+    // Always open: a regular tooltip waits for the pointer to rest, so it would stay hidden
+    // while following the curve.
+    egui::Tooltip::always_open(
+        ui.ctx().clone(),
+        response.layer_id,
+        response.id,
+        egui::PopupAnchor::Pointer,
+    )
+    .gap(12.0)
+    .show(|ui| {
         ui.label(RichText::new(axis.sample_label(*at)).size(text::SMALL));
         for (line, (_, value)) in &samples {
             legend_row(ui, p, line.color, &line.label, &unit.format(*value));
