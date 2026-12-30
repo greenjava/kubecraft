@@ -84,6 +84,14 @@ pub struct Palette {
     pub color_error_bg: Color32,
     pub color_warning: Color32,
     pub cluster_menu_bg: Color32,
+    /// Editor syntax colours, readable on `input_bg`.
+    pub syntax_key: Color32,
+    pub syntax_text: Color32,
+    pub syntax_number: Color32,
+    pub syntax_keyword: Color32,
+    pub syntax_comment: Color32,
+    /// Anchors, aliases and tags.
+    pub syntax_reference: Color32,
 }
 
 impl Palette {
@@ -127,6 +135,12 @@ impl Palette {
                 color_error_bg: rgb(0xce3933),
                 color_warning: rgb(0xff9800),
                 cluster_menu_bg: rgb(0x252729),
+                syntax_key: rgb(0x5fd0ca),
+                syntax_text: rgb(0xb5d99c),
+                syntax_number: rgb(0xf0b27a),
+                syntax_keyword: rgb(0xc7a6f5),
+                syntax_comment: rgb(0x8f979e),
+                syntax_reference: rgb(0xf09cc0),
             }
         } else {
             Self {
@@ -167,6 +181,12 @@ impl Palette {
                 color_error_bg: rgb(0xba3333),
                 color_warning: rgb(0x9c5700),
                 cluster_menu_bg: rgb(0xf4f4f4),
+                syntax_key: rgb(0x00706b),
+                syntax_text: rgb(0x2f6b1f),
+                syntax_number: rgb(0x9c5700),
+                syntax_keyword: rgb(0x7b3fa8),
+                syntax_comment: rgb(0x687078),
+                syntax_reference: rgb(0xa8326a),
             }
         }
     }
@@ -407,6 +427,17 @@ mod tests {
                     p.text_primary,
                 ),
                 ("input_bg", p.input_bg, "text_primary", p.text_primary),
+                ("input_bg", p.input_bg, "syntax_key", p.syntax_key),
+                ("input_bg", p.input_bg, "syntax_text", p.syntax_text),
+                ("input_bg", p.input_bg, "syntax_number", p.syntax_number),
+                ("input_bg", p.input_bg, "syntax_keyword", p.syntax_keyword),
+                ("input_bg", p.input_bg, "syntax_comment", p.syntax_comment),
+                (
+                    "input_bg",
+                    p.input_bg,
+                    "syntax_reference",
+                    p.syntax_reference,
+                ),
                 (
                     "cluster_menu_bg",
                     p.cluster_menu_bg,
