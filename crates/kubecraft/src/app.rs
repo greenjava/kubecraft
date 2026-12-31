@@ -56,6 +56,13 @@ fn text_with_args(key: &str, args: &[(&str, String)]) -> String {
     kubecraft_l10n::text_with_args(key, args)
 }
 
+fn app_version() -> String {
+    text_with_args(
+        "app-version",
+        &[("version", env!("CARGO_PKG_VERSION").to_owned())],
+    )
+}
+
 fn text_with_args_and_numbers(
     key: &str,
     args: &[(&str, String)],
@@ -6154,9 +6161,9 @@ impl KubecraftApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let right = match &self.selected {
                     Some(active) if self.page != Page::Welcome => {
-                        format!("{}  •  {}", t("app-version"), active.name)
+                        format!("{}  •  {}", app_version(), active.name)
                     }
-                    _ => t("app-version"),
+                    _ => app_version(),
                 };
                 ui.label(
                     RichText::new(right)
