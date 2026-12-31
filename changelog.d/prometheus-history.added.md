@@ -1,0 +1,1 @@
+Pod, node, cluster and Service graphs can read CPU, memory, network and filesystem usage from Prometheus over 1 hour to 2 months. Prometheus is detected automatically or set per context from the gear beside the time range, and graphs show the values under the pointer.

@@ -154,9 +154,24 @@ seconds on the overview and while a node or pod detail graph is open, keeps boun
 one-hour in-memory usage histories for the cluster, nodes and pods (capped to 64 node and
 200 pod series, keeping the selected resource and already tracked active series first),
 and draws native egui line charts and donut gauges (`crates/kubecraft/src/charts.rs`).
-Metric history starts when the context is opened and is cleared on context switch; only
-CPU, memory and pod-count graphs are drawn: metrics-server does not provide disk, network
-or filesystem usage.
+This metric history starts when the context is opened and is cleared on context switch; it
+only covers CPU, memory and pod counts, as metrics-server does not provide network or
+filesystem usage.
+
+`kubecraft-core::prometheus` reads longer histories and the missing metrics from an
+in-cluster Prometheus with `query_range` requests sent through the API server's Service
+proxy (`get` on `services/proxy`). It finds the Service by well-known labels, preferring an
+instance that has container or node metrics, or uses the endpoint saved per context in
+`prometheus.json`; endpoint parts are validated before they enter the request path. Every
+query aggregates to one series of about 240 points at most, `max by` drops samples scraped
+twice and `or` falls back from node-exporter to kubelet metrics. Rates use a window of at
+least five minutes. Service graphs match pods by the name pattern of their controller, so
+they keep their history across rollouts. Responses are capped at 2 MiB and requests at 30
+seconds. In the app, `history.rs` keeps the 16 most recent charts, runs one request at a
+time for the graph on screen, refreshes it every 30 seconds to 5 minutes depending on the
+range, aborts it when the graph leaves the screen and ignores stale answers. Ranges under
+one hour, and any range up to one hour when Prometheus is unavailable, use the
+metrics-server samples.
 
 ## Extensions (active)
 
