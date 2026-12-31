@@ -9,8 +9,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use minisign_verify::{PublicKey, Signature};
@@ -31,6 +34,8 @@ const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_NOTES_CHARS: usize = 16_000;
 const MAX_LOG_TAIL_CHARS: usize = 1_500;
+const MAX_LOG_TAIL_BYTES: u64 = 8 * 1024;
+const INSTALL_LOG: &str = "install.log";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest silence accepted while a response is being read.
@@ -367,8 +372,9 @@ impl UpdateSource {
         target: &InstallTarget,
         progress: impl Fn(u64, u64),
     ) -> Result<PathBuf, CoreError> {
-        self.download_to(&update_dir()?, release, target, progress)
-            .await
+        let root = update_root()?;
+        let dir = blocking(move || claim_process_dir(&root)).await?;
+        self.download_to(&dir, release, target, progress).await
     }
 
     async fn download_to(
@@ -398,7 +404,8 @@ impl UpdateSource {
             read_bounded(self.asset(release, SIGNATURE).await?, MAX_SIGNATURE_BYTES).await?;
         let expected = signed_digest(key, &sums, &signature, &name)?;
 
-        recreate_private_dir(dir).await?;
+        let private = dir.to_path_buf();
+        blocking(move || recreate_private_dir(&private)).await?;
         let partial = dir.join("download.part");
         let mut file = tokio::fs::File::create(&partial)
             .await
@@ -492,33 +499,80 @@ fn decode_sha256(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn update_dir() -> Result<PathBuf, CoreError> {
+/// Runs filesystem work off the async workers. Once started it is not cancelled: closing the
+/// application waits for it.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CoreError> + Send + 'static,
+) -> Result<T, CoreError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| failed(format!("a file operation stopped: {error}")))?
+}
+
+fn update_root() -> Result<PathBuf, CoreError> {
     directories::ProjectDirs::from("app", "kubecraft", "Kubecraft")
         .map(|dirs| dirs.cache_dir().join("updates"))
         .ok_or_else(|| failed("cannot determine the user cache directory"))
 }
 
-/// Empties `dir`, so earlier downloads do not pile up, and keeps it private on Unix.
-async fn recreate_private_dir(dir: &Path) -> Result<(), CoreError> {
-    match tokio::fs::remove_dir_all(dir).await {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(io_error(dir, error));
+/// The lock that tells other Kubecraft processes to keep this one's files. The system releases
+/// it when the process ends.
+static PROCESS_LOCK: Mutex<Option<File>> = Mutex::new(None);
+
+/// Returns this process's own directory in `root` and removes those of processes that ended.
+fn claim_process_dir(root: &Path) -> Result<PathBuf, CoreError> {
+    std::fs::create_dir_all(root).map_err(|error| io_error(root, error))?;
+    let id = std::process::id().to_string();
+    let mut held = PROCESS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.is_none() {
+        let path = root.join(format!("{id}.lock"));
+        let lock = File::create(&path).map_err(|error| io_error(&path, error))?;
+        // Without lock support the cleanup of other processes fails too and removes nothing.
+        let _ = lock.lock();
+        *held = Some(lock);
+    }
+    remove_ended(root, &id);
+    Ok(root.join(id))
+}
+
+/// Removes the directories in `root` whose process ended, except `own`. Failures are left for
+/// the next update.
+fn remove_ended(root: &Path, own: &str) {
+    let unlocked = |path: &Path| match File::options().read(true).write(true).open(path) {
+        // Closing is not enough: a child being started can briefly hold a copy of the lock.
+        Ok(file) => file.try_lock().is_ok() && file.unlock().is_ok(),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    };
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let lock = entry.path();
+        let dir = lock.with_extension("");
+        if lock.extension().is_some_and(|extension| extension == "lock")
+            && dir.file_name().is_some_and(|name| name != own)
+            && unlocked(&lock)
+            // A package manager can outlive the Kubecraft that started it.
+            && unlocked(&dir.join(INSTALL_LOG))
+            && !std::fs::remove_dir_all(&dir)
+                .is_err_and(|error| error.kind() != ErrorKind::NotFound)
+        {
+            let _ = std::fs::remove_file(&lock);
         }
+    }
+}
+
+/// Empties `dir` and keeps it private on Unix.
+fn recreate_private_dir(dir: &Path) -> Result<(), CoreError> {
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(io_error(dir, error)),
         _ => {}
     }
-    if let Some(parent) = dir.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| io_error(parent, error))?;
-    }
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = tokio::fs::DirBuilder::new();
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder
-        .create(dir)
-        .await
-        .map_err(|error| io_error(dir, error))
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|error| io_error(dir, error))
 }
 
 /// What starts the new version once this process has closed.
@@ -595,11 +649,13 @@ async fn replace_installed(target: &InstallTarget, package: &Path) -> Result<Res
             }
         }
         InstallTarget::AppImage(image) => {
-            replace_file(image, package).await?;
+            let (image_path, package) = (image.clone(), package.to_path_buf());
+            blocking(move || replace_file(&image_path, &package)).await?;
             Ok(Restart::Executable(image.clone()))
         }
         InstallTarget::MacApp(bundle) => {
-            replace_bundle(bundle, package).await?;
+            let (bundle_path, archive) = (bundle.clone(), package.to_path_buf());
+            blocking(move || replace_bundle(&bundle_path, &archive)).await?;
             Ok(Restart::MacApp(bundle.clone()))
         }
         InstallTarget::WindowsInstaller => Ok(Restart::WindowsInstaller(package.to_path_buf())),
@@ -610,11 +666,18 @@ async fn replace_installed(target: &InstallTarget, package: &Path) -> Result<Res
 async fn install_as_root(tool: &Path, args: &[&str], package: &Path) -> Result<Restart, CoreError> {
     let pkexec = system_tool("pkexec").ok_or_else(|| failed("pkexec was not found"))?;
     // A file instead of a pipe: the package manager must be able to finish if Kubecraft closes.
-    let log_path = package.with_file_name("install.log");
-    let log = std::fs::File::create(&log_path).map_err(|error| io_error(&log_path, error))?;
-    let log_copy = log
-        .try_clone()
-        .map_err(|error| io_error(&log_path, error))?;
+    let log_path = package.with_file_name(INSTALL_LOG);
+    let path = log_path.clone();
+    let (log, log_copy) = blocking(move || {
+        let open = || {
+            let log = File::create(&path)?;
+            // The package manager inherits the lock, which keeps the package while it runs.
+            let _ = log.lock();
+            Ok((log.try_clone()?, log))
+        };
+        open().map_err(|error| io_error(&path, error))
+    })
+    .await?;
     let status = tokio::process::Command::new(pkexec)
         .arg(tool)
         .args(args)
@@ -628,11 +691,21 @@ async fn install_as_root(tool: &Path, args: &[&str], package: &Path) -> Result<R
     if status.success() {
         return Ok(Restart::Executable(PathBuf::from("/usr/bin/kubecraft")));
     }
-    let output = tokio::fs::read(&log_path).await.unwrap_or_default();
+    let output = blocking(move || Ok(read_tail(&log_path).unwrap_or_default())).await?;
     Err(root_install_error(
         status.code(),
         &String::from_utf8_lossy(&output),
     ))
+}
+
+/// The last [`MAX_LOG_TAIL_BYTES`] of a file.
+fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(MAX_LOG_TAIL_BYTES)))?;
+    let mut tail = Vec::new();
+    file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut tail)?;
+    Ok(tail)
 }
 
 fn root_install_error(code: Option<i32>, output: &str) -> CoreError {
@@ -650,11 +723,12 @@ fn root_install_error(code: Option<i32>, output: &str) -> CoreError {
 }
 
 /// Swaps `target` for `package` in one rename, so an interruption leaves a working file.
-async fn replace_file(target: &Path, package: &Path) -> Result<(), CoreError> {
+fn replace_file(target: &Path, package: &Path) -> Result<(), CoreError> {
     let staged = target.with_file_name(format!(".kubecraft-update-{}", std::process::id()));
-    let result = async {
-        tokio::fs::copy(package, &staged).await?;
-        let mut permissions = tokio::fs::metadata(target).await?.permissions();
+    let swap = || {
+        std::fs::copy(package, &staged)?;
+        File::options().write(true).open(&staged)?.sync_all()?;
+        let mut permissions = std::fs::metadata(target)?.permissions();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -662,33 +736,31 @@ async fn replace_file(target: &Path, package: &Path) -> Result<(), CoreError> {
         }
         #[cfg(not(unix))]
         permissions.set_readonly(false);
-        tokio::fs::set_permissions(&staged, permissions).await?;
-        tokio::fs::File::open(&staged).await?.sync_all().await?;
-        tokio::fs::rename(&staged, target).await
-    }
-    .await;
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&staged).await;
+        std::fs::set_permissions(&staged, permissions)?;
+        std::fs::rename(&staged, target)
+    };
+    if let Err(error) = swap() {
+        let _ = std::fs::remove_file(&staged);
         return Err(io_error(target, error));
     }
     Ok(())
 }
 
 /// Unpacks the archive beside `bundle` and swaps the two, putting the old one back on failure.
-async fn replace_bundle(bundle: &Path, archive: &Path) -> Result<(), CoreError> {
+fn replace_bundle(bundle: &Path, archive: &Path) -> Result<(), CoreError> {
     let staging = bundle.with_file_name(format!(".kubecraft-update-{}", std::process::id()));
-    recreate_private_dir(&staging).await?;
-    let result = swap_bundle(bundle, archive, &staging).await;
+    recreate_private_dir(&staging)?;
+    let result = swap_bundle(bundle, archive, &staging);
     // Keep the staging directory if it holds the only copy of the application.
     if bundle.exists() {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let _ = std::fs::remove_dir_all(&staging);
     }
     result
 }
 
-async fn swap_bundle(bundle: &Path, archive: &Path, staging: &Path) -> Result<(), CoreError> {
+fn swap_bundle(bundle: &Path, archive: &Path, staging: &Path) -> Result<(), CoreError> {
     let tar = system_tool("tar").ok_or_else(|| failed("tar was not found"))?;
-    let status = tokio::process::Command::new(tar)
+    let status = std::process::Command::new(tar)
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
@@ -697,18 +769,15 @@ async fn swap_bundle(bundle: &Path, archive: &Path, staging: &Path) -> Result<()
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .await
         .map_err(|error| failed(format!("could not run tar: {error}")))?;
     let unpacked = staging.join("Kubecraft.app");
     if !status.success() || !unpacked.join("Contents/MacOS/kubecraft").is_file() {
         return Err(failed("the downloaded archive could not be unpacked"));
     }
     let previous = staging.join("previous.app");
-    tokio::fs::rename(bundle, &previous)
-        .await
-        .map_err(|error| io_error(bundle, error))?;
-    if let Err(error) = tokio::fs::rename(&unpacked, bundle).await {
-        return Err(match tokio::fs::rename(&previous, bundle).await {
+    std::fs::rename(bundle, &previous).map_err(|error| io_error(bundle, error))?;
+    if let Err(error) = std::fs::rename(&unpacked, bundle) {
+        return Err(match std::fs::rename(&previous, bundle) {
             Ok(()) => io_error(bundle, error),
             Err(_) => failed(format!(
                 "{}: {error}. The previous version is in {}",
@@ -1027,6 +1096,50 @@ mod tests {
         ] {
             assert_eq!(mac_bundle(Path::new(path)), None, "{path}");
         }
+    }
+
+    #[test]
+    fn files_of_running_processes_are_kept_and_the_rest_removed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("updates");
+        let add = |id: &str| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).expect("dir");
+            std::fs::write(dir.join("package"), b"package").expect("write");
+            File::create(root.join(format!("{id}.lock"))).expect("lock file")
+        };
+        drop(add("ended"));
+        let running = add("running");
+        running.lock().expect("lock");
+        drop(add("installing"));
+        let log = File::create(root.join("installing").join(INSTALL_LOG)).expect("log");
+        log.lock().expect("lock");
+
+        let own = claim_process_dir(&root).expect("claim");
+        assert_eq!(own, root.join(std::process::id().to_string()));
+        assert!(!root.join("ended").exists() && !root.join("ended.lock").exists());
+        assert!(root.join("running/package").exists());
+        assert!(root.join("installing/package").exists());
+        // Retrying in the same process does not wait for its own lock.
+        assert_eq!(claim_process_dir(&root).expect("claim again"), own);
+
+        // Unlocked explicitly: a child started by another test can briefly hold a copy.
+        running.unlock().expect("unlock");
+        log.unlock().expect("unlock");
+        remove_ended(&root, &std::process::id().to_string());
+        assert!(!root.join("running").exists() && !root.join("installing").exists());
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_log_is_read() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join(INSTALL_LOG);
+        std::fs::write(&path, format!("{}the end", "x".repeat(100_000))).expect("write");
+        let tail = read_tail(&path).expect("tail");
+        assert_eq!(tail.len() as u64, MAX_LOG_TAIL_BYTES);
+        assert!(tail.ends_with(b"the end"));
+        std::fs::write(&path, b"short").expect("write");
+        assert_eq!(read_tail(&path).expect("tail"), b"short");
     }
 
     #[test]

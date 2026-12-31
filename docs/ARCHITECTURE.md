@@ -108,7 +108,8 @@ each step on Tokio. Nothing is downloaded before the user agrees.
 `SHA256SUMS` and its Minisign signature are downloaded first. The signature must match the
 public key compiled from `update-key.pub`, and the package must match its signed digest.
 Package names contain the version, so an old signed list cannot be offered as a newer release.
-Downloads are bounded and go to an owner-only cache directory. A build without a key, or a
+Downloads are bounded and go to an owner-only cache directory per process; a file lock keeps
+it until that process and any package manager it started have ended. A build without a key, or a
 release without a signature, only links to the release page.
 
 | Installation | Detected by | Replaced by |

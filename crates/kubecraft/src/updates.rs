@@ -159,7 +159,11 @@ impl Updates {
     fn can_check(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Idle | Phase::UpToDate | Phase::CheckFailed(_) | Phase::Available
+            Phase::Idle
+                | Phase::UpToDate
+                | Phase::CheckFailed(_)
+                | Phase::Available
+                | Phase::Failed(_)
         )
     }
 
@@ -700,6 +704,21 @@ mod tests {
             .send((stale, Event::Downloaded(Ok(PathBuf::from("package")))));
         updates.poll(&ctx, None, false, "");
         assert!(matches!(updates.phase, Phase::Available));
+    }
+
+    #[test]
+    fn a_failed_update_allows_another_check_but_a_running_one_does_not() {
+        let mut updates = Updates::default();
+        let restart = Restart::Executable(PathBuf::from("/usr/bin/kubecraft"));
+        for (phase, expected) in [
+            (Phase::Failed("no space".to_owned()), true),
+            (Phase::Downloading { done: 1, total: 2 }, false),
+            (Phase::Installing, false),
+            (Phase::Ready(restart), false),
+        ] {
+            updates.phase = phase;
+            assert_eq!(updates.can_check(), expected);
+        }
     }
 
     #[test]
