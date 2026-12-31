@@ -2,9 +2,11 @@
 
 A native Kubernetes IDE for the desktop, written in Rust with egui, in the Craft Apps style.
 
-Kubecraft is a clean-room implementation: it shares no code with Freelens, Lens or other
-Kubernetes IDEs. Extensions target a WebAssembly (component model) host ABI and are not
-compatible with JavaScript extensions written for other applications.
+Its workspace is inspired by [Lens](https://lenshq.io/) and
+[Freelens](https://github.com/freelensapp/freelens). Kubecraft is a clean-room
+implementation: it shares no code with them or with other Kubernetes IDEs. Extensions target
+a WebAssembly (component model) host ABI and are not compatible with JavaScript extensions
+written for other applications.
 
 ## Screenshots
 
@@ -208,8 +210,15 @@ bar is kept.
 
 ## Status
 
-Milestone 6: Freelens-style workspace with kubeconfig management, generic resource
-browser including admission and RBAC pages, favorites, Helm CLI pages, pod logs, live
-watch streams, metrics-server graphs, delete/scale/YAML actions, navigation history,
-full VT pod terminal and an active Wasmi WebAssembly extension host with capability-checked
-host imports. See `docs/ARCHITECTURE.md`.
+Kubecraft is under active development. Its version is still 0.x, so settings, the extension
+ABI and the MCP tools can change between releases. The features above are part of the
+current version; [CHANGELOG.md](CHANGELOG.md) lists what each release brought.
+
+Known limitations:
+
+- Windows and macOS builds are not signed, so both systems warn on first launch.
+- There is no automatic update: install new versions from the
+  [releases page](https://github.com/greenjava/kubecraft/releases).
+- Windows packages are x64 only.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the application is built.
