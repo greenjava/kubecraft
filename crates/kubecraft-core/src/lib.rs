@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod config;
+pub mod details;
 pub mod error;
 pub mod exec;
 pub mod favorites;
@@ -24,6 +25,10 @@ pub mod watch;
 
 pub use config::{
     ContextInfo, Inventory, inventory_from_yaml, load_inventory, load_inventory_from,
+};
+pub use details::{
+    DetailEvent, DetailField, DetailLabel, DetailSection, DetailSnapshot, DetailTable, DetailValue,
+    RelatedSection, ResourceLink, describe, fetch_details,
 };
 pub use error::CoreError;
 pub use exec::exec_once;

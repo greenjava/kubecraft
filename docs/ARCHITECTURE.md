@@ -60,6 +60,26 @@ one definition and its extractor. Pods keep a typed model for their dedicated ta
 Cells carry a semantic `Tone` for status colours. Secret cells expose only type and key
 count, never values.
 
+## Details drawer
+
+`kubecraft-core::details` describes one object for the drawer. `describe` is a pure function
+from the raw JSON to `DetailSection`s of labelled values (text, times, chips, lists, blocks,
+tables and links to other objects); labels are localization keys, so the core stays
+independent of the UI and of the catalogs. `fetch_details` adds related resources (pods of a
+workload or node, jobs of a CronJob, EndpointSlices of a Service) and events through
+`involvedObject` field selectors, with a 15-second deadline, at most 200 related objects and
+500 events requested, and one error per part so that a missing RBAC permission hides only
+that part. `crates/kubecraft/src/details.rs` draws the sections.
+
+Built-in resources are described from the watched list whenever their resource version
+changes. Pod rows only keep their columns, so the open pod is read with `get`. The app
+repeats the request every ten seconds while the drawer is open, aborts it when the selection,
+page or context changes, and ignores results of an older request.
+
+Secrets show their type, key count and metadata only. The `last-applied-configuration`
+annotation is left out for every kind because it can hold a copy of Secret data, and
+references to Secrets in pods are named, never resolved.
+
 ## Kubeconfig sources
 
 The main inventory comes from `--kubeconfig`, `$KUBECONFIG` (multiple files are merged by

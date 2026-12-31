@@ -333,6 +333,13 @@ pub fn current_clock(timezone: &str) -> String {
     format_clock(timezone, Timestamp::now())
 }
 
+/// Age and local date of an RFC 3339 time, for example `3d` and `2026-01-02 04:04`.
+pub fn age_and_clock(timezone: &str, time: &str) -> Option<(String, String)> {
+    let timestamp: Timestamp = time.parse().ok()?;
+    let age = crate::pods::format_age_secs(Timestamp::now().duration_since(timestamp).as_secs());
+    Some((age, format_clock(timezone, timestamp)))
+}
+
 /// Formats `timestamp` as `YYYY-MM-DD HH:MM` in the configured timezone,
 /// falling back to the system timezone when the name is unknown.
 pub fn format_clock(timezone: &str, timestamp: Timestamp) -> String {

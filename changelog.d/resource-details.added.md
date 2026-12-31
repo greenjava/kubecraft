@@ -1,0 +1,1 @@
+The details drawer now shows far more about every resource: labels, annotations, owner, conditions, volumes, containers (state, image, environment, mounts, probes, command, requests and limits), Service endpoints, rules, related pods or jobs, and recent events. Links open the related node, volume source, owner or pod. Secret values are never shown.
