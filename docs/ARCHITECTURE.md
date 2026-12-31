@@ -30,8 +30,8 @@ Preferences persist in `preferences.json` in the user configuration directory an
 from the top-bar gear in a tabbed Settings dialog (Application, Appearance, Kubernetes,
 Editor, Terminal and Extensions). The Application page selects the interface language
 (English/French, applied immediately; `--language` overrides it for one run), toggles the
-integrated title bar and maximized startup and sets the locale timezone used by the
-status-bar clock;
+integrated title bar, maximized startup and the automatic update check, and sets the locale
+timezone used by the status-bar clock;
 enabling the integrated title bar removes the system decorations and adds edge resize
 handling, dragging and window controls to the top bar. On X11, Wayland, Windows and
 macOS the integrated title bar requests client-side decorations, drags and resizes
@@ -97,6 +97,30 @@ The UI thread never performs network I/O. A Tokio multi-threaded runtime owned b
 application runs connection and query tasks. Tasks send plain result values back over a
 channel; the egui context is asked to repaint when a result is ready and the UI drains the
 channel at the start of the next frame.
+
+## Updates
+
+`kubecraft-core::update` reads the latest stable release from the GitHub API at startup and
+every 24 hours, unless the preference is off or the preferences could not be read; debug builds
+only check on request. `crates/kubecraft/src/updates.rs` shows a notice and a dialog, and runs
+each step on Tokio. Nothing is downloaded before the user agrees.
+
+`SHA256SUMS` and its Minisign signature are downloaded first. The signature must match the
+public key compiled from `update-key.pub`, and the package must match its signed digest.
+Package names contain the version, so an old signed list cannot be offered as a newer release.
+Downloads are bounded and go to an owner-only cache directory. A build without a key, or a
+release without a signature, only links to the release page.
+
+| Installation | Detected by | Replaced by |
+| --- | --- | --- |
+| DEB, RPM | `/usr/bin/kubecraft` owned by the `kubecraft` package | `pkexec` with `apt-get`, `dnf` or `zypper` |
+| AppImage | executable inside the mount of `$APPIMAGE` | renaming the new file over the old one |
+| macOS `.app` | bundle path, unless translocated | unpacking next to the bundle and swapping both |
+| Windows NSIS | `uninstall.exe` next to the executable | running the installer after Kubecraft closes |
+
+The restart happens in `main` once the window and the runtime are gone, so port forwards have
+released their local ports. The signature does not replace platform code signing, which is
+still missing on Windows and macOS.
 
 ## Actions, logs and Helm
 

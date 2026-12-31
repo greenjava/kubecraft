@@ -9,6 +9,7 @@ mod details;
 mod history;
 mod nav;
 mod theme;
+mod updates;
 mod widgets;
 mod yaml_syntax;
 
@@ -492,17 +493,25 @@ fn main() -> eframe::Result {
     } else if !kubecraft_l10n::set_language(&options.preferences.language) {
         let _ = kubecraft_l10n::set_language("en");
     }
+    let restart = options.restart.clone();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Kubecraft",
         native_options,
         Box::new(move |cc| Ok(Box::new(KubecraftApp::new(cc, options)))),
-    )
+    );
+    // Only now are the port forwards closed, so the new process can listen on the same ports.
+    if let Some(restart) = updates::take_restart(&restart)
+        && let Err(error) = restart.launch(std::env::args_os().skip(1))
+    {
+        eprintln!("could not start the updated Kubecraft: {error}");
+    }
+    result
 }
 
 #[cfg(test)]

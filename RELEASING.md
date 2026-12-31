@@ -75,8 +75,8 @@ stays in place. Commit the result in a changelog PR.
      (cargo-packager) and RPM (cargo-generate-rpm);
    - `windows`: builds the x86_64 NSIS installer with cargo-packager;
    - `macos`: builds arm64 and x64 unsigned `.app` bundles and DMGs with cargo-packager;
-   - `publish`: creates the GitHub Release with generated notes from `changelog.d`, uploads
-     every artifact, and publishes it (prerelease when the tag has a hyphen).
+   - `publish`: writes and signs `SHA256SUMS`, creates the GitHub Release with generated notes
+     from `changelog.d`, uploads every artifact, and publishes it (prerelease when the tag has a hyphen).
 6. **Archive the changelog** in a follow-up PR to `dev` with
    `node scripts/changelog.mjs archive X.Y.Z YYYY-MM-DD`.
 7. **Verify the release page**: download the packages, check filenames and notes, and make
@@ -87,6 +87,35 @@ the failed workflow job for the same tag when the commit did not change; otherwi
 the unpublished tag/release, bump to a new patch version and tag again. Once an asset is
 published, prefer a new patch release over replacing the tag.
 
+## Update signing key
+
+Installed copies offer the latest stable GitHub Release and install it only if
+`SHA256SUMS.minisig` is a valid [Minisign](https://jedisct1.github.io/minisign/) signature of
+`SHA256SUMS` for the public key in `crates/kubecraft-core/update-key.pub`, which is built into
+the app. The Release workflow stops when that file has no key or does not match the secret.
+
+Set it up once, before the first release that contains the updater:
+
+1. Create the key pair with a password, outside the repository:
+
+   ```sh
+   minisign -G -p kubecraft-update.pub -s kubecraft-update.key
+   ```
+
+2. Replace `crates/kubecraft-core/update-key.pub` with `kubecraft-update.pub` in a PR to `dev`.
+3. In the repository settings, create the `release` environment, limit it to `v*` tags, and add
+   the secrets `UPDATE_SIGNING_KEY` (the whole content of `kubecraft-update.key`) and
+   `UPDATE_SIGNING_PASSWORD`.
+4. Keep an offline backup of the private key and its password.
+
+Installed copies trust only the key they were built with. If the private key is lost, they
+refuse every later release and users must install a new version by hand. If it leaks, replace
+it, publish a release and tell users to install that release by hand.
+
+The updater looks up packages by their exact file names. Renaming an artifact
+needs the same change in `InstallTarget::package_name` in `crates/kubecraft-core/src/update.rs`,
+and copies that are already installed will only link to the release page.
+
 ## Package formats and requirements
 
 | Platform | Artifacts | Notes |
@@ -94,6 +123,7 @@ published, prefer a new patch release over replacing the tag.
 | Linux x86_64 / aarch64 | `.deb`, `.rpm`, `.AppImage` | Built on Ubuntu 22.04 runners (glibc 2.35+). The AppImage bundles `libxkbcommon`/`libxcb-xkb` for winit keyboard input. |
 | Windows x86_64 | NSIS `.exe` installer | Built on `windows-2022`; currently x64 only. |
 | macOS arm64 / x64 | `.app` directory in DMG | Built on `macos-15` (arm64) and `macos-15-intel` (x64); one DMG per architecture, **unsigned** for now. |
+| All | `SHA256SUMS`, `SHA256SUMS.minisig` | Checksums of the packages and their signature, used by the updater. |
 
 Runtime expectations on Linux: glibc 2.35+, a desktop session with X11 or Wayland, and the
 usual desktop libraries (`libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`). The
@@ -134,7 +164,6 @@ also automatic from the metadata in `crates/kubecraft/Cargo.toml`.
 - **Code signing**: no Windows Authenticode certificate and no Apple Developer ID
   notarization. Windows SmartScreen and macOS Gatekeeper will warn on first launch; users
   can allow the app manually. macOS builds are per-architecture and unsigned.
-- **Auto-updates**: no update feed or updater signatures are produced yet.
 - **macOS universal binary**: arm64 and x64 are separate DMGs instead of one `lipo` binary.
 - **ARM64 Windows** and **MSIX**: not packaged yet.
 - **Homebrew/WinGet/Snap/Flatpak publishing**: not part of the workflow yet.

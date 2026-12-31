@@ -51,6 +51,7 @@ use crate::details;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette, radius, text};
+use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
 use crate::yaml_syntax;
 
@@ -411,6 +412,7 @@ fn settings_slider(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_application_ui(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -418,6 +420,8 @@ fn settings_application_ui(
     titlebar_supported: bool,
     language_override: Option<&str>,
     flags: &mut SettingsFlags,
+    updates: &mut Updates,
+    check_updates_now: &mut bool,
 ) -> bool {
     let mut language_edited = false;
     settings_header(ui, p, SettingsSection::Application);
@@ -468,6 +472,12 @@ fn settings_application_ui(
     );
     flags.control(&ui.checkbox(&mut draft.start_maximized, t("settings-start-maximized")));
     settings_help(ui, p, &t("settings-start-maximized-help"));
+    settings_rule(ui);
+    widgets::section_title(ui, p, emoji::REFRESH, &t("settings-updates-section"));
+    flags.control(&ui.checkbox(&mut draft.check_updates, t("settings-check-updates")));
+    settings_help(ui, p, &t("settings-check-updates-help"));
+    ui.add_space(4.0);
+    *check_updates_now = updates.settings_ui(ui, p);
     settings_rule(ui);
     settings_field_label(ui, p, "settings-timezone-label");
     let response = ui.add(
@@ -748,6 +758,8 @@ pub struct StartOptions {
     pub theme_override: Option<ThemeMode>,
     pub preferences: Preferences,
     pub preferences_error: Option<String>,
+    /// What to start after the window has closed.
+    pub restart: RestartSlot,
 }
 
 enum McpWorkerCommand {
@@ -2120,6 +2132,8 @@ pub struct KubecraftApp {
     runtime_warning: Option<kubecraft_core::session::RuntimeWarning>,
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
+    updates: Updates,
+    restart: RestartSlot,
 }
 
 type McpFingerprint = Option<u64>;
@@ -2845,6 +2859,8 @@ impl KubecraftApp {
             runtime_warning: None,
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
+            updates: Updates::default(),
+            restart: options.restart,
         };
         if let Some(error) = app.port_forward_store_error.clone() {
             app.action_error = Some(error);
@@ -2978,6 +2994,7 @@ impl KubecraftApp {
             true
         } else {
             self.settings_open = true;
+            updates::set_restart(&self.restart, None);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             false
         }
@@ -6099,12 +6116,13 @@ impl KubecraftApp {
         let mut theme_edited = false;
         let mut language_edited = false;
         let mut discard_changes = false;
+        let mut check_updates_now = false;
         let discard_available = preferences_error.is_some()
             && (self.preferences_dirty || self.preferences != self.preferences_saved);
         let theme_override = self.theme_override;
         let language_override = self.language_override.clone();
 
-        let escape_closes = escape_closes_window(ctx);
+        let escape_closes = escape_closes_window(ctx) && !self.updates.dialog_open();
 
         let available = ctx.content_rect().size();
         let dialog_width = 740.0_f32.min((available.x - 16.0).max(320.0));
@@ -6170,6 +6188,8 @@ impl KubecraftApp {
                                         titlebar_supported,
                                         language_override.as_deref(),
                                         &mut flags,
+                                        &mut self.updates,
+                                        &mut check_updates_now,
                                     );
                                 }
                                 SettingsSection::Appearance => {
@@ -6244,6 +6264,9 @@ impl KubecraftApp {
             });
         });
 
+        if check_updates_now {
+            self.updates.check(ctx, self.runtime.as_ref(), true);
+        }
         if retry_load {
             match kubecraft_core::preferences::load_preferences() {
                 Ok(preferences) => {
@@ -6328,6 +6351,32 @@ impl KubecraftApp {
             open = false;
         }
         self.settings_open = open;
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let sessions = OpenSessions {
+            terminals: self
+                .terminals
+                .values()
+                .filter(|session| session.is_live())
+                .count(),
+            port_forwards: self
+                .port_forwards
+                .iter()
+                .filter(|entry| matches!(entry.status, PortForwardStatus::Active))
+                .count(),
+        };
+        match self.updates.dialog(ctx, p, self.runtime.as_ref(), sessions) {
+            Some(UpdateAction::Skip(version)) => {
+                self.preferences.skipped_update = version;
+                self.save_current_preferences();
+            }
+            Some(UpdateAction::Restart(restart)) => {
+                updates::set_restart(&self.restart, Some(restart));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
     }
 
     /// Moves the keyboard focus to the sidebar search. Terminals keep Ctrl+K, which shells use
@@ -11677,6 +11726,17 @@ impl eframe::App for KubecraftApp {
         self.poll_kubeconfig_changes(ui.ctx());
         self.check_mcp_save_timeout();
         self.drain_events(ui.ctx());
+        // Debug builds ask only on request. Without readable preferences the user's choice is
+        // unknown, so nothing is sent.
+        let automatic_update_check = !cfg!(debug_assertions)
+            && !self.preferences_load_failed
+            && self.preferences_saved.check_updates;
+        self.updates.poll(
+            ui.ctx(),
+            self.runtime.as_ref(),
+            automatic_update_check,
+            &self.preferences.skipped_update,
+        );
         if self.close_after_mcp_save && !self.mcp_save_blocking() {
             self.close_after_mcp_save = false;
             if !self.mcp_save_failed
@@ -11684,6 +11744,8 @@ impl eframe::App for KubecraftApp {
                 && self.flush_preferences_on_close(ui.ctx())
             {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                updates::set_restart(&self.restart, None);
             }
             // On failure keep the window open so the user sees the error and can
             // retry or reset the pending policy changes.
@@ -11736,6 +11798,7 @@ impl eframe::App for KubecraftApp {
         egui::Panel::top("top-bar")
             .frame(Frame::new().fill(p.layout_bg).inner_margin(top_bar_margin))
             .show(ui, |ui| self.top_bar(ui, &p));
+        self.updates.notice(ui, &p);
 
         egui::Panel::bottom("status-bar")
             .frame(
@@ -11762,6 +11825,7 @@ impl eframe::App for KubecraftApp {
             self.ensure_history(ui.ctx());
             window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
             self.settings_dialog(ui.ctx(), &p);
+            self.update_dialog(ui.ctx(), &p);
             return;
         }
 
@@ -11853,6 +11917,7 @@ impl eframe::App for KubecraftApp {
         window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
         self.action_dialogs(ui.ctx(), &p);
         self.settings_dialog(ui.ctx(), &p);
+        self.update_dialog(ui.ctx(), &p);
     }
 }
 

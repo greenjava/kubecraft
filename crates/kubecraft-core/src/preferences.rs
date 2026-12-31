@@ -70,6 +70,10 @@ pub struct Preferences {
     pub terminal_scrollback: usize,
     /// Extensions directory; empty uses the default location.
     pub extensions_dir: String,
+    /// Ask GitHub for a newer Kubecraft release at startup and once a day.
+    pub check_updates: bool,
+    /// Version the user chose not to be told about; empty when none.
+    pub skipped_update: String,
 }
 
 impl Default for Preferences {
@@ -88,6 +92,8 @@ impl Default for Preferences {
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_scrollback: DEFAULT_TERMINAL_SCROLLBACK,
             extensions_dir: String::new(),
+            check_updates: true,
+            skipped_update: String::new(),
         }
     }
 }
@@ -387,6 +393,8 @@ mod tests {
             terminal_font_size: 15,
             terminal_scrollback: 5_000,
             extensions_dir: "/tmp/extensions".to_owned(),
+            check_updates: false,
+            skipped_update: "9.8.7".to_owned(),
         };
         save_to(&path, &preferences).expect("save");
         assert_eq!(load_from(&path).expect("load"), preferences);
@@ -415,6 +423,7 @@ mod tests {
         assert_eq!(loaded.language, "en");
         assert_eq!(loaded.theme, Preferences::default().theme);
         assert_eq!(loaded.terminal_shell, DEFAULT_TERMINAL_SHELL);
+        assert!(loaded.check_updates);
         let broken = dir.path().join("broken.json");
         fs::write(&broken, "not json").expect("write");
         let error = load_from(&broken).expect_err("broken json should be reported");
