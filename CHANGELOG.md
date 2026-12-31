@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- Pod, node, cluster and Service graphs can read CPU, memory, network and filesystem usage from Prometheus over 1 hour to 2 months. Prometheus is detected automatically or set per context from the gear beside the time range, and graphs show the values under the pointer.
+- The details drawer now shows far more about every resource: labels, annotations, owner, conditions, volumes, containers (state, image, environment, mounts, probes, command, requests and limits), Service endpoints, rules, related pods or jobs, and recent events. Links open the related node, volume source, owner or pod. The Details tab leaves out the `data` and `stringData` of Secrets; the YAML tab still shows their encoded data.
+- The resource YAML and kubeconfig editors now color keys, values, comments and other YAML syntax in both themes.
+
+### Fixed
+
+- Correct the 0.2.0 release note that called the MCP server read-only: access is denied by default, but namespaces set to Modify allow create, update, patch and scale, and Full also allows delete. Deletions and Secret writes always ask for approval; other changes ask while `Confirm modifications` is on.
+- The status bar shows the version of the running app instead of always 0.1.0.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
