@@ -4,9 +4,9 @@ A native Kubernetes IDE for the desktop, written in Rust with egui, in the Craft
 
 Its workspace is inspired by [Lens](https://lenshq.io/) and
 [Freelens](https://github.com/freelensapp/freelens). Kubecraft is a clean-room
-implementation: it shares no code with them or with other Kubernetes IDEs. Extensions target
-a WebAssembly (component model) host ABI and are not compatible with JavaScript extensions
-written for other applications.
+implementation: it shares no code with them or with other Kubernetes IDEs. Extensions are
+WebAssembly modules and are not compatible with JavaScript extensions written for other
+applications.
 
 ## Screenshots
 
@@ -32,8 +32,8 @@ The MCP page sets what AI agents may read or change, per cluster and per namespa
   inventory, client sessions, resource queries.
 - `crates/kubecraft` — the desktop application: egui window, context browser, pod list.
 - `crates/kubecraft-l10n` — interface text as Fluent catalogs under `locales/`.
-- `crates/kubecraft-ext` — extension manifest contract and the WIT interface for the
-  future WebAssembly extension host.
+- `crates/kubecraft-ext` — extension manifest and sandboxed WebAssembly extension host, with
+  fuel limits and capability checks (`docs/EXTENSIONS.md`).
 - `crates/kubecraft-mcp` — Model Context Protocol server over stdio with per-context and
   per-namespace access policy, approvals, activity journal and client diagnostics,
   configured from the app's MCP page (`docs/MCP.md`).
@@ -106,7 +106,8 @@ bar is kept.
   Stateful Sets, Replica Sets, Replication Controllers, Jobs, Cron Jobs, Config Maps,
   Secrets (type and key count only), Resource Quotas, Limit Ranges, Horizontal/Vertical
   Pod Autoscalers, Pod Disruption Budgets, Priority Classes, Runtime Classes, Leases,
-  Mutating/Validating webhook configs placeholders, Services, Endpoints, Endpoint Slices,
+  Mutating/Validating Webhook Configs, Mutating/Validating Admission Policies and their
+  Bindings, Services, Endpoints, Endpoint Slices,
   Ingresses, Ingress Classes, Network Policies, Persistent Volumes, Persistent Volume
   Claims, Storage Classes, Volume Attachments, Events, Custom Resource Definitions,
   User Management (Service Accounts, Roles, Role Bindings, Cluster Roles, Cluster Role
