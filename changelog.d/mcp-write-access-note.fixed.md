@@ -1,1 +1,0 @@
-Correct the 0.2.0 release note that called the MCP server read-only: access is denied by default, but namespaces set to Modify allow create, update, patch and scale, and Full also allows delete. Deletions and Secret writes always ask for approval; other changes ask while `Confirm modifications` is on.
