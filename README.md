@@ -173,6 +173,18 @@ bar is kept.
   size-limited, and the Access / Activity / Clients tabs show inputs, pending approvals,
   the local activity journal, recently seen clients, blocking, client snippets and
   diagnostics; see `docs/MCP.md`.
+- **Details drawer**: selecting a row shows the properties of the object (labels, annotations,
+  owner, conditions) and what matters for its kind, such as the containers of a pod with
+  their state, environment, mounts, probes, command, requests and limits, the rules of an
+  Ingress or Role, or the entries of a Config Map. Related pods, jobs and Endpoint Slices and
+  events are read every ten seconds while the drawer is open, and links open the related
+  objects. The drawer shows the 30 newest of the first 500 events the API server returns, so
+  newer ones can be missing for an object with more events than that. This needs `get` on pods and `list` on events and the related
+  kinds; what cannot be listed shows its error and the rest stays visible. Variables and
+  volumes that come from a Secret only name it, while literal environment values are shown as
+  they are in the pod. Annotations, Config Map entries, environment values, commands and
+  messages are cut at 4000 characters. The YAML tab shows the whole object, including the
+  encoded data of a Secret.
 - **Navigation**: back/forward history, context switcher, shared namespace and text
   filters, refresh per page, details drawer.
 

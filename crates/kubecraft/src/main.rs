@@ -5,6 +5,7 @@
 mod ansi;
 mod app;
 mod charts;
+mod details;
 mod history;
 mod nav;
 mod theme;

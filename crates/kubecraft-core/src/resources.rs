@@ -901,20 +901,20 @@ fn resource_row(def: &ResourceDef, object: DynamicObject) -> ResourceRow {
 
 // ------------------------------------------------------------------ extractors
 
-fn get<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+pub(crate) fn get<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter()
         .try_fold(value, |current, key| current.get(*key))
 }
 
-fn text_at(value: &Value, path: &[&str]) -> Option<String> {
+pub(crate) fn text_at(value: &Value, path: &[&str]) -> Option<String> {
     get(value, path).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
+pub(crate) fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
     get(value, path).and_then(Value::as_u64)
 }
 
-fn bool_at(value: &Value, path: &[&str]) -> Option<bool> {
+pub(crate) fn bool_at(value: &Value, path: &[&str]) -> Option<bool> {
     get(value, path).and_then(Value::as_bool)
 }
 
@@ -930,7 +930,7 @@ fn object_len(value: &Value, path: &[&str]) -> usize {
         .map_or(0, serde_json::Map::len)
 }
 
-fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
+pub(crate) fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
     get(value, path)
         .and_then(Value::as_array)
         .map(|items| {
@@ -942,7 +942,7 @@ fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn join_or_dash(items: &[String]) -> String {
+pub(crate) fn join_or_dash(items: &[String]) -> String {
     if items.is_empty() {
         "—".to_owned()
     } else {
@@ -950,7 +950,7 @@ fn join_or_dash(items: &[String]) -> String {
     }
 }
 
-fn age_at(value: &Value, path: &[&str]) -> String {
+pub(crate) fn age_at(value: &Value, path: &[&str]) -> String {
     let Some(text) = text_at(value, path) else {
         return String::new();
     };
@@ -960,21 +960,21 @@ fn age_at(value: &Value, path: &[&str]) -> String {
     }
 }
 
-fn plain(text: impl Into<String>) -> ResourceCell {
+pub(crate) fn plain(text: impl Into<String>) -> ResourceCell {
     ResourceCell {
         text: text.into(),
         tone: Tone::Normal,
     }
 }
 
-fn toned(text: impl Into<String>, tone: Tone) -> ResourceCell {
+pub(crate) fn toned(text: impl Into<String>, tone: Tone) -> ResourceCell {
     ResourceCell {
         text: text.into(),
         tone,
     }
 }
 
-fn phase_tone(phase: &str) -> Tone {
+pub(crate) fn phase_tone(phase: &str) -> Tone {
     match phase {
         "Running" | "Active" | "Bound" | "Ready" | "Succeeded" | "Complete" | "Available"
         | "True" => Tone::Success,
