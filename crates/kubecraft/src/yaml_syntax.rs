@@ -281,7 +281,9 @@ impl Scanner {
                         }
                     }
                     // `i` always stops on an ASCII byte or the end, so slicing is safe.
-                    let value = text[start..i].trim_end();
+                    // Trim only what the whitespace branch above consumes: anything else
+                    // left behind would be scanned again forever.
+                    let value = text[start..i].trim_end_matches(|c: char| c.is_ascii_whitespace());
                     i = start + value.len();
                     if is_key {
                         if !in_flow {
@@ -494,6 +496,22 @@ mod tests {
             scan(&text[end..]);
         }
         scan(text);
+    }
+
+    #[test]
+    fn other_unicode_whitespace_does_not_stall_the_scanner() {
+        for space in ["\u{a0}", "\u{3000}", "\u{2028}", "\u{b}"] {
+            for text in [
+                space.to_owned(),
+                format!("key: web{space}"),
+                format!("key: web{space} \nnext: 1"),
+                format!("key{space}: 1"),
+                format!("[a{space}, {space}]"),
+                format!("- {space}\n{space}# x"),
+            ] {
+                scan(&text);
+            }
+        }
     }
 
     #[test]
