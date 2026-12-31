@@ -1,6 +1,6 @@
 app-title = Kubecraft
 app-subtitle = Kubernetes IDE
-app-version = Kubecraft 0.1.0
+app-version = Kubecraft { $version }
 settings-tooltip = Settings
 settings-title = Settings
 settings-window-section = Window
