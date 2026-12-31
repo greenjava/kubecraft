@@ -6,6 +6,24 @@ Kubecraft is a clean-room implementation: it shares no code with Freelens, Lens 
 Kubernetes IDEs. Extensions target a WebAssembly (component model) host ABI and are not
 compatible with JavaScript extensions written for other applications.
 
+## Screenshots
+
+All screenshots show a made-up demo cluster.
+
+![Cluster overview with pod counts, pods needing attention and resource usage](docs/screenshots/overview.png)
+
+| Usage history from Prometheus | Resource details |
+| --- | --- |
+| ![CPU usage of a pod over 24 hours, with its requests and limits](docs/screenshots/pod-usage.png) | ![Status, scheduling, volumes and containers of a pod that keeps restarting](docs/screenshots/pod-details.png) |
+
+| YAML editor | Pod logs |
+| --- | --- |
+| ![Deployment manifest with syntax highlighting](docs/screenshots/yaml-editor.png) | ![Logs of a pod in the bottom dock](docs/screenshots/pod-logs.png) |
+
+The MCP page sets what AI agents may read or change, per cluster and per namespace:
+
+![MCP access page with read-only access and write safeguards](docs/screenshots/mcp-access.png)
+
 ## Layout
 
 - `crates/kubecraft-core` — headless Kubernetes back end, independent of the UI: kubeconfig
