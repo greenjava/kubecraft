@@ -184,6 +184,19 @@ mod tests {
     }
 
     #[test]
+    fn every_catalog_shows_the_version_it_is_given() {
+        let mut args = FluentArgs::new();
+        args.set("version", "9.8.7");
+        for language in offered_languages() {
+            assert_eq!(
+                format_in_with_args(language, "app-version", Some(&args)).as_deref(),
+                Some("Kubecraft 9.8.7"),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_message_falls_back_to_its_id() {
         assert_eq!(text("no-such-message-id"), "no-such-message-id");
     }

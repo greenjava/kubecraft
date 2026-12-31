@@ -136,8 +136,21 @@ bar is kept.
   and node limit lines are only shown when every active pod in scope declares a finite
   limit for that resource; otherwise the limit line is omitted. Cluster CPU/memory usage
   requires a NodeMetrics sample for every node in the Nodes list, with missing samples
-  surfaced as a warning; disk, network and filesystem graphs are omitted because
-  metrics-server does not expose them.
+  surfaced as a warning. metrics-server exposes neither network nor filesystem usage; those
+  graphs need Prometheus.
+- **Prometheus history**: with a Prometheus in the cluster, pod, node, cluster and Service
+  graphs show CPU, memory, network and filesystem usage (plus running pods for nodes and the
+  cluster) over 1 hour to 2 months. Kubecraft detects the services created by the Prometheus
+  Operator and the usual Helm charts; the gear beside the time range sets another service,
+  port, HTTPS or path prefix for the current context, or turns Prometheus off. Queries go
+  through the Kubernetes API server, so they need `get` on `services/proxy` in the Prometheus
+  namespace; detection also needs `list` on services across the cluster, and Service graphs
+  `list` on pods. Without Prometheus, CPU, memory and pod graphs fall back to the
+  metrics-server samples for up to 1 hour. Limits: how far back the graphs go depends on the
+  retention of Prometheus (15 days by default); node graphs prefer node-exporter; some
+  container runtimes report no filesystem usage per pod; a Service graph sums the workloads
+  it selects now, including their earlier pods, but not workloads it no longer selects; a
+  Prometheus that asks for its own login or that covers several clusters is not supported.
 - **Admission pages**: Mutating/Validating Webhook Configs and Mutating/Validating
   Admission Policies and their Bindings are listed with webhook counts, failure policy,
   reinvocation policy, validations count and validation actions, with details and YAML.

@@ -228,7 +228,7 @@ fn validate_specs(specs: &[PortForwardSpec], path: &Path) -> Result<(), CoreErro
     Ok(())
 }
 
-fn rename_over(temp: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_over(temp: &Path, path: &Path) -> std::io::Result<()> {
     match fs::rename(temp, path) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
@@ -268,7 +268,7 @@ fn rename_over(temp: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_temp_private(path: &Path, bytes: &[u8]) -> Result<PathBuf, CoreError> {
+pub(crate) fn write_temp_private(path: &Path, bytes: &[u8]) -> Result<PathBuf, CoreError> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

@@ -6,9 +6,11 @@ mod ansi;
 mod app;
 mod charts;
 mod details;
+mod history;
 mod nav;
 mod theme;
 mod widgets;
+mod yaml_syntax;
 
 use std::path::PathBuf;
 use std::process::Stdio;
