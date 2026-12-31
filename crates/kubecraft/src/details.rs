@@ -2,8 +2,8 @@
 
 use egui::{Color32, Frame, Label, Margin, RichText, Sense, TextWrapMode, vec2};
 use kubecraft_core::{
-    DetailEvent, DetailLabel, DetailSection, DetailSnapshot, DetailTable, DetailValue,
-    ResourceCell, ResourceLink, Tone,
+    ContainerState, DetailEvent, DetailLabel, DetailSection, DetailSnapshot, DetailTable,
+    DetailValue, ResourceCell, ResourceLink, Tone,
 };
 use kubecraft_l10n::{text as t, text_with_args, text_with_args_and_numbers};
 
@@ -100,7 +100,12 @@ pub fn extras_ui(
             ui.add_space(4.0);
             match &related.table {
                 Ok(table) if table.rows.is_empty() => {
-                    widgets::note(ui, p, &t("detail-none"));
+                    let key = if related.truncated {
+                        "detail-incomplete"
+                    } else {
+                        "detail-none"
+                    };
+                    widgets::note(ui, p, &t(key));
                 }
                 Ok(table) => {
                     table_ui(ui, p, table, timezone, &mut clicked);
@@ -213,6 +218,12 @@ fn value_ui(
                 tone_color(p, cell.tone),
             ));
         }
+        DetailValue::State(state) => {
+            ui.add(line(
+                &tone_text(&state_text(state), state.tone),
+                tone_color(p, state.tone),
+            ));
+        }
         DetailValue::Time(time) => {
             ui.add(line(&time_text(time, timezone), p.text_accent));
         }
@@ -317,6 +328,23 @@ fn chip(ui: &mut egui::Ui, p: &Palette, cell: &ResourceCell) {
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &cell.text));
     if cut {
         response.on_hover_text(&cell.text);
+    }
+}
+
+fn state_text(state: &ContainerState) -> String {
+    let shown = match &state.reason {
+        Some(reason) => format!("{}: {reason}", state.state),
+        None => state.state.clone(),
+    };
+    if let Some(code) = state.exit_code {
+        text_with_args(
+            "detail-state-exit",
+            &[("state", shown), ("code", code.to_string())],
+        )
+    } else if state.ready {
+        text_with_args("detail-state-ready", &[("state", shown)])
+    } else {
+        shown
     }
 }
 

@@ -36,6 +36,9 @@ const DETAILS_TIMEOUT: Duration = Duration::from_secs(15);
 /// Holds a copy of the whole object, including the data of a Secret.
 const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
 
+/// Id of a static pod, on the copy that the API server keeps.
+const MIRROR_POD: &str = "kubernetes.io/config.mirror";
+
 /// A label of the interface, or a name that comes from the object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailLabel {
@@ -52,9 +55,21 @@ pub struct ResourceLink {
     pub name: String,
 }
 
+/// State of a container, in the words of the API; the UI words the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerState {
+    /// `running`, `waiting` or `terminated`.
+    pub state: String,
+    pub reason: Option<String>,
+    pub exit_code: Option<i64>,
+    pub ready: bool,
+    pub tone: Tone,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailValue {
     Text(ResourceCell),
+    State(ContainerState),
     /// An RFC 3339 time.
     Time(String),
     /// A localization key, for values that are words of the interface.
@@ -595,11 +610,24 @@ fn pod_state(raw: &Value) -> ResourceCell {
     let statuses = array(raw, &["status", "initContainerStatuses"])
         .iter()
         .chain(array(raw, &["status", "containerStatuses"]));
-    for status in statuses {
+    for status in statuses.clone() {
         if let Some(reason) = text_at(status, &["state", "waiting", "reason"])
             && !matches!(reason.as_str(), "ContainerCreating" | "PodInitializing")
         {
             return toned(reason, Tone::Error);
+        }
+    }
+    // Sidecars of a pod that succeeded are killed, which is not a failure.
+    if phase != "Succeeded" {
+        for status in statuses {
+            if let Some(code) = get(status, &["state", "terminated", "exitCode"])
+                .and_then(Value::as_i64)
+                .filter(|code| *code != 0)
+            {
+                let reason = text_at(status, &["state", "terminated", "reason"])
+                    .unwrap_or_else(|| format!("ExitCode:{code}"));
+                return toned(reason, Tone::Error);
+            }
         }
     }
     let tone = phase_tone(&phase);
@@ -826,21 +854,14 @@ fn volume_value(volume: &Value, namespace: Option<&str>) -> DetailValue {
     )
 }
 
-/// State of a container and the reason behind it, such as `waiting: CrashLoopBackOff`.
-fn container_state(state: &Value, ready: Option<bool>) -> Option<ResourceCell> {
+fn container_state(state: &Value, ready: bool) -> Option<ContainerState> {
     let (kind, body) = state.as_object()?.iter().next()?;
     let reason = text_at(body, &["reason"]);
     let exit_code = get(body, &["exitCode"]).and_then(Value::as_i64);
-    let mut line = kind.clone();
+    let ready = ready && kind == "running";
     let tone = match kind.as_str() {
-        "running" => {
-            if ready == Some(true) {
-                line.push_str(", ready");
-                Tone::Success
-            } else {
-                Tone::Warning
-            }
-        }
+        "running" if ready => Tone::Success,
+        "running" => Tone::Warning,
         "terminated" if exit_code == Some(0) => Tone::Muted,
         "terminated" => Tone::Error,
         _ => match reason.as_deref() {
@@ -848,13 +869,13 @@ fn container_state(state: &Value, ready: Option<bool>) -> Option<ResourceCell> {
             _ => Tone::Error,
         },
     };
-    if let Some(reason) = reason {
-        line.push_str(&format!(": {reason}"));
-    }
-    if let Some(code) = exit_code {
-        line.push_str(&format!(" (exit {code})"));
-    }
-    Some(toned(line, tone))
+    Some(ContainerState {
+        state: kind.clone(),
+        reason,
+        exit_code,
+        ready,
+        tone,
+    })
 }
 
 fn container_section(
@@ -865,11 +886,11 @@ fn container_section(
 ) -> DetailSection {
     let mut section = DetailSection::named(group, name);
     if let Some(status) = status {
-        let ready = bool_at(status, &["ready"]);
+        let ready = bool_at(status, &["ready"]) == Some(true);
         if let Some(state) = get(status, &["state"]).and_then(|state| container_state(state, ready))
         {
             section.tone = state.tone;
-            section.cell("col-status", state);
+            section.push("col-status", DetailValue::State(state));
         }
         if let Some(message) = text_at(status, &["state", "waiting", "message"])
             .or_else(|| text_at(status, &["state", "terminated", "message"]))
@@ -878,9 +899,9 @@ fn container_section(
         }
         section.time("detail-started", status, &["state", "running", "startedAt"]);
         if let Some(last) =
-            get(status, &["lastState"]).and_then(|state| container_state(state, None))
+            get(status, &["lastState"]).and_then(|state| container_state(state, false))
         {
-            section.cell("detail-last-state", last);
+            section.push("detail-last-state", DetailValue::State(last));
             section.time(
                 "detail-last-finished",
                 status,
@@ -1237,6 +1258,8 @@ fn endpoint_ports(raw: &Value) -> Vec<String> {
 fn target_value(target: Option<&Value>, namespace: Option<&str>) -> DetailValue {
     let kind = target.and_then(|target| text_at(target, &["kind"]));
     let name = target.and_then(|target| text_at(target, &["name"]));
+    let own_namespace = target.and_then(|target| text_at(target, &["namespace"]));
+    let namespace = own_namespace.as_deref().or(namespace);
     match (kind, name) {
         (Some(kind), Some(name)) => kind_link(&kind, Some(""), namespace, &name),
         _ => text("—"),
@@ -1538,22 +1561,42 @@ fn describe_hpa(sections: &mut Vec<DetailSection>, raw: &Value, namespace: Optio
         let (name, target) = hpa_metric(metric, "target");
         let measured = current
             .iter()
-            .map(|metric| hpa_metric(metric, "current"))
-            .find(|(other, _)| *other == name)
-            .map_or_else(|| "—".to_owned(), |(_, value)| value);
+            .find(|other| hpa_identity(other) == hpa_identity(metric))
+            .map_or_else(|| "—".to_owned(), |other| hpa_metric(other, "current").1);
         section.row(vec![text(name), text(measured), text(target)]);
     }
     sections.push(section);
 }
 
-/// Name of an autoscaling metric and its value under `side` (`target` or `current`).
-fn hpa_metric(metric: &Value, side: &str) -> (String, String) {
+/// Type of an autoscaling metric and the object that holds its fields.
+fn hpa_body(metric: &Value) -> (String, &Value) {
     let kind = text_at(metric, &["type"]).unwrap_or_default();
     let mut key = kind.clone();
     if let Some(first) = key.get_mut(..1) {
         first.make_ascii_lowercase();
     }
-    let body = metric.get(&key).unwrap_or(&Value::Null);
+    (kind, metric.get(&key).unwrap_or(&Value::Null))
+}
+
+/// What tells two metrics of an autoscaler apart; several may share a name.
+fn hpa_identity(metric: &Value) -> (String, [Option<&Value>; 5]) {
+    let (kind, body) = hpa_body(metric);
+    let fields = [
+        &["name"][..],
+        &["container"],
+        &["metric", "name"],
+        &["metric", "selector"],
+        &["describedObject"],
+    ];
+    (
+        kind,
+        fields.map(|path| get(body, path).filter(|value| !value.is_null())),
+    )
+}
+
+/// Name of an autoscaling metric and its value under `side` (`target` or `current`).
+fn hpa_metric(metric: &Value, side: &str) -> (String, String) {
+    let (kind, body) = hpa_body(metric);
     let name = text_at(body, &["name"])
         .or_else(|| text_at(body, &["metric", "name"]))
         .unwrap_or(kind);
@@ -2065,16 +2108,31 @@ async fn fetch_related(
     }]
 }
 
+/// Selects the events of `raw`, and not those of a deleted object that had its name.
+fn event_selector(kind: &str, name: &str, raw: &Value) -> String {
+    let selector = format!("involvedObject.kind={kind},involvedObject.name={name}");
+    // The kubelet reports events under the name of its node, and under its own id for a
+    // static pod, which the API server only mirrors.
+    let uid = match kind {
+        "Node" => None,
+        _ => text_at(raw, &["metadata", "annotations", MIRROR_POD])
+            .or_else(|| text_at(raw, &["metadata", "uid"])),
+    };
+    match uid {
+        Some(uid) => format!("{selector},involvedObject.uid={uid}"),
+        None => selector,
+    }
+}
+
 async fn fetch_events(
     client: &Client,
     kind: &str,
     namespace: Option<&str>,
     name: &str,
+    raw: &Value,
 ) -> Result<Vec<DetailEvent>, String> {
     let query = RawListQuery {
-        field_selector: Some(format!(
-            "involvedObject.kind={kind},involvedObject.name={name}"
-        )),
+        field_selector: Some(event_selector(kind, name, raw)),
         limit: Some(MAX_EVENTS),
         ..RawListQuery::default()
     };
@@ -2113,7 +2171,7 @@ pub async fn fetch_details(
             if title_key == "nav-events" {
                 Ok(Vec::new())
             } else {
-                fetch_events(&client, definition.kind, namespace, name).await
+                fetch_events(&client, definition.kind, namespace, name, &raw).await
             }
         };
         let (related, events) =
@@ -2257,10 +2315,13 @@ mod tests {
         assert_eq!(nginx.tone, Tone::Success);
         assert_eq!(
             field(nginx, "detail-last-state"),
-            Some(&DetailValue::Text(toned(
-                "terminated: OOMKilled (exit 137)",
-                Tone::Error
-            )))
+            Some(&DetailValue::State(ContainerState {
+                state: "terminated".to_owned(),
+                reason: Some("OOMKilled".to_owned()),
+                exit_code: Some(137),
+                ready: false,
+                tone: Tone::Error,
+            }))
         );
         assert_eq!(
             chips(field(nginx, "detail-liveness")),
@@ -2306,6 +2367,80 @@ mod tests {
         assert_eq!(pod_state(&raw), toned("CrashLoopBackOff", Tone::Error));
         raw["metadata"]["deletionTimestamp"] = json!("2026-01-02T03:04:05Z");
         assert_eq!(pod_state(&raw).text, "Terminating");
+    }
+
+    #[test]
+    fn pod_state_reports_failed_containers_but_not_past_or_expected_exits() {
+        let mut raw = pod();
+        // The last state of the fixture is an OOM kill, but the container runs again.
+        assert_eq!(pod_state(&raw).text, "Running");
+        raw["status"]["initContainerStatuses"] =
+            json!([{ "state": { "terminated": { "reason": "Completed", "exitCode": 0 } } }]);
+        assert_eq!(pod_state(&raw).text, "Running");
+        raw["status"]["containerStatuses"][0]["state"] =
+            json!({ "terminated": { "reason": "Error", "exitCode": 2 } });
+        assert_eq!(pod_state(&raw), toned("Error", Tone::Error));
+        raw["status"]["containerStatuses"][0]["state"] = json!({ "terminated": { "exitCode": 2 } });
+        assert_eq!(pod_state(&raw).text, "ExitCode:2");
+        raw["status"]["phase"] = json!("Succeeded");
+        assert_eq!(pod_state(&raw).text, "Succeeded");
+    }
+
+    #[test]
+    fn endpoint_targets_keep_their_own_namespace() {
+        let namespace_of = |target: Value| match target_value(Some(&target), Some("front")) {
+            DetailValue::Link { link, .. } => link.namespace,
+            other => panic!("not a link: {other:?}"),
+        };
+        assert_eq!(
+            namespace_of(json!({ "kind": "Pod", "name": "api-0", "namespace": "back" })).as_deref(),
+            Some("back")
+        );
+        assert_eq!(
+            namespace_of(json!({ "kind": "Pod", "name": "api-0" })).as_deref(),
+            Some("front")
+        );
+    }
+
+    #[test]
+    fn events_are_selected_by_the_id_the_kubelet_reports() {
+        let plain = json!({ "metadata": { "uid": "u1" } });
+        assert_eq!(
+            event_selector("Pod", "web", &plain),
+            "involvedObject.kind=Pod,involvedObject.name=web,involvedObject.uid=u1"
+        );
+        let mirror = json!({ "metadata": { "uid": "u1", "annotations": { MIRROR_POD: "hash" } } });
+        assert!(event_selector("Pod", "etcd", &mirror).ends_with("involvedObject.uid=hash"));
+        assert_eq!(
+            event_selector("Node", "node-a", &plain),
+            "involvedObject.kind=Node,involvedObject.name=node-a"
+        );
+    }
+
+    #[test]
+    fn autoscaler_metrics_with_one_name_are_told_apart_by_selector() {
+        let metric = |queue: &str, side: &str, value: &str| {
+            json!({ "type": "External", "external": {
+                "metric": { "name": "depth", "selector": { "matchLabels": { "queue": queue } } },
+                side: { "averageValue": value }
+            } })
+        };
+        let raw = json!({
+            "spec": { "metrics": [metric("a", "target", "10"), metric("b", "target", "20")] },
+            "status": { "currentMetrics": [metric("b", "current", "70"), metric("a", "current", "3")] }
+        });
+        let sections = describe("nav-hpa", &raw);
+        let table = section(&sections, "detail-metrics")
+            .table
+            .as_ref()
+            .expect("table");
+        assert_eq!(
+            table.rows,
+            [
+                vec![text("depth"), text("3"), text("10")],
+                vec![text("depth"), text("70"), text("20")]
+            ]
+        );
     }
 
     #[test]

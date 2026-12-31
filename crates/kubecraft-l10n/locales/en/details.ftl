@@ -156,3 +156,6 @@ detail-lines = { $count ->
     [one] { $count } line
    *[other] { $count } lines
 }
+detail-state-ready = { $state }, ready
+detail-state-exit = { $state } (exit code { $code })
+detail-incomplete = None found in the first results; the search is incomplete.

@@ -78,7 +78,8 @@ changes. Pod rows only keep their columns, so the open pod is read with `get`. T
 repeats the request every ten seconds while the drawer is open, aborts it when the selection,
 page or context changes, and ignores results of an older request.
 
-Secrets show their type, key count and metadata only. The `last-applied-configuration`
+The Details tab shows only the type, key count and metadata of a Secret; the YAML tab still
+shows the whole object with its encoded data. The `last-applied-configuration`
 annotation is left out for every kind because it can hold a copy of Secret data, and
 references to Secrets in pods are named, never resolved.
 

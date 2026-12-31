@@ -3184,6 +3184,8 @@ impl KubecraftApp {
             self.selected_pod = None;
             self.selected_resource = None;
             self.pending_selection = None;
+            // The key has no kind or context, so a namesake would show this YAML.
+            self.yaml_key = None;
             self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
@@ -3605,6 +3607,8 @@ impl KubecraftApp {
         self.selected_pod = None;
         self.selected_resource = None;
         self.pending_selection = None;
+        // The key has no kind or context, so a namesake would show this YAML.
+        self.yaml_key = None;
         self.cancel_resource_load();
         self.resource_key = None;
         self.resource_load = ResourceLoad::Idle;
@@ -5885,6 +5889,8 @@ impl KubecraftApp {
             self.selected_pod = None;
             self.selected_resource = None;
             self.pending_selection = None;
+            // The key has no kind or context, so a namesake would show this YAML.
+            self.yaml_key = None;
             self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
@@ -11139,23 +11145,22 @@ impl KubecraftApp {
                             ports_action =
                                 port_forward_ports_section(ui, p, &options, &existing_ports, true);
                             ui.add_space(16.0);
-                            let timezone = &self.preferences.timezone;
-                            let snapshot = self.drawer.snapshot.as_ref();
-                            let link = snapshot.and_then(|snapshot| {
-                                details::sections_ui(ui, p, &snapshot.sections, timezone)
-                            });
-                            let extra = details::extras_ui(
-                                ui,
-                                p,
-                                snapshot,
-                                self.drawer.error.as_deref(),
-                                timezone,
-                                true,
-                            );
-                            open_link = link.or(extra);
-                        } else {
-                            ui.label(RichText::new(t("no-value")).color(p.text_primary));
                         }
+                        // A linked pod may be readable when the list of all pods is not.
+                        let timezone = &self.preferences.timezone;
+                        let snapshot = self.drawer.snapshot.as_ref();
+                        let link = snapshot.and_then(|snapshot| {
+                            details::sections_ui(ui, p, &snapshot.sections, timezone)
+                        });
+                        let extra = details::extras_ui(
+                            ui,
+                            p,
+                            snapshot,
+                            self.drawer.error.as_deref(),
+                            timezone,
+                            true,
+                        );
+                        open_link = link.or(extra);
                     });
                 });
             });
