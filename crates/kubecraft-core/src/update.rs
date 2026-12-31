@@ -373,7 +373,7 @@ impl UpdateSource {
         progress: impl Fn(u64, u64),
     ) -> Result<PathBuf, CoreError> {
         let root = update_root()?;
-        let dir = blocking(move || claim_process_dir(&root)).await?;
+        let dir = blocking(move || process_dir(&root)).await?;
         self.download_to(&dir, release, target, progress).await
     }
 
@@ -515,29 +515,60 @@ fn update_root() -> Result<PathBuf, CoreError> {
         .ok_or_else(|| failed("cannot determine the user cache directory"))
 }
 
-/// The lock that tells other Kubecraft processes to keep this one's files. The system releases
-/// it when the process ends.
-static PROCESS_LOCK: Mutex<Option<File>> = Mutex::new(None);
-
-/// Returns this process's own directory in `root` and removes those of processes that ended.
-fn claim_process_dir(root: &Path) -> Result<PathBuf, CoreError> {
-    std::fs::create_dir_all(root).map_err(|error| io_error(root, error))?;
-    let id = std::process::id().to_string();
-    let mut held = PROCESS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    if held.is_none() {
-        let path = root.join(format!("{id}.lock"));
-        let lock = File::create(&path).map_err(|error| io_error(&path, error))?;
-        // Without lock support the cleanup of other processes fails too and removes nothing.
-        let _ = lock.lock();
-        *held = Some(lock);
-    }
-    remove_ended(root, &id);
-    Ok(root.join(id))
+/// A directory that other Kubecraft processes keep while `_lock` is held. The system releases
+/// the lock when the process ends.
+struct Claim {
+    dir: PathBuf,
+    _lock: File,
 }
 
-/// Removes the directories in `root` whose process ended, except `own`. Failures are left for
-/// the next update.
-fn remove_ended(root: &Path, own: &str) {
+/// Returns this process's own directory, claimed in `root` on first use.
+fn process_dir(root: &Path) -> Result<PathBuf, CoreError> {
+    static CLAIM: Mutex<Option<Claim>> = Mutex::new(None);
+    let mut claim = CLAIM.lock().unwrap_or_else(PoisonError::into_inner);
+    if claim.is_none() {
+        *claim = Some(claim_dir(root, std::process::id())?);
+    }
+    claim
+        .as_ref()
+        .map(|claim| claim.dir.clone())
+        .ok_or_else(|| failed("no update directory was claimed"))
+}
+
+/// Removes the directories in `root` whose process ended, then claims a new one. One process
+/// at a time does this, so no directory is claimed while its removal is being decided.
+fn claim_dir(root: &Path, process: u32) -> Result<Claim, CoreError> {
+    std::fs::create_dir_all(root).map_err(|error| io_error(root, error))?;
+    let path = root.join("claims");
+    let turn = File::create(&path).map_err(|error| io_error(&path, error))?;
+    // Without lock support every lock check of the cleanup fails too, and nothing is removed.
+    let _ = turn.lock();
+    remove_ended(root);
+    let claim = claim_unused(root, process);
+    let _ = turn.unlock();
+    claim
+}
+
+/// Claims a name that is not in use. Process ids are reused, so the id alone is not enough.
+fn claim_unused(root: &Path, process: u32) -> Result<Claim, CoreError> {
+    for attempt in 0..1000_u32 {
+        let dir = root.join(format!("{process}-{attempt}"));
+        let path = dir.with_extension("lock");
+        match File::create_new(&path) {
+            Ok(lock) => {
+                let _ = lock.lock();
+                return Ok(Claim { dir, _lock: lock });
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(&path, error)),
+        }
+    }
+    Err(failed(format!("{} is full", root.display())))
+}
+
+/// Removes the directories in `root` whose process ended. Failures are left for the next
+/// update. The caller holds the `claims` lock.
+fn remove_ended(root: &Path) {
     let unlocked = |path: &Path| match File::options().read(true).write(true).open(path) {
         // Closing is not enough: a child being started can briefly hold a copy of the lock.
         Ok(file) => file.try_lock().is_ok() && file.unlock().is_ok(),
@@ -547,7 +578,6 @@ fn remove_ended(root: &Path, own: &str) {
         let lock = entry.path();
         let dir = lock.with_extension("");
         if lock.extension().is_some_and(|extension| extension == "lock")
-            && dir.file_name().is_some_and(|name| name != own)
             && unlocked(&lock)
             // A package manager can outlive the Kubecraft that started it.
             && unlocked(&dir.join(INSTALL_LOG))
@@ -1115,19 +1145,60 @@ mod tests {
         let log = File::create(root.join("installing").join(INSTALL_LOG)).expect("log");
         log.lock().expect("lock");
 
-        let own = claim_process_dir(&root).expect("claim");
-        assert_eq!(own, root.join(std::process::id().to_string()));
+        let own = claim_dir(&root, 1).expect("claim");
         assert!(!root.join("ended").exists() && !root.join("ended.lock").exists());
         assert!(root.join("running/package").exists());
         assert!(root.join("installing/package").exists());
-        // Retrying in the same process does not wait for its own lock.
-        assert_eq!(claim_process_dir(&root).expect("claim again"), own);
+        // The same process id gets another directory while the first is in use.
+        assert_ne!(claim_dir(&root, 1).expect("claim again").dir, own.dir);
 
         // Unlocked explicitly: a child started by another test can briefly hold a copy.
         running.unlock().expect("unlock");
         log.unlock().expect("unlock");
-        remove_ended(&root, &std::process::id().to_string());
+        remove_ended(&root);
         assert!(!root.join("running").exists() && !root.join("installing").exists());
+    }
+
+    #[test]
+    fn a_claim_waits_for_a_running_cleanup() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().to_path_buf();
+        let cleanup = File::create(root.join("claims")).expect("lock file");
+        cleanup.lock().expect("lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let claiming = root.clone();
+        let thread = std::thread::spawn(move || {
+            let claim = claim_dir(&claiming, 1).expect("claim");
+            tx.send(()).expect("send");
+            claim
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(!root.join("1-0.lock").exists());
+        cleanup.unlock().expect("unlock");
+        let claim = thread.join().expect("thread");
+        assert_eq!(claim.dir, root.join("1-0"));
+    }
+
+    #[test]
+    fn concurrent_cleanups_never_remove_a_claimed_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        // Every thread uses the same process id, as after the id of an ended process is reused.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let claim = claim_dir(root, 1).expect("claim");
+                        recreate_private_dir(&claim.dir).expect("own directory");
+                        let package = claim.dir.join("package");
+                        std::fs::write(&package, b"package").expect("write");
+                        std::thread::yield_now();
+                        assert!(package.exists());
+                        assert!(claim.dir.with_extension("lock").exists());
+                    }
+                });
+            }
+        });
     }
 
     #[test]
