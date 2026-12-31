@@ -47,6 +47,7 @@ use crate::charts::{
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::theme::{self, Palette, radius, text};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
+use crate::yaml_syntax;
 
 fn t(key: &str) -> String {
     kubecraft_l10n::text(key)
@@ -205,8 +206,16 @@ fn code_editor_ui(
                         gutter = Some((rect.left(), gutter_width));
                         ui.add_space(4.0);
                     }
+                    let mut layouter = |ui: &egui::Ui,
+                                        buffer: &dyn egui::TextBuffer,
+                                        wrap_width: f32| {
+                        let mut job = yaml_syntax::layout_job(ui.ctx(), buffer.as_str(), &font, p);
+                        job.wrap.max_width = wrap_width;
+                        ui.fonts_mut(|fonts| fonts.layout_job(job))
+                    };
                     let mut edit = egui::TextEdit::multiline(text)
                         .font(font.clone())
+                        .layouter(&mut layouter)
                         .frame(Frame::NONE)
                         .lock_focus(true)
                         .desired_width(f32::INFINITY)

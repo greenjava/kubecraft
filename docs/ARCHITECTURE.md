@@ -42,7 +42,9 @@ theme through winit's theme events), Dark or Light, and an interface zoom percen
 (80–160%). The Kubernetes page points at an optional Helm binary (empty means `helm`
 from `PATH`); Kubecraft's cluster operations use kube-rs directly through the Kubernetes
 API and do not require kubectl. Helm pages run the configured Helm binary. Editor
-settings control YAML/kubeconfig editor font size and line numbers; terminal settings
+settings control YAML/kubeconfig editor font size and line numbers. Both editors colour
+their text with the tolerant YAML/JSON scanner in `crates/kubecraft/src/yaml_syntax.rs`,
+which does not validate it. Terminal settings
 control the shell executable (default `/bin/sh`), font size and scrollback (shell and
 scrollback apply to new sessions, font size immediately).
 The Extensions page sets an optional custom extensions directory (reloading the
