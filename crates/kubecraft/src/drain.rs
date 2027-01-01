@@ -141,6 +141,8 @@ impl Run {
             Some(Ok(DrainEnd::TimedOut)) => "drain-ended-timeout",
             Some(Ok(DrainEnd::Stopped)) if self.left_context => "drain-ended-context",
             Some(Ok(DrainEnd::Stopped)) => "drain-ended-stopped",
+            Some(Ok(DrainEnd::Uncordoned)) => "drain-ended-uncordoned",
+            Some(Ok(DrainEnd::NodeGone)) => "drain-ended-node-gone",
             Some(Err(_)) => "drain-ended-failed",
         };
         text_with_args(key, &names)
@@ -151,7 +153,7 @@ impl Run {
             None => emoji::PENDING,
             Some(Ok(DrainEnd::Drained)) => emoji::SUCCESS,
             Some(Ok(DrainEnd::Stopped)) => emoji::STOPPED,
-            Some(Err(_)) => emoji::ERROR,
+            Some(Ok(DrainEnd::Uncordoned | DrainEnd::NodeGone) | Err(_)) => emoji::ERROR,
             Some(Ok(_)) => emoji::WARNING,
         }
     }
@@ -660,7 +662,7 @@ fn run_ui(ui: &mut egui::Ui, p: &Palette, run: &Run) -> Option<Click> {
     } else {
         let color = match &run.end {
             Some(Ok(DrainEnd::Drained)) => p.color_success,
-            Some(Err(_)) => p.color_error,
+            Some(Ok(DrainEnd::Uncordoned | DrainEnd::NodeGone) | Err(_)) => p.color_error,
             _ => p.color_warning,
         };
         ui.label(RichText::new(widgets::with_emoji(run.mark(), &headline)).color(color));
@@ -687,10 +689,11 @@ fn run_ui(ui: &mut egui::Ui, p: &Palette, run: &Run) -> Option<Click> {
         }
     });
     ui.add_space(6.0);
-    let after = match (run.running(), run.cordoned) {
-        (true, _) => "drain-stop-help",
-        (false, true) => "drain-after",
-        (false, false) => "drain-after-uncertain",
+    let after = match &run.end {
+        None => "drain-stop-help",
+        Some(Ok(DrainEnd::Uncordoned | DrainEnd::NodeGone)) => "drain-after-lost",
+        Some(_) if run.cordoned => "drain-after",
+        Some(_) => "drain-after-uncertain",
     };
     ui.label(RichText::new(t(after)).color(p.text_primary));
     ui.add_space(12.0);
@@ -977,6 +980,20 @@ mod tests {
             ],
         );
         assert_eq!(disabled(&labels, "Stop"), None);
+    }
+
+    #[test]
+    fn a_lost_node_is_not_said_to_stay_cordoned() {
+        for (end, text) in [
+            (DrainEnd::Uncordoned, "the node is not cordoned"),
+            (DrainEnd::NodeGone, "the node was deleted"),
+        ] {
+            let (mut drains, _stopped) = running();
+            send(&mut drains, Event::Ended(Ok(end)));
+            let labels = shown(&mut drains);
+            assert_shows(&labels, &[text, "Evicted pods are not restored."]);
+            assert_eq!(disabled(&labels, "stays cordoned"), None);
+        }
     }
 
     #[test]

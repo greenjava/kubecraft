@@ -123,6 +123,7 @@ enum RunState {
 
 struct ActionRun {
     id: u64,
+    cluster: Option<Cluster>,
     object: ObjectRef,
     action: ObjectAction,
     state: RunState,
@@ -182,7 +183,10 @@ impl ObjectActions {
     pub fn poll(&mut self, cluster: Option<Cluster>) -> Vec<Finished> {
         if self.cluster != cluster {
             self.cluster = cluster;
-            self.runs.clear();
+            // A request that was sent goes on. When the user comes back before it ends, its
+            // object has to be busy still: a late uncordon would undo the cordon of a drain.
+            self.runs
+                .retain(|run| matches!(run.state, RunState::Running));
             self.dialog = None;
             self.drains.leave_context();
         }
@@ -216,6 +220,10 @@ impl ObjectActions {
 
     fn finish(&mut self, id: u64, result: Result<ActionOutcome, String>) -> Option<Finished> {
         let index = self.runs.iter().position(|run| run.id == id)?;
+        if self.runs[index].cluster != self.cluster {
+            self.runs.remove(index);
+            return None;
+        }
         let title_key = self.runs[index].object.title_key;
         let result = match result {
             Ok(outcome) => {
@@ -313,6 +321,7 @@ impl ObjectActions {
             .retain(|run| matches!(run.state, RunState::Running));
         self.runs.push(ActionRun {
             id,
+            cluster: Some(cluster.clone()),
             object: object.clone(),
             action,
             state: RunState::Running,
@@ -333,6 +342,14 @@ impl ObjectActions {
         });
     }
 
+    /// The last action on `object` of the open context.
+    fn run_of(&self, object: &ObjectRef) -> Option<&ActionRun> {
+        self.runs
+            .iter()
+            .rev()
+            .find(|run| run.object == *object && run.cluster == self.cluster)
+    }
+
     /// Draws the actions of an object and the state of the last one. Returns the created
     /// object when its link was clicked.
     pub fn bar_ui(
@@ -348,9 +365,8 @@ impl ObjectActions {
             return None;
         }
         let busy = self
-            .runs
-            .iter()
-            .any(|run| run.object == *object && matches!(run.state, RunState::Running))
+            .run_of(object)
+            .is_some_and(|run| matches!(run.state, RunState::Running))
             || self.drains.is_draining(object);
         let mut clicked = None;
         let mut open_drain = false;
@@ -374,8 +390,9 @@ impl ObjectActions {
         });
         if open_drain {
             // A drain cordons the node, so the result of an earlier action no longer holds.
-            self.runs.retain(|run| run.object != *object);
             let cluster = self.cluster.as_ref();
+            self.runs
+                .retain(|run| run.object != *object || run.cluster.as_ref() != cluster);
             self.drains.open(ui.ctx(), runtime, cluster, object.clone());
         }
         if let Some(action) = clicked {
@@ -386,7 +403,7 @@ impl ObjectActions {
             self.request(ui.ctx(), runtime, object.clone(), action, on_delete);
         }
         let mut link = None;
-        if let Some(run) = self.runs.iter().rev().find(|run| run.object == *object) {
+        if let Some(run) = self.run_of(object) {
             let wording = wording(run.action);
             match &run.state {
                 RunState::Running => widgets::loading(ui, p, &t(wording.running)),
@@ -540,6 +557,7 @@ pub(crate) mod tests {
         let id = actions.next_id();
         actions.runs.push(ActionRun {
             id,
+            cluster: actions.cluster.clone(),
             object: object("nav-deployments"),
             action,
             state: RunState::Running,
@@ -685,6 +703,31 @@ pub(crate) mod tests {
             .send(Event::Finished(id, Err("no access".to_owned())));
         assert!(actions.poll(cluster("prod")).is_empty());
         assert!(actions.dialog.is_none() && actions.runs.is_empty());
+    }
+
+    #[test]
+    fn a_pending_uncordon_still_prevents_a_drain_after_a_context_change() {
+        let mut actions = ObjectActions::default();
+        actions.poll(cluster("dev"));
+        let id = running(&mut actions, ObjectAction::Uncordon);
+        let node = object("nav-nodes");
+        actions.runs[0].object = node.clone();
+        let drain = |actions: &mut ObjectActions| {
+            let shown = labels(|ui| {
+                let raw = serde_json::json!({"spec": {"unschedulable": true}});
+                actions.bar_ui(ui, &Palette::of(true), None, &node, &raw);
+            });
+            disabled(&shown, "Drain…")
+        };
+        assert_eq!(drain(&mut actions), Some(true));
+        actions.poll(cluster("prod"));
+        assert_eq!(drain(&mut actions), Some(false));
+        actions.poll(cluster("dev"));
+        assert_eq!(drain(&mut actions), Some(true));
+        let done = Event::Finished(id, Ok(ActionOutcome::default()));
+        let _ = actions.tx.send(done);
+        assert_eq!(actions.poll(cluster("dev")).len(), 1);
+        assert_eq!(drain(&mut actions), Some(false));
     }
 
     #[test]

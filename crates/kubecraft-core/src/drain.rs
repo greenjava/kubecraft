@@ -3,13 +3,13 @@
 //!
 //! [`plan`] reads what a drain would do and [`drain`] does it. Kubernetes has no drain of its
 //! own: it only goes on while the future of [`drain`] is polled, and ends when its `stop` is
-//! sent or dropped. The node stays cordoned however it ends.
+//! sent or dropped. It never uncordons the node, however it ends.
 
 use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::Client;
 use kube::api::{Api, DeleteParams, EvictParams, ListParams, Preconditions};
 use kube::core::Status;
@@ -121,7 +121,7 @@ pub enum DrainEvent {
     /// What is on the cordoned node; replaces an earlier plan.
     Planned(DrainPlan),
     Pod(PodId, PodProgress),
-    /// The pods could not be listed this time; the drain goes on.
+    /// The node or its pods could not be read this time; the drain goes on.
     Unchecked(String),
 }
 
@@ -136,6 +136,10 @@ pub enum DrainEnd {
     Incomplete,
     TimedOut,
     Stopped,
+    /// The node is not cordoned, or no longer: pods can come back to it.
+    Uncordoned,
+    /// The node was deleted; another one may have its name.
+    NodeGone,
 }
 
 /// Lists what a drain of `node` would evict, skip and need a choice for. Changes nothing.
@@ -194,7 +198,14 @@ async fn drain_with(
     report: &impl Fn(DrainEvent),
 ) -> Result<DrainEnd, CoreError> {
     let cordoned = request(cordon(client.clone(), node), |error| error).await?;
+    let mut uid = node.uid.clone();
     if let Some(row) = cordoned.row {
+        // An admission webhook may accept the request and undo the change.
+        if row.raw.pointer("/spec/unschedulable") != Some(&true.into()) {
+            return Ok(DrainEnd::Uncordoned);
+        }
+        let stored = row.raw.pointer("/metadata/uid");
+        uid = stored.and_then(|uid| uid.as_str()).map(str::to_owned);
         report(DrainEvent::Cordoned(Box::new(row)));
     }
     // Pods may have come since the preview; from here on the scheduler sends no more.
@@ -221,38 +232,43 @@ async fn drain_with(
             .filter(|pod| pod.due.is_some_and(|due| due <= now))
             .map(|pod| pod.id.clone())
             .collect();
-        let mut answers = stream::iter(due)
-            .map(|id| {
-                let client = client.clone();
-                let grace_period = options.grace_period;
-                async move {
-                    report(DrainEvent::Pod(id.clone(), PodProgress::Requesting));
-                    let answer = evict(client, &id, grace_period).await;
-                    (id, answer)
-                }
-            })
-            .buffer_unordered(PARALLEL_EVICTIONS);
-        while let Some((id, answer)) = answers.next().await {
-            let progress = match answer {
-                Answer::Accepted => {
-                    set_due(&mut remaining, &id, None);
-                    PodProgress::Terminating
-                }
-                Answer::Later(delay, message) => {
-                    set_due(&mut remaining, &id, Some(Instant::now() + delay));
-                    PodProgress::Refused(message)
-                }
-                Answer::Gone => {
-                    remaining.retain(|pod| pod.id != id);
-                    PodProgress::Gone
-                }
-                Answer::Failed(message) => {
-                    failed = true;
-                    remaining.retain(|pod| pod.id != id);
-                    PodProgress::Failed(message)
-                }
-            };
-            report(DrainEvent::Pod(id, progress));
+        for batch in due.chunks(PARALLEL_EVICTIONS) {
+            if let Some(end) = lost_node(&client, &node.name, uid.as_deref(), report).await? {
+                return Ok(end);
+            }
+            let mut answers = stream::iter(batch.to_vec())
+                .map(|id| {
+                    let client = client.clone();
+                    let grace_period = options.grace_period;
+                    async move {
+                        report(DrainEvent::Pod(id.clone(), PodProgress::Requesting));
+                        let answer = evict(client, &id, grace_period).await;
+                        (id, answer)
+                    }
+                })
+                .buffer_unordered(PARALLEL_EVICTIONS);
+            while let Some((id, answer)) = answers.next().await {
+                let progress = match answer {
+                    Answer::Accepted => {
+                        set_due(&mut remaining, &id, None);
+                        PodProgress::Terminating
+                    }
+                    Answer::Later(delay, message) => {
+                        set_due(&mut remaining, &id, Some(Instant::now() + delay));
+                        PodProgress::Refused(message)
+                    }
+                    Answer::Gone => {
+                        remaining.retain(|pod| pod.id != id);
+                        PodProgress::Gone
+                    }
+                    Answer::Failed(message) => {
+                        failed = true;
+                        remaining.retain(|pod| pod.id != id);
+                        PodProgress::Failed(message)
+                    }
+                };
+                report(DrainEvent::Pod(id, progress));
+            }
         }
         if remaining.is_empty() {
             break;
@@ -272,11 +288,53 @@ async fn drain_with(
             tokio::time::sleep(POLL).await;
         }
     }
+    if let Some(end) = lost_node(&client, &node.name, uid.as_deref(), report).await? {
+        return Ok(end);
+    }
     Ok(if failed {
         DrainEnd::Incomplete
     } else {
         DrainEnd::Drained
     })
+}
+
+/// Tells how the drain has to end when `node` is no longer the cordoned node with `uid`.
+///
+/// Asked before each batch of evictions and at the end: an uncordon sent earlier may be stored
+/// after the cordon, and the cordon of a node that is cordoned already changes nothing that
+/// would make the API server refuse it.
+async fn lost_node(
+    client: &Client,
+    node: &str,
+    uid: Option<&str>,
+    report: &impl Fn(DrainEvent),
+) -> Result<Option<DrainEnd>, CoreError> {
+    let api = Api::<Node>::all(client.clone());
+    loop {
+        let message = match tokio::time::timeout(REQUEST_TIMEOUT, api.get(node)).await {
+            Ok(Ok(found)) if found.metadata.uid.as_deref() != uid => {
+                return Ok(Some(DrainEnd::NodeGone));
+            }
+            Ok(Ok(found)) => {
+                let cordoned = found.spec.and_then(|spec| spec.unschedulable) == Some(true);
+                return Ok((!cordoned).then_some(DrainEnd::Uncordoned));
+            }
+            Ok(Err(kube::Error::Api(status))) if status.code == 404 => {
+                return Ok(Some(DrainEnd::NodeGone));
+            }
+            Ok(Err(error)) => {
+                let message = request_error_message(&error, "get", "nodes", None);
+                let failure = CoreError::from_kube_with(&error, message);
+                if !is_transient(&error) {
+                    return Err(failure);
+                }
+                failure.to_string()
+            }
+            Err(_) => no_answer().to_string(),
+        };
+        report(DrainEvent::Unchecked(message));
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 fn set_due(remaining: &mut [Remaining], id: &PodId, due: Option<Instant>) {
@@ -634,6 +692,9 @@ mod tests {
 
     // -------------------------------------------------------------- fake cluster
 
+    const LIST: &str = "GET /api/v1/pods?";
+    const READ_NODE: &str = "GET /api/v1/nodes/worker-1";
+
     #[derive(Default)]
     struct State {
         pods: Vec<Value>,
@@ -644,6 +705,17 @@ mod tests {
         answers: Vec<(&'static str, u16, Value)>,
         /// Evicted pods stay.
         stuck: bool,
+        /// What the node is instead of the cordoned `worker-1`, once the count of evictions is
+        /// reached.
+        node: Option<(usize, Value)>,
+    }
+
+    fn stored_node(uid: &str, unschedulable: bool) -> Value {
+        json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "worker-1", "uid": uid},
+            "spec": {"unschedulable": unschedulable}
+        })
     }
 
     #[derive(Clone, Default)]
@@ -698,11 +770,12 @@ mod tests {
                 return (code, answer);
             }
             if line.starts_with("PATCH") {
-                let node = json!({
-                    "apiVersion": "v1", "kind": "Node",
-                    "metadata": {"name": "worker-1", "uid": "node-uid"},
-                    "spec": {"unschedulable": true}
-                });
+                return (200, stored_node("node-uid", true));
+            }
+            if line.starts_with("GET /api/v1/nodes/worker-1") {
+                let evicted = state.evictions.len();
+                let changed = state.node.clone().filter(|(after, _)| evicted >= *after);
+                let node = changed.map_or_else(|| stored_node("node-uid", true), |(_, node)| node);
                 return (200, node);
             }
             if line.starts_with("GET") {
@@ -803,7 +876,8 @@ mod tests {
         let state = cluster.state();
         assert!(state.requests[0].starts_with("PATCH /api/v1/nodes/worker-1"));
         assert!(state.requests[1].starts_with("GET /api/v1/pods?"));
-        assert!(state.requests[2].contains("/api/v1/namespaces/shop/pods/web-1/eviction"));
+        assert!(state.requests[2].starts_with("GET /api/v1/nodes/worker-1"));
+        assert!(state.requests[3].contains("/api/v1/namespaces/shop/pods/web-1/eviction"));
         assert_eq!(state.evictions.len(), 2);
         let options = &state.evictions[0]["deleteOptions"];
         assert_eq!(options["gracePeriodSeconds"], 7);
@@ -924,7 +998,8 @@ mod tests {
         let forbidden = || failure(403, "Forbidden", json!({}));
         for (line, parts) in [
             ("PATCH", ["\"patch\"", "\"nodes\"", "whole cluster"]),
-            ("GET", ["\"list\"", "\"pods\"", "whole cluster"]),
+            (LIST, ["\"list\"", "\"pods\"", "whole cluster"]),
+            (READ_NODE, ["\"get\"", "\"nodes\"", "whole cluster"]),
         ] {
             let cluster = Cluster::new(vec![pod("web")]);
             cluster.answer(line, 403, forbidden());
@@ -957,7 +1032,7 @@ mod tests {
         cluster.answer("/eviction", 409, failure(409, "Conflict", json!({})));
         // The list of the plan still has the old pod; later ones have its replacement.
         let old = json!({"metadata": {}, "items": [pod("db-0")]});
-        cluster.answer("GET", 200, old);
+        cluster.answer(LIST, 200, old);
         cluster.state().pods[0]["metadata"]["uid"] = "new-uid".into();
         let drained = cluster.drain(DrainOptions::default()).await;
         assert_eq!(drained.end, Ok(DrainEnd::Drained));
@@ -969,11 +1044,82 @@ mod tests {
     async fn a_list_that_fails_for_a_moment_does_not_end_the_drain() {
         let cluster = Cluster::new(vec![pod("web")]);
         let first = json!({"metadata": {}, "items": [pod("web")]});
-        cluster.answer("GET", 200, first);
+        cluster.answer(LIST, 200, first);
         let unavailable = failure(503, "ServiceUnavailable", json!({}));
-        cluster.answer("GET", 503, unavailable);
+        cluster.answer(LIST, 503, unavailable);
         let drained = cluster.drain(DrainOptions::default()).await;
         assert_eq!(drained.end, Ok(DrainEnd::Drained));
+        let unchecked = |event: &DrainEvent| matches!(event, DrainEvent::Unchecked(_));
+        assert_eq!(drained.events.iter().filter(|e| unchecked(e)).count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cordon_that_is_not_stored_prevents_every_eviction() {
+        for spec in [json!({"unschedulable": false}), json!({})] {
+            let cluster = Cluster::new(vec![pod("web")]);
+            let mut node = stored_node("node-uid", false);
+            node["spec"] = spec;
+            cluster.answer("PATCH", 200, node);
+            let drained = cluster.drain(DrainOptions::default()).await;
+            assert_eq!(drained.end, Ok(DrainEnd::Uncordoned));
+            assert!(drained.events.is_empty());
+            assert_eq!(cluster.state().requests.len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_replaced_after_the_cordon_keeps_its_pods() {
+        let replaced = Cluster::new(vec![pod("web")]);
+        replaced.state().node = Some((0, stored_node("new-uid", true)));
+        let deleted = Cluster::new(vec![pod("web")]);
+        deleted.answer(READ_NODE, 404, failure(404, "NotFound", json!({})));
+        for cluster in [replaced, deleted] {
+            let drained = cluster.drain(DrainOptions::default()).await;
+            assert_eq!(drained.end, Ok(DrainEnd::NodeGone));
+            assert_eq!(cluster.count("/eviction"), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_replacement_is_found_without_a_uid_from_the_list() {
+        let cluster = Cluster::new(vec![pod("web")]);
+        cluster.state().node = Some((0, stored_node("new-uid", true)));
+        let mut node = node();
+        node.uid = None;
+        let options = DrainOptions::default();
+        let end = drain_with(cluster.client(), &node, &options, &|_| ()).await;
+        assert_eq!(end, Ok(DrainEnd::NodeGone));
+        assert_eq!(cluster.count("/eviction"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_uncordon_during_the_drain_stops_the_evictions() {
+        let pods = (0..25).map(|index| pod(&format!("web-{index:02}")));
+        let cluster = Cluster::new(pods.collect());
+        cluster.state().node = Some((1, stored_node("node-uid", false)));
+        let drained = cluster.drain(DrainOptions::default()).await;
+        assert_eq!(drained.end, Ok(DrainEnd::Uncordoned));
+        assert_eq!(cluster.count("/eviction"), PARALLEL_EVICTIONS);
+
+        // Also when it comes with the last eviction.
+        let cluster = Cluster::new(vec![pod("web")]);
+        cluster.state().node = Some((1, stored_node("node-uid", false)));
+        let drained = cluster.drain(DrainOptions::default()).await;
+        assert_eq!(drained.end, Ok(DrainEnd::Uncordoned));
+        assert_eq!(drained.of("web").last(), Some(&PodProgress::Gone));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_pod_is_evicted_while_the_node_cannot_be_read() {
+        let cluster = Cluster::new(vec![pod("web")]);
+        let unavailable = failure(503, "ServiceUnavailable", json!({}));
+        cluster.answer(READ_NODE, 503, unavailable);
+        let drained = cluster.drain(DrainOptions::default()).await;
+        assert_eq!(drained.end, Ok(DrainEnd::Drained));
+        let state = cluster.state();
+        assert!(state.requests[2].starts_with(READ_NODE));
+        assert!(state.requests[3].starts_with(READ_NODE));
+        assert!(state.requests[4].contains("/eviction"));
         let unchecked = |event: &DrainEvent| matches!(event, DrainEvent::Unchecked(_));
         assert_eq!(drained.events.iter().filter(|e| unchecked(e)).count(), 1);
     }
