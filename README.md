@@ -181,8 +181,11 @@ bar is kept.
   `logs`, async `exec`), calls the JSON ABI and renders declarative views. The Extensions page lists commands, errors
   and extension logs; see `docs/EXTENSIONS.md` and `examples/hello-extension/`.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
-  Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
-  from the details drawer.
+  Stateful Sets, Replica Sets and Replication Controllers, and edit a resource YAML from
+  the details drawer. Saving first shows a diff (Secret values stay hidden) and the result of a
+  server-side dry run. If the resource changed in the meantime nothing is overwritten: the
+  change is shown, and you can reapply your edits or reload. Comments are not saved, and
+  reapplied edits replace whole lists.
 - **Workload actions**: the details drawer restarts Deployments, Stateful Sets and Daemon
   Sets, rolls a Deployment back to a revision chosen from its Replica Sets (age, images and
   change cause), pauses and resumes its rollout, and suspends, resumes or triggers a Cron

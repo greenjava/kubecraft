@@ -75,57 +75,6 @@ async fn delete_resource_with(
         .map_err(CoreError::from_kube)
 }
 
-/// Replaces a resource from an edited YAML document using the default kubeconfig.
-pub async fn replace_resource(
-    context: &str,
-    title_key: &'static str,
-    namespace: Option<&str>,
-    name: &str,
-    yaml: &str,
-) -> Result<(), CoreError> {
-    let client = crate::session::connect(context).await?;
-    replace_resource_with(client, title_key, namespace, name, yaml).await
-}
-
-/// Replaces a resource from an edited YAML document using an explicit kubeconfig path.
-pub async fn replace_resource_from(
-    path: &Path,
-    context: &str,
-    title_key: &'static str,
-    namespace: Option<&str>,
-    name: &str,
-    yaml: &str,
-) -> Result<(), CoreError> {
-    let client = crate::session::connect_from(path, context).await?;
-    replace_resource_with(client, title_key, namespace, name, yaml).await
-}
-
-async fn replace_resource_with(
-    client: Client,
-    title_key: &'static str,
-    namespace: Option<&str>,
-    name: &str,
-    yaml: &str,
-) -> Result<(), CoreError> {
-    let def = resource_def(title_key)
-        .ok_or_else(|| CoreError::Invalid(format!("resource `{title_key}` is not supported")))?;
-    let value: serde_json::Value = serde_yaml::from_str(yaml)
-        .map_err(|error| CoreError::Invalid(format!("invalid YAML: {error}")))?;
-    let mut object: DynamicObject = serde_json::from_value(value)
-        .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}")))?;
-    object.metadata.name = Some(name.to_owned());
-    if def.namespaced
-        && let Some(namespace) = namespace
-    {
-        object.metadata.namespace = Some(namespace.to_owned());
-    }
-    let api = dynamic_api(client, def, namespace)?;
-    api.replace(name, &PostParams::default(), &object)
-        .await
-        .map(|_| ())
-        .map_err(CoreError::from_kube)
-}
-
 /// Whether the resource kind can be scaled through [`scale_resource`].
 pub fn supports_scale(title_key: &str) -> bool {
     matches!(

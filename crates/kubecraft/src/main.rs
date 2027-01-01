@@ -9,9 +9,11 @@ mod details;
 mod history;
 mod nav;
 mod object_actions;
+mod review;
 mod theme;
 mod updates;
 mod widgets;
+mod yaml_edit;
 mod yaml_syntax;
 
 use std::path::PathBuf;

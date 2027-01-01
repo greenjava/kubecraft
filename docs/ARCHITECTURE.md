@@ -150,6 +150,30 @@ JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a c
 when helm is missing. Favorites are persisted as a JSON list of sidebar keys in the user
 configuration directory.
 
+## YAML review and saving
+
+`kubecraft-core::edit` turns edited YAML into a replacement. It refuses invalid YAML, duplicate
+keys and a changed API version, kind, name or namespace, then sends the object with the UID and
+resourceVersion the edit started from, so the API server rejects a stale write instead of
+overwriting someone else's. The same request is first sent as a dry run (30-second deadline;
+60 seconds for the write). A refusal by validation or admission blocks the save. When the check
+itself is denied by RBAC, unsupported by a webhook or fails, the message says so and the user
+decides. On a conflict the current object is read: the user can go back to the edits, reload, or
+reapply the edits on the current version. Reapplying merges maps key by key and takes lists
+whole; fields changed on both sides keep the edit, are listed, and go through the review again.
+
+`kubecraft-core::diff` compares two objects as YAML lines with the `similar` crate. Comments
+and key order are not part of an object, so they neither show nor get saved. Secret values are
+replaced with placeholders that still tell which keys changed; lines over 1000 characters are
+cut with a warning. The YAML editor itself still shows the encoded values.
+
+`crates/kubecraft/src/review.rs` is the review dialog. It takes a diff (from nothing, for an
+object to create), a check result and button labels, and returns Confirm or Back.
+`crates/kubecraft/src/yaml_edit.rs` holds the state of the YAML tab without any cluster
+connection. Watch updates replace the text only while it has no unsaved edits. Leaving the
+resource, page or context, or closing the window, asks first; while edits are unsaved,
+kubeconfig changes on disk are applied later.
+
 ## Port forwarding
 
 `kubecraft-core::portforward` runs local TCP listeners bound to `127.0.0.1` (a chosen port
