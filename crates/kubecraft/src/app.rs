@@ -27,6 +27,7 @@ use kubecraft_core::mcp::{
 use kubecraft_core::mcp_runtime::{
     ActivityEntry, ActivityOutcome, ApprovalAction, ApprovalRequest, DiagnosticReport,
 };
+use kubecraft_core::object_actions::{ObjectAction, ObjectRef};
 use kubecraft_core::portforward::{
     MAX_PORT_FORWARDS, PortForwardEvent, PortForwardSpec, PortForwardTarget,
 };
@@ -50,6 +51,7 @@ use crate::charts::{
 use crate::details;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
 use crate::nav::{NavSection, Page, section_for_page, sections};
+use crate::object_actions::{Cluster, ObjectActions};
 use crate::theme::{self, Palette, radius, text};
 use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
@@ -1876,6 +1878,40 @@ struct ActiveContext {
     source: ContextSource,
 }
 
+/// The object of a row, for the actions of the drawer, when its kind has some.
+fn action_target(title_key: &'static str, row: &ResourceRow) -> Option<ObjectRef> {
+    (!ObjectAction::offered(title_key, &row.raw).is_empty()).then(|| ObjectRef {
+        title_key,
+        namespace: row.namespace.clone(),
+        name: row.name.clone(),
+        uid: row
+            .raw
+            .pointer("/metadata/uid")
+            .and_then(|uid| uid.as_str())
+            .map(str::to_owned),
+    })
+}
+
+/// Replaces the row of the same object, unless the watch already brought this generation:
+/// that row has the change too, and its status may be newer.
+fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
+    let identity = |row: &ResourceRow| {
+        let metadata = row.raw.get("metadata");
+        let field = |key: &str| metadata.and_then(|metadata| metadata.get(key)).cloned();
+        (
+            field("uid"),
+            field("generation").and_then(|value| value.as_i64()),
+        )
+    };
+    let (uid, generation) = identity(&row);
+    if let Some(old) = rows.iter_mut().find(|old| {
+        let (old_uid, old_generation) = identity(old);
+        old_uid == uid && old_generation < generation
+    }) {
+        *old = row;
+    }
+}
+
 fn context_source_path(source: &ContextSource) -> Option<PathBuf> {
     match source {
         ContextSource::Default => None,
@@ -2040,6 +2076,7 @@ pub struct KubecraftApp {
     scale_value: i32,
     action_error: Option<String>,
     action_refresh: Option<ActionRefresh>,
+    object_actions: ObjectActions,
     port_forwards: Vec<PortForwardEntry>,
     next_port_forward_id: u64,
     port_forward_store_loaded: bool,
@@ -2770,6 +2807,7 @@ impl KubecraftApp {
             scale_value: 1,
             action_error: None,
             action_refresh: None,
+            object_actions: ObjectActions::default(),
             port_forwards,
             next_port_forward_id,
             port_forward_store_loaded,
@@ -5571,7 +5609,28 @@ impl KubecraftApp {
         });
     }
 
+    /// Shows the result of finished object actions in the list, or their error.
+    fn poll_object_actions(&mut self) {
+        let cluster = self.selected.as_ref().map(|active| Cluster {
+            context: active.name.clone(),
+            kubeconfig: context_source_path(&active.source),
+        });
+        for finished in self.object_actions.poll(cluster) {
+            match finished.result {
+                // The watch brings the change as well, unless RBAC denies watching.
+                Ok(Some(row)) if self.resource_key == Some(finished.title_key) => {
+                    if let ResourceLoad::Ready(list) = &mut self.resource_load {
+                        replace_row(&mut list.rows, row);
+                    }
+                }
+                Ok(_) => {}
+                Err(message) => self.action_error = Some(message),
+            }
+        }
+    }
+
     fn action_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
+        self.object_actions.dialog_ui(ctx, p, self.runtime.as_ref());
         if let Some(target) = self.delete_target.clone() {
             let label = match &target {
                 DeleteTarget::Pod { namespace, name } => format!("{namespace}/{name}"),
@@ -10011,6 +10070,26 @@ impl KubecraftApp {
                             });
                         });
                     });
+                if let Some(row) = &row
+                    && let Some(object) = action_target(title_key, row)
+                {
+                    Frame::new()
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 0,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            open_link = self.object_actions.bar_ui(
+                                ui,
+                                p,
+                                self.runtime.as_ref(),
+                                &object,
+                                &row.raw,
+                            );
+                        });
+                }
                 Frame::new()
                     .fill(p.layout_tabs_bg)
                     .inner_margin(Margin::symmetric(16, 6))
@@ -10120,7 +10199,7 @@ impl KubecraftApp {
                                 timezone,
                                 title_key != "nav-events",
                             );
-                            open_link = link.or(extra);
+                            open_link = open_link.take().or(link).or(extra);
                         });
                     });
                 }
@@ -11753,6 +11832,7 @@ impl eframe::App for KubecraftApp {
         if self.mcp_saving {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
+        self.poll_object_actions();
         if let Some(refresh) = self.action_refresh.take() {
             match refresh {
                 ActionRefresh::Pods => self.start_load(ui.ctx()),
@@ -14466,6 +14546,30 @@ mod tests {
             filtered_resources(&rows, Some("payments"), "worker").len(),
             0
         );
+    }
+
+    #[test]
+    fn an_action_result_replaces_its_row_unless_the_watch_is_ahead() {
+        let row = |uid: &str, generation: i64, paused: bool| ResourceRow {
+            name: "web".to_owned(),
+            namespace: Some("shop".to_owned()),
+            age: String::new(),
+            cells: Vec::new(),
+            raw: serde_json::json!({
+                "metadata": {"uid": uid, "generation": generation},
+                "spec": {"paused": paused}
+            }),
+        };
+        let mut rows = vec![row("a", 2, false), row("b", 2, false)];
+        replace_row(&mut rows, row("b", 3, true));
+        assert_eq!(rows[0].raw["spec"]["paused"], false);
+        assert_eq!(rows[1].raw["spec"]["paused"], true);
+        replace_row(&mut rows, row("b", 2, false));
+        assert_eq!(rows[1].raw["metadata"]["generation"], 3);
+        let mut same_generation = row("b", 3, true);
+        same_generation.raw["status"] = serde_json::json!({"readyReplicas": 0});
+        replace_row(&mut rows, same_generation);
+        assert!(rows[1].raw.get("status").is_none());
     }
 
     #[test]

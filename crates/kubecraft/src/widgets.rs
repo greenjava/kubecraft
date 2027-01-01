@@ -28,6 +28,8 @@ pub mod emoji {
     pub const DELETE: &str = "🗑";
     pub const REFRESH: &str = "🔄";
     pub const RUN: &str = "▶";
+    pub const PAUSE: &str = "⏸";
+    pub const TRIGGER: &str = "⚡";
     pub const SAVE: &str = "💾";
     pub const OPEN_FILE: &str = "📂";
     pub const UNDO: &str = "↩";
@@ -73,6 +75,8 @@ pub mod emoji {
         DELETE,
         REFRESH,
         RUN,
+        PAUSE,
+        TRIGGER,
         SAVE,
         OPEN_FILE,
         UNDO,

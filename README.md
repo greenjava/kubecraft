@@ -183,6 +183,15 @@ bar is kept.
 - **Actions**: delete pods and resources with a confirmation dialog, scale Deployments,
   Stateful Sets, Replica Sets and Replication Controllers, and edit/save a resource YAML
   from the details drawer.
+- **Workload actions**: the details drawer restarts Deployments, Stateful Sets and Daemon
+  Sets, rolls a Deployment back to a revision chosen from its Replica Sets (age, images and
+  change cause), pauses and resumes its rollout, and suspends, resumes or triggers a Cron
+  Job. They write the same fields as `kubectl rollout` and `kubectl create job --from`.
+  Restart, rollback and trigger ask for confirmation; a paused Deployment has to be resumed
+  before a restart or a rollback. Kubecraft reports that the request was accepted and does
+  not wait for the rollout to finish. Trigger needs the `get` verb on `cronjobs` and `create`
+  on `jobs`. The other actions need `patch` on the workload, plus `get` for restart and
+  rollback, and `list` on `replicasets` for rollback.
 - **MCP server**: `kubecraft mcp --stdio` exposes read and write Kubernetes tools
   (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`, `list_pod_metrics`,
   `apply_resource`, `scale_resource`, `delete_resource`, `exec_pod`, `port_forward`,

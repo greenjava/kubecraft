@@ -127,6 +127,20 @@ still missing on Windows and macOS.
 
 `kubecraft-core::actions` deletes pods and built-in resources, patches `spec.replicas`
 for workloads, and replaces resources from edited YAML through dynamic Kubernetes APIs.
+
+`kubecraft-core::object_actions` holds the one-click actions of the details drawer.
+`ObjectAction::offered` maps a page and the state of an object to its actions and `run`
+performs one within 30 seconds. Changes are JSON merge patches that carry the UID of the
+object on screen, so an object recreated under the same name is refused. A rollback reads the
+Deployment and the ReplicaSets it controls, sends the difference between the two pod templates
+without the `pod-template-hash` label, with the `resourceVersion` it read, and reads again
+after a conflict. A trigger creates a Job owned by the Cron Job with the
+`cronjob.kubernetes.io/instantiate: manual` annotation. Forbidden requests name the missing
+verb, resource and namespace. `kubecraft/src/object_actions.rs` draws the action bar and the
+dialogs, runs actions on Tokio, and drops results of a context that is no longer open. To add
+an action, for another kind too, add an `ObjectAction` variant, its arms in `offered` and
+`run_with`, and its `wording`; the bar, the confirmation and the progress come with it.
+
 `kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
 the configured Helm binary, defaulting to `helm` from `PATH` (`list --all-namespaces --all
 -o json` and `repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
