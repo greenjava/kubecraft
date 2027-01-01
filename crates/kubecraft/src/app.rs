@@ -49,6 +49,7 @@ use crate::charts::{
     donut_chart, legend_row, time_series_chart,
 };
 use crate::details;
+use crate::drain::CloseChoice;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::object_actions::{Cluster, ObjectActions};
@@ -11794,7 +11795,10 @@ impl eframe::App for KubecraftApp {
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
-            if self.mcp_save_blocking() {
+            if self.object_actions.hold_close() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.mcp_save_blocking() {
                 self.close_after_mcp_save = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11879,6 +11883,11 @@ impl eframe::App for KubecraftApp {
             .frame(Frame::new().fill(p.layout_bg).inner_margin(top_bar_margin))
             .show(ui, |ui| self.top_bar(ui, &p));
         self.updates.notice(ui, &p);
+        match self.object_actions.drain_ui(ui, &p, self.runtime.as_ref()) {
+            Some(CloseChoice::Close) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(CloseChoice::Stay) => updates::set_restart(&self.restart, None),
+            None => {}
+        }
 
         egui::Panel::bottom("status-bar")
             .frame(

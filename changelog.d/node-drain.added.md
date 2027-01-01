@@ -1,0 +1,1 @@
+Cordon, uncordon and drain nodes from the details drawer. A drain previews the pods to evict, respects PodDisruptionBudgets, shows the progress of each pod and can be stopped. The node list shows whether scheduling is disabled.

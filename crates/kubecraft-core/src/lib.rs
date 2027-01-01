@@ -6,6 +6,7 @@
 pub mod actions;
 pub mod config;
 pub mod details;
+pub mod drain;
 pub mod error;
 pub mod exec;
 pub mod favorites;

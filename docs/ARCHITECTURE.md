@@ -141,6 +141,23 @@ dialogs, runs actions on Tokio, and drops results of a context that is no longer
 an action, for another kind too, add an `ObjectAction` variant, its arms in `offered` and
 `run_with`, and its `wording`; the bar, the confirmation and the progress come with it.
 
+`kubecraft-core::drain` drains a node. `plan` lists its pods and sorts them with the rules of
+`kubectl drain`; unlike kubectl it does not check that the DaemonSet of a pod still exists.
+`drain` cordons the node, plans again, and stops before any eviction when a pod needs a choice
+that was not made. It then sends evictions (`pods/eviction`, at most 10 at once) with the UID of
+each pod, and lists the pods of the node every 2 seconds until they are gone. Answers 429, 502,
+503 and 504, conflicts, lost connections and namespaces being deleted are tried again after
+5 seconds, or after the delay the server asks for, up to 60; other errors fail that pod and the
+others go on. Its client does not use the retries of `kube`, which would hide the refusals of a
+PodDisruptionBudget. The time limit covers the whole drain and each request has 30 seconds.
+
+The drain only exists in the future that `drain` returns, and sending or dropping its `stop`
+ends it. `crates/kubecraft/src/drain.rs` owns that sender, so the drain cannot outlive what
+shows it: a dialog, or a notice on every page while the dialog is hidden. Leaving the context
+drops the sender and shows how far the drain went; closing the window is held until the user
+stops the drain or keeps it. A request in flight at that moment may still take effect, which the
+dialog shows as an unknown answer.
+
 `kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
 the configured Helm binary, defaulting to `helm` from `PATH` (`list --all-namespaces --all
 -o json` and `repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,

@@ -14,6 +14,7 @@ use kubecraft_core::{ResourceLink, ResourceRow};
 use kubecraft_l10n::{text as t, text_with_args};
 use tokio::runtime::Runtime;
 
+use crate::drain::{CloseChoice, Drains};
 use crate::theme::{Palette, text};
 use crate::widgets::{self, ButtonKind, Level, emoji};
 
@@ -91,6 +92,20 @@ fn wording(action: ObjectAction) -> Wording {
             "object-action-trigger-done",
             Some("object-action-trigger-confirm"),
         ),
+        ObjectAction::Cordon => (
+            emoji::CORDON,
+            "object-action-cordon",
+            "object-action-cordon-running",
+            "object-action-cordon-done",
+            None,
+        ),
+        ObjectAction::Uncordon => (
+            emoji::SUCCESS,
+            "object-action-uncordon",
+            "object-action-uncordon-running",
+            "object-action-uncordon-done",
+            None,
+        ),
     };
     Wording {
         emoji,
@@ -143,6 +158,7 @@ pub struct ObjectActions {
     cluster: Option<Cluster>,
     runs: Vec<ActionRun>,
     dialog: Option<Dialog>,
+    drains: Drains,
 }
 
 impl Default for ObjectActions {
@@ -155,20 +171,28 @@ impl Default for ObjectActions {
             cluster: None,
             runs: Vec::new(),
             dialog: None,
+            drains: Drains::default(),
         }
     }
 }
 
 impl ObjectActions {
     /// Takes the results that arrived. Those of another context than `cluster` are dropped;
-    /// a request already sent is not interrupted.
+    /// a request already sent is not interrupted, but a drain is stopped.
     pub fn poll(&mut self, cluster: Option<Cluster>) -> Vec<Finished> {
         if self.cluster != cluster {
             self.cluster = cluster;
             self.runs.clear();
             self.dialog = None;
+            self.drains.leave_context();
         }
         let mut finished = Vec::new();
+        if let Some(node) = self.drains.poll(self.cluster.as_ref()) {
+            finished.push(Finished {
+                title_key: "nav-nodes",
+                result: Ok(Some(node)),
+            });
+        }
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Finished(id, result) => finished.extend(self.finish(id, result)),
@@ -213,6 +237,22 @@ impl ObjectActions {
             }
         };
         Some(Finished { title_key, result })
+    }
+
+    /// Whether the window has to stay open because a drain runs; asks what to do with it.
+    pub fn hold_close(&mut self) -> bool {
+        self.drains.hold_close()
+    }
+
+    /// Draws the running drain, on every page. Returns the answer to
+    /// [`ObjectActions::hold_close`] once there is one.
+    pub fn drain_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        runtime: Option<&Runtime>,
+    ) -> Option<CloseChoice> {
+        self.drains.ui(ui, p, runtime, self.cluster.as_ref())
     }
 
     fn next_id(&mut self) -> u64 {
@@ -310,8 +350,10 @@ impl ObjectActions {
         let busy = self
             .runs
             .iter()
-            .any(|run| run.object == *object && matches!(run.state, RunState::Running));
+            .any(|run| run.object == *object && matches!(run.state, RunState::Running))
+            || self.drains.is_draining(object);
         let mut clicked = None;
+        let mut open_drain = false;
         ui.horizontal_wrapped(|ui| {
             for action in offered {
                 let wording = wording(action);
@@ -326,7 +368,16 @@ impl ObjectActions {
                     clicked = Some(action);
                 }
             }
+            if object.title_key == "nav-nodes" {
+                open_drain = self.drains.button_ui(ui, p, !busy);
+            }
         });
+        if open_drain {
+            // A drain cordons the node, so the result of an earlier action no longer holds.
+            self.runs.retain(|run| run.object != *object);
+            let cluster = self.cluster.as_ref();
+            self.drains.open(ui.ctx(), runtime, cluster, object.clone());
+        }
         if let Some(action) = clicked {
             let on_delete = raw
                 .pointer("/spec/updateStrategy/type")
@@ -466,7 +517,7 @@ fn revisions_ui(ui: &mut egui::Ui, p: &Palette, revisions: &Revisions, picked: &
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn cluster(context: &str) -> Option<Cluster> {
@@ -497,7 +548,7 @@ mod tests {
     }
 
     /// Labels of one frame, with whether the widget is disabled.
-    fn labels(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, bool)> {
+    pub(crate) fn labels(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, bool)> {
         assert!(kubecraft_l10n::set_language("en"));
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -553,6 +604,8 @@ mod tests {
                 ObjectAction::SuspendCronJob,
                 ObjectAction::ResumeCronJob,
                 ObjectAction::TriggerCronJob,
+                ObjectAction::Cordon,
+                ObjectAction::Uncordon,
             ] {
                 let wording = wording(action);
                 for key in [

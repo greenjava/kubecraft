@@ -93,7 +93,7 @@ pub fn resource_def(title_key: &'static str) -> Option<ResourceDef> {
             kind: "Node",
             plural: "nodes",
             namespaced: false,
-            columns: &["col-status", "col-roles", "col-version"],
+            columns: &["col-status", "col-scheduling", "col-roles", "col-version"],
             cells: nodes_cells,
         },
         "nav-namespaces" => ResourceDef {
@@ -1027,6 +1027,11 @@ fn nodes_cells(raw: &Value) -> Vec<ResourceCell> {
         } else {
             toned("NotReady", Tone::Error)
         },
+        if bool_at(raw, &["spec", "unschedulable"]) == Some(true) {
+            toned("Disabled", Tone::Warning)
+        } else {
+            plain("Enabled".to_owned())
+        },
         plain(join_or_dash(&roles)),
         plain(
             text_at(raw, &["status", "nodeInfo", "kubeletVersion"])
@@ -1584,8 +1589,16 @@ mod tests {
         let cells = nodes_cells(&raw);
         assert_eq!(cells[0].text, "Ready");
         assert_eq!(cells[0].tone, Tone::Success);
-        assert_eq!(cells[1].text, "control-plane");
-        assert_eq!(cells[2].text, "v1.34.1");
+        assert_eq!(cells[1].text, "Enabled");
+        assert_eq!(cells[2].text, "control-plane");
+        assert_eq!(cells[3].text, "v1.34.1");
+    }
+
+    #[test]
+    fn a_cordoned_node_shows_that_scheduling_is_disabled() {
+        let cells = nodes_cells(&serde_json::json!({"spec": {"unschedulable": true}}));
+        assert_eq!(cells[1].text, "Disabled");
+        assert_eq!(cells[1].tone, Tone::Warning);
     }
 
     #[test]

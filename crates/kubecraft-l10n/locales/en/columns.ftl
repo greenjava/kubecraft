@@ -2,6 +2,7 @@ col-name = Name
 col-namespace = Namespace
 col-age = Age
 col-status = Status
+col-scheduling = Scheduling
 col-roles = Roles
 col-version = Version
 col-ready = Ready
