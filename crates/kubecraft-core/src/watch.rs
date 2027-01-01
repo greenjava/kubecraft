@@ -10,6 +10,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, ListParams, WatchEvent, WatchParams};
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 
 use crate::error::CoreError;
 use crate::pods::PodRow;
@@ -20,6 +21,9 @@ use crate::scope::{ListScope, namespaced_api};
 const REPORT_AFTER: u32 = 3;
 const RETRY_MIN: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Shortest time between two snapshots. Each one copies every row, so a burst of events, such
+/// as the deletion of many objects, must not send one per event.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
 
 /// What a watch tells its owner.
 #[derive(Clone, Debug, PartialEq)]
@@ -224,23 +228,43 @@ where
     if health.recovered() {
         on_update(WatchUpdate::Recovered);
     }
-    while let Some(event) = stream.next().await {
-        match event.map_err(CoreError::from_kube)? {
-            WatchEvent::Added(object) | WatchEvent::Modified(object) => {
+    let mut sent = Instant::now();
+    let mut changed = false;
+    let result = loop {
+        let due = sent + SNAPSHOT_INTERVAL;
+        if changed && Instant::now() >= due {
+            on_update(all(&rows));
+            sent = Instant::now();
+            changed = false;
+        }
+        let event = if changed {
+            match tokio::time::timeout_at(due, stream.next()).await {
+                Ok(event) => event,
+                Err(_) => continue,
+            }
+        } else {
+            stream.next().await
+        };
+        match event {
+            None => break Ok(()),
+            Some(Err(error)) => break Err(CoreError::from_kube(error)),
+            Some(Ok(WatchEvent::Added(object) | WatchEvent::Modified(object))) => {
                 let row = to_row(object);
                 rows.insert(key(&row), row);
-                on_update(all(&rows));
+                changed = true;
             }
-            WatchEvent::Deleted(object) => {
-                rows.remove(&key(&to_row(object)));
-                on_update(all(&rows));
+            Some(Ok(WatchEvent::Deleted(object))) => {
+                changed |= rows.remove(&key(&to_row(object))).is_some();
             }
-            WatchEvent::Bookmark(_) => {}
+            Some(Ok(WatchEvent::Bookmark(_))) => {}
             // Usually an expired resource version: list again.
-            WatchEvent::Error(_) => return Ok(()),
+            Some(Ok(WatchEvent::Error(_))) => break Ok(()),
         }
+    };
+    if changed {
+        on_update(all(&rows));
     }
-    Ok(())
+    result
 }
 
 /// Consecutive failures of a watch, and whether its owner knows about them.
@@ -398,6 +422,38 @@ pub(crate) mod tests {
             .await
             .expect("stops promptly")
             .expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_events_is_sent_as_one_snapshot() {
+        let (_dir, kubeconfig, _requested) = api_server(|path| {
+            if path.contains("watch=true") {
+                let event = |index: usize| {
+                    let object = format!(
+                        r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"web-{index}","namespace":"shop"}}}}"#
+                    );
+                    format!("{{\"type\":\"ADDED\",\"object\":{object}}}\n")
+                };
+                (200, (0..500).map(event).collect())
+            } else {
+                (200, LIST.to_owned())
+            }
+        })
+        .await;
+        let (stop, mut updates, _task) = start(kubeconfig, ListScope::Cluster);
+        let mut snapshots = 0;
+        loop {
+            let WatchUpdate::Snapshot(rows) = next(&mut updates).await else {
+                panic!("expected a snapshot");
+            };
+            snapshots += 1;
+            // The last state always arrives.
+            if rows.len() == 501 {
+                break;
+            }
+        }
+        assert!(snapshots < 20, "{snapshots} snapshots for 500 events");
+        stop.send(true).expect("running");
     }
 
     #[tokio::test]

@@ -1,0 +1,1 @@
+Sort pods, resources, custom resources and Helm releases by any column, with ages, counts, ratios, quantities and versions compared by value, and select several rows to delete or scale them together: the confirmation lists every object, each one gets its own result, and failures can be retried.

@@ -73,6 +73,19 @@ impl PrinterColumn {
         ResourceCell { text, tone }
     }
 
+    pub(crate) fn is_date(&self) -> bool {
+        self.kind == ColumnType::Date
+    }
+
+    /// The first time this column has for `object`, in seconds since the Unix epoch.
+    pub(crate) fn time(&self, object: &Value) -> Option<i64> {
+        self.path
+            .as_ref()?
+            .find(object)
+            .into_iter()
+            .find_map(|value| crate::sort::timestamp(value.as_str()?))
+    }
+
     fn text(&self, value: &Value) -> Option<String> {
         match value {
             Value::Null => None,

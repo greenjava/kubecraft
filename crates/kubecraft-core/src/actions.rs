@@ -245,7 +245,7 @@ fn strip_create_fields(value: &mut serde_json::Value) {
 
 /// Builds the merge patch used to scale a workload, optionally carrying optimistic
 /// concurrency preconditions from the approved state.
-fn scale_merge_patch(
+pub(crate) fn scale_merge_patch(
     replicas: i32,
     expected_uid: Option<&str>,
     expected_resource_version: Option<&str>,

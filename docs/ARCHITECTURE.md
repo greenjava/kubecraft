@@ -93,6 +93,31 @@ with to the current one: a new version or other columns load the list again and 
 selection, and a removed definition closes the list, its watch and the drawer. YAML without
 edits follows the new version; edited YAML stays, with a warning and a button to reload it.
 
+## Sorting, selection and bulk actions
+
+`kubecraft-core::sort` turns a column into one `SortValue` per row. Ages and dates are read from
+the object, since their cells are rounded; the other cells are parsed. Version and chart columns
+have a fixed type, and any other column is a number, quantity, duration, percentage, ratio or
+version only if all of its values are. Everything else is text, compared with the numbers inside
+it. A sort names its column (`SortColumn`), so it survives a custom resource definition that
+changes its columns; while the column is missing the default order is used.
+
+`crates/kubecraft/src/table.rs` draws the pod table and the generic one. `Tables::refresh`
+filters and sorts only when the list, filter, namespace or sort changed, and keeps positions in
+the list; the code that stores a new list or edits its rows has to call `list_changed`. Above 200
+rows only those near the visible ones are drawn. The selection is a set of `ObjectId`s (namespace,
+name and UID): each new list drops the ones that are gone, and another context, page or namespace
+clears it.
+
+`kubecraft-core::bulk` runs one `BulkAction` on many objects of a `ResourceKind`, eight at a time
+with 30 seconds each, and reports every result by position. Requests carry the UID, so an object
+recreated under the same name is reported as replaced and not touched; an object without a UID is
+refused. Stopping, or opening another context, starts no further request but waits for those
+already sent.
+`crates/kubecraft/src/bulk.rs` has the bar below the table and the dialog. To add an action, such
+as a restart, add a `BulkAction` variant, its kinds in `offered`, its request in `apply` and its
+wording in `wording`; confirmation, progress, results and retry follow.
+
 ## Details drawer
 
 `kubecraft-core::details` describes one object for the drawer. `describe` is a pure function
@@ -281,9 +306,10 @@ a declared TCP port keep a manual custom TCP port action.
 
 `kubecraft-core::watch` lists a resource, keeps a map keyed by namespace/name, consumes
 Kubernetes watch events, pushes snapshots to the UI and reconnects after stream closure.
-Its engine, `watch_objects`, takes any `kube::Api` handle; it reports a refused request at
-once and other errors after three failures in a row, retries after 2 to 30 seconds and
-tells when live updates work again. The app runs at most one watch for the active
+Its engine, `watch_objects`, takes any `kube::Api` handle; it sends at most one snapshot every
+200 ms however many events arrive, because each one copies the whole list. It reports a
+refused request at once and other errors after three failures in a row, retries after 2 to
+30 seconds and tells when live updates work again. The app runs at most one watch for the active
 context/page/namespace behind a `tokio::sync::watch` stop channel.
 
 `kubecraft-core::scope` decides which namespaces a request covers. A `ScopeRequest` holds the

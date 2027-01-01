@@ -36,6 +36,7 @@ use kubecraft_core::preferences::{Preferences, ThemeMode};
 use kubecraft_core::prometheus::{
     HistoryMetric, HistoryTarget, PrometheusEndpoint, PrometheusSetting, SeriesKind,
 };
+use kubecraft_core::sort::{SortColumn, SortValue};
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::watch::WatchUpdate;
 use kubecraft_core::{
@@ -46,6 +47,7 @@ use kubecraft_core::{
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
+use crate::bulk::{self, Bulk};
 use crate::charts::{
     ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
     donut_chart, legend_row, time_series_chart,
@@ -59,6 +61,7 @@ use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::object_actions::{Cluster, ObjectActions};
 use crate::pod_logs::{self, LogTarget, PodLogs};
 use crate::releases::{self, Releases};
+use crate::table::{self, Column, Row, Table, Tables};
 use crate::theme::{self, Palette, radius, text};
 use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
@@ -2188,6 +2191,8 @@ pub struct KubecraftApp {
     config_fingerprint: ConfigFingerprint,
     updates: Updates,
     releases: Releases,
+    tables: Tables,
+    bulk: Bulk,
     custom: CustomResources,
     restart: RestartSlot,
 }
@@ -2920,6 +2925,8 @@ impl KubecraftApp {
             config_fingerprint: Vec::new(),
             updates: Updates::default(),
             releases: Releases::default(),
+            tables: Tables::default(),
+            bulk: Bulk::default(),
             custom: CustomResources::default(),
             restart: options.restart,
         };
@@ -3073,6 +3080,8 @@ impl KubecraftApp {
             if !kubecraft_l10n::set_language(effective_language) {
                 let _ = kubecraft_l10n::set_language("en");
             }
+            // Filters and sorts can read translated cells.
+            self.tables.list_changed();
         }
         if previous.theme != self.preferences.theme {
             let effective_theme = self.theme_override.unwrap_or(self.preferences.theme);
@@ -3905,6 +3914,7 @@ impl KubecraftApp {
                             self.selected_resource = None;
                         }
                         self.resource_load = ResourceLoad::Ready(list);
+                        self.tables.list_changed();
                     }
                 }
                 WorkerEvent::ResourcesFailed {
@@ -4080,6 +4090,7 @@ impl KubecraftApp {
                             self.selected_resource = None;
                         }
                         self.resource_load = ResourceLoad::Ready(list);
+                        self.tables.list_changed();
                     }
                 }
                 WorkerEvent::DetailsLoaded { request, result } => {
@@ -4531,6 +4542,7 @@ impl KubecraftApp {
             self.selected_pod = None;
         }
         self.connection = LoadState::Ready(pods);
+        self.tables.list_changed();
     }
 
     fn stop_watch(&mut self) {
@@ -5781,6 +5793,7 @@ impl KubecraftApp {
                 Ok(Some(row)) if self.resource_key == Some(finished.title_key) => {
                     if let ResourceLoad::Ready(list) = &mut self.resource_load {
                         replace_row(&mut list.rows, row);
+                        self.tables.list_changed();
                     }
                 }
                 Ok(_) => {}
@@ -8216,13 +8229,13 @@ impl KubecraftApp {
                     });
                 } else {
                     self.list_notices(ui, p, "nav-pods");
+                    self.refresh_table();
+                    self.selection_bar(ui, p, "nav-pods");
                     let clicked = {
                         let LoadState::Ready(pods) = &self.connection else {
                             return;
                         };
-                        let filtered =
-                            filtered_pods(pods, self.namespace_filter.as_deref(), &self.pod_filter);
-                        pods_table(ui, p, &filtered, self.selected_pod.as_ref())
+                        pods_table(ui, p, pods, &mut self.tables, self.selected_pod.as_ref())
                     };
                     if clicked.is_some() {
                         self.selected_pod = clicked;
@@ -8238,27 +8251,101 @@ impl KubecraftApp {
         }
     }
 
+    /// Filters and sorts the table of the page if something changed, and follows what is open.
+    fn refresh_table(&mut self) {
+        let Page::Resource(page) = self.page else {
+            return;
+        };
+        self.sync_tables();
+        let query = &self.pod_filter;
+        match (page, &self.connection, &self.resource_load) {
+            ("nav-pods", LoadState::Ready(pods), _) => {
+                let namespace = self.namespace_filter.as_deref();
+                self.tables.refresh(
+                    page,
+                    pods,
+                    (namespace, query),
+                    || filtered_pods(pods, namespace, query),
+                    |column| kubecraft_core::sort::pod_values(pods, column),
+                );
+            }
+            (_, _, ResourceLoad::Ready(list)) if page != "nav-pods" => {
+                let namespace = self.namespace_filter.as_deref().filter(|_| list.namespaced);
+                let kind = self.custom.loaded_kind();
+                self.tables.refresh(
+                    page,
+                    &list.rows,
+                    (namespace, query),
+                    || filtered_resources(list, namespace, query),
+                    |column| sort_values(kind, list, column),
+                );
+            }
+            _ => self.tables.no_list(),
+        }
+    }
+
+    /// Clears the selection when something else is open, and stops the action on another
+    /// context.
+    fn sync_tables(&mut self) {
+        let context_changed = self.tables.sync(table::Scope {
+            context: self
+                .selected
+                .as_ref()
+                .map(|active| (active.name.clone(), context_source_path(&active.source))),
+            page: self.page,
+            namespace: self.namespace_filter.clone(),
+        });
+        if context_changed {
+            self.bulk.reset();
+        }
+    }
+
+    /// Offers the actions on the selected rows, and asks to confirm the one that is picked.
+    fn selection_bar(&mut self, ui: &mut egui::Ui, p: &Palette, page: &'static str) {
+        let (Some(kind), Some(active)) = (self.custom.kind(page), self.selected.clone()) else {
+            return;
+        };
+        let Some(action) = bulk::bar(ui, p, &mut self.tables, &kind) else {
+            return;
+        };
+        let items = match (page, &self.connection, &self.resource_load) {
+            ("nav-pods", LoadState::Ready(pods), _) => bulk::items(&self.tables, pods, |_| None),
+            (_, _, ResourceLoad::Ready(list)) => {
+                bulk::items(&self.tables, &list.rows, bulk::replicas)
+            }
+            _ => return,
+        };
+        self.bulk.open(
+            action,
+            bulk::Target {
+                kind,
+                page,
+                title: self.custom.full_title(page),
+                context: active.name,
+                kubeconfig: context_source_path(&active.source),
+                items,
+            },
+        );
+    }
+
+    /// Takes the results of the action on several rows, and reads the list again at its end.
+    fn poll_bulk(&mut self) {
+        self.sync_tables();
+        if let Some(finished) = self.bulk.poll() {
+            self.tables.deselect(&finished.done);
+            if !finished.done.is_empty() {
+                self.action_refresh = Some(match finished.page {
+                    "nav-pods" => ActionRefresh::Pods,
+                    page => ActionRefresh::Resource(page),
+                });
+            }
+        }
+    }
+
     fn resource_toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let namespaced = self.page_is_namespaced(self.page);
-        let namespace_filter = if namespaced {
-            self.namespace_filter.as_deref()
-        } else {
-            None
-        };
-        let count = match self.page {
-            Page::Resource("nav-pods") => match &self.connection {
-                LoadState::Ready(pods) => {
-                    filtered_pods(pods, namespace_filter, &self.pod_filter).len()
-                }
-                _ => 0,
-            },
-            _ => match &self.resource_load {
-                ResourceLoad::Ready(list) => {
-                    filtered_resources(list, namespace_filter, &self.pod_filter).len()
-                }
-                _ => 0,
-            },
-        };
+        self.refresh_table();
+        let count = self.tables.shown();
         let loading = match self.page {
             Page::Resource("nav-pods") => matches!(self.connection, LoadState::Loading),
             _ => matches!(self.resource_load, ResourceLoad::Loading),
@@ -10226,23 +10313,18 @@ impl KubecraftApp {
                     widgets::empty_state(ui, p, emoji::STOPPED, &t("status-idle"));
                 } else {
                     self.list_notices(ui, p, title_key);
+                    self.refresh_table();
+                    self.selection_bar(ui, p, title_key);
                     let clicked = {
                         let ResourceLoad::Ready(list) = &self.resource_load else {
                             return;
                         };
-                        let namespace_filter = if list.namespaced {
-                            self.namespace_filter.as_deref()
-                        } else {
-                            None
-                        };
-                        let filtered = filtered_resources(list, namespace_filter, &self.pod_filter);
                         resources_table(
                             ui,
                             p,
-                            &list.columns,
-                            list.namespaced,
-                            list.has_age,
-                            &filtered,
+                            title_key,
+                            list,
+                            &mut self.tables,
                             self.selected_resource.as_ref(),
                         )
                     };
@@ -12087,6 +12169,7 @@ impl eframe::App for KubecraftApp {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         self.poll_object_actions();
+        self.poll_bulk();
         if let Some(refresh) = self.action_refresh.take() {
             match refresh {
                 ActionRefresh::Pods => self.start_load(ui.ctx()),
@@ -12269,6 +12352,7 @@ impl eframe::App for KubecraftApp {
         self.action_dialogs(ui.ctx(), &p);
         let setup = release_setup(self.runtime.as_ref(), &self.preferences);
         self.releases.dialog_ui(ui.ctx(), &p, &setup);
+        self.bulk.show(ui.ctx(), &p, self.runtime.as_ref());
         self.settings_dialog(ui.ctx(), &p);
         self.update_dialog(ui.ctx(), &p);
     }
@@ -14406,16 +14490,38 @@ fn cell_text<'a>(column: &DetailLabel, cell: &'a ResourceCell) -> Cow<'a, str> {
     }
 }
 
-fn filtered_resources<'a>(
-    list: &'a ResourceList,
-    namespace: Option<&str>,
-    filter: &str,
-) -> Vec<&'a ResourceRow> {
+/// What a column of the page is sorted by: the words on screen where they are Kubecraft's own.
+fn sort_values(
+    kind: Option<&kubecraft_core::custom::CustomKind>,
+    list: &ResourceList,
+    column: &SortColumn,
+) -> Option<Vec<SortValue>> {
+    if let SortColumn::Kind(label) = column {
+        let index = list.columns.iter().position(|column| column == label)?;
+        let cells = || list.rows.iter().map(|row| row.cells.get(index));
+        if cells()
+            .flatten()
+            .any(|cell| cell_message(label, cell).is_some())
+        {
+            let value = |cell: Option<&ResourceCell>| {
+                cell.map_or(SortValue::Missing, |cell| {
+                    SortValue::text(&cell_text(label, cell))
+                })
+            };
+            return Some(cells().map(value).collect());
+        }
+    }
+    kubecraft_core::sort::resource_values(kind, list, column)
+}
+
+/// The positions of the rows that pass the filters.
+fn filtered_resources(list: &ResourceList, namespace: Option<&str>, filter: &str) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
     list.rows
         .iter()
-        .filter(|row| namespace.is_none_or(|wanted| row.namespace.as_deref() == Some(wanted)))
-        .filter(|row| {
+        .enumerate()
+        .filter(|(_, row)| namespace.is_none_or(|wanted| row.namespace.as_deref() == Some(wanted)))
+        .filter(|(_, row)| {
             query.is_empty()
                 || row.name.to_lowercase().contains(&query)
                 || row
@@ -14429,6 +14535,7 @@ fn filtered_resources<'a>(
                     .zip(&row.cells)
                     .any(|(key, cell)| cell_text(key, cell).to_lowercase().contains(&query))
         })
+        .map(|(index, _)| index)
         .collect()
 }
 
@@ -14448,213 +14555,128 @@ fn column_width(key: &str) -> f32 {
 fn resources_table(
     ui: &mut egui::Ui,
     p: &Palette,
-    columns: &[DetailLabel],
-    namespaced: bool,
-    has_age: bool,
-    rows: &[&ResourceRow],
+    page: &'static str,
+    list: &ResourceList,
+    tables: &mut Tables,
     selected: Option<&ResourceKey>,
 ) -> Option<ResourceKey> {
-    const PAD: f32 = 16.0;
-    let mut other: Vec<(String, f32)> = Vec::new();
-    if namespaced {
-        other.push((t("col-namespace"), 150.0));
+    let mut columns = vec![Column::new(SortColumn::Name, t("col-name"), 180.0)];
+    if list.namespaced {
+        columns.push(Column::new(
+            SortColumn::Namespace,
+            t("col-namespace"),
+            150.0,
+        ));
     }
-    for (index, key) in columns.iter().enumerate() {
-        let width = match key {
+    for (index, label) in list.columns.iter().enumerate() {
+        let width = match label {
             DetailLabel::Key(key) => column_width(key),
-            DetailLabel::Name(name) => custom::column_width(name, index, rows),
+            DetailLabel::Name(name) => custom::column_width(name, index, &list.rows),
         };
-        other.push((details::label_text(key), width));
+        let key = SortColumn::Kind(label.clone());
+        columns.push(Column::new(key, details::label_text(label), width));
     }
-    if has_age {
-        other.push((t("col-age"), 70.0));
+    if list.has_age {
+        columns.push(Column::new(SortColumn::Age, t("col-age"), 70.0));
     }
-    let fixed: f32 = other.iter().map(|(_, width)| *width).sum();
-    let table_width = ui.available_width().max(PAD * 2.0 + 180.0 + fixed);
-    let name_width = (table_width - PAD * 2.0 - fixed).max(180.0);
-
-    let mut clicked = None;
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(table_width);
-            ui.set_max_width(table_width);
-
-            let headings: Vec<String> = std::iter::once(t("col-name"))
-                .chain(other.iter().map(|(heading, _)| heading.clone()))
-                .collect();
-            let widths: Vec<f32> = std::iter::once(name_width)
-                .chain(other.iter().map(|(_, width)| *width))
-                .collect();
-            let header_rect = widgets::table_header(ui, p, table_width);
-            {
-                let mut x = header_rect.left() + PAD;
-                for (heading, width) in headings.iter().zip(&widths) {
-                    let cell = Rect::from_min_size(
-                        pos2(x, header_rect.top()),
-                        vec2(*width, header_rect.height()),
-                    );
-                    widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
-                    x += width;
-                }
-            }
-
-            if rows.is_empty() {
-                widgets::empty_state(ui, p, emoji::SEARCH, &t("no-resources"));
-                return;
-            }
-
-            for (index, row) in rows.iter().enumerate() {
-                let is_selected = selected.is_some_and(|(namespace, name)| {
-                    namespace == &row.namespace && name == &row.name
-                });
-                let (rect, response) =
-                    widgets::table_row(ui, p, table_width, index, is_selected, &row.name);
-                let name_color = p.text_accent;
-                let mut x = rect.left() + PAD;
-                let mut column = 0;
-                let mut draw = |text: &str, color: Color32, width: f32| {
-                    let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
-                    widgets::cell(ui, rect, cell, text, color);
-                    x += width;
-                };
-                draw(&row.name, name_color, widths[column]);
-                column += 1;
-                if namespaced {
-                    draw(
-                        row.namespace.as_deref().unwrap_or("—"),
-                        p.text_primary,
-                        widths[column],
-                    );
-                    column += 1;
-                }
-                for (cell_index, key) in columns.iter().enumerate() {
-                    if let Some(cell) = row.cells.get(cell_index) {
-                        draw(
-                            &tone_text(&cell_text(key, cell), cell.tone),
-                            tone_color(p, cell.tone),
-                            widths[column],
-                        );
-                    }
-                    column += 1;
-                }
-                if has_age {
-                    draw(&row.age, p.text_primary, widths[column]);
-                }
-                if response.clicked() {
-                    clicked = Some((row.namespace.clone(), row.name.clone()));
-                }
-            }
-        });
-    clicked
+    let table = Table {
+        page,
+        columns: &columns,
+        // Helm pages have no objects to act on.
+        selectable: custom::is_page(page) || resource_def(page).is_some(),
+        empty: (emoji::SEARCH, t("no-resources")),
+    };
+    let clicked = tables.show(ui, p, &table, |index| {
+        let row = &list.rows[index];
+        let mut cells = vec![(row.name.as_str().into(), p.text_accent)];
+        if list.namespaced {
+            let namespace = row.namespace.as_deref().unwrap_or("—");
+            cells.push((namespace.into(), p.text_primary));
+        }
+        for (index, label) in list.columns.iter().enumerate() {
+            cells.push(row.cells.get(index).map_or_else(
+                || ("".into(), p.text_primary),
+                |cell| {
+                    (
+                        tone_text(&cell_text(label, cell), cell.tone).into(),
+                        tone_color(p, cell.tone),
+                    )
+                },
+            ));
+        }
+        if list.has_age {
+            cells.push((row.age.as_str().into(), p.text_primary));
+        }
+        Row {
+            label: row.name.clone(),
+            open: selected
+                .is_some_and(|(namespace, name)| namespace == &row.namespace && name == &row.name),
+            cells,
+        }
+    })?;
+    let row = list.rows.get(clicked)?;
+    Some((row.namespace.clone(), row.name.clone()))
 }
 
-fn filtered_pods<'a>(pods: &'a [PodRow], namespace: Option<&str>, filter: &str) -> Vec<&'a PodRow> {
+fn filtered_pods(pods: &[PodRow], namespace: Option<&str>, filter: &str) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
     pods.iter()
-        .filter(|pod| namespace.is_none_or(|wanted| pod.namespace == wanted))
-        .filter(|pod| {
+        .enumerate()
+        .filter(|(_, pod)| namespace.is_none_or(|wanted| pod.namespace == wanted))
+        .filter(|(_, pod)| {
             query.is_empty()
                 || pod.name.to_lowercase().contains(&query)
                 || pod.namespace.to_lowercase().contains(&query)
                 || pod.phase.to_lowercase().contains(&query)
                 || pod.node.to_lowercase().contains(&query)
         })
+        .map(|(index, _)| index)
         .collect()
 }
 
 fn pods_table(
     ui: &mut egui::Ui,
     p: &Palette,
-    pods: &[&PodRow],
+    pods: &[PodRow],
+    tables: &mut Tables,
     selected: Option<&PodKey>,
 ) -> Option<PodKey> {
-    const PAD: f32 = 16.0;
-    const MIN_TABLE_WIDTH: f32 = 900.0;
-    let widths = [170.0_f32, 70.0, 110.0, 80.0, 170.0, 70.0];
-    let table_width = ui.available_width().max(MIN_TABLE_WIDTH);
-    let name_width = (table_width - PAD * 2.0 - widths.iter().sum::<f32>()).max(160.0);
-    let column_widths = [
-        name_width, widths[0], widths[1], widths[2], widths[3], widths[4], widths[5],
+    let kind = |key| SortColumn::Kind(DetailLabel::Key(key));
+    let columns = [
+        Column::new(SortColumn::Name, t("pod-name"), 160.0),
+        Column::new(SortColumn::Namespace, t("pod-namespace"), 150.0),
+        Column::new(kind("pod-ready"), t("pod-ready"), 70.0),
+        Column::new(kind("pod-status"), t("pod-status"), 110.0),
+        Column::new(kind("pod-restarts"), t("pod-restarts"), 100.0),
+        Column::new(kind("pod-node"), t("pod-node"), 170.0),
+        Column::new(SortColumn::Age, t("pod-age"), 70.0),
     ];
-    let headings = [
-        t("pod-name"),
-        t("pod-namespace"),
-        t("pod-ready"),
-        t("pod-status"),
-        t("pod-restarts"),
-        t("pod-node"),
-        t("pod-age"),
-    ];
-
-    let mut clicked = None;
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(table_width);
-            ui.set_max_width(table_width);
-
-            let header_rect = widgets::table_header(ui, p, table_width);
-            {
-                let mut x = header_rect.left() + PAD;
-                for (heading, width) in headings.iter().zip(column_widths) {
-                    let cell = Rect::from_min_size(
-                        pos2(x, header_rect.top()),
-                        vec2(width, header_rect.height()),
-                    );
-                    widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
-                    x += width;
-                }
-            }
-
-            if pods.is_empty() {
-                widgets::empty_state(ui, p, crate::nav::emoji("nav-pods"), &t("no-pods"));
-                return;
-            }
-
-            for (index, pod) in pods.iter().enumerate() {
-                let is_selected = selected.is_some_and(|(namespace, name)| {
-                    namespace == &pod.namespace && name == &pod.name
-                });
-                let pod_label = format!("{}/{}, {}", pod.namespace, pod.name, pod.phase);
-                let (rect, response) =
-                    widgets::table_row(ui, p, table_width, index, is_selected, &pod_label);
-                let name_color = p.text_accent;
-                let mut x = rect.left() + PAD;
-                let restarts = pod.restarts.to_string();
-                let cells = [
-                    pod.name.as_str(),
-                    pod.namespace.as_str(),
-                    pod.ready.as_str(),
-                    pod.phase.as_str(),
-                    restarts.as_str(),
-                    pod.node.as_str(),
-                    pod.age.as_str(),
-                ];
-                for (column, cell_text) in cells.iter().enumerate() {
-                    let width = column_widths[column];
-                    let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
-                    if column == 3 {
-                        let color = p.phase_color(&pod.phase);
-                        let status =
-                            widgets::with_emoji(widgets::phase_emoji(cell_text), cell_text);
-                        widgets::cell(ui, rect, cell, &status, color);
-                    } else {
-                        let color = if column == 0 {
-                            name_color
-                        } else {
-                            p.text_primary
-                        };
-                        widgets::cell(ui, rect, cell, cell_text, color);
-                    }
-                    x += width;
-                }
-                if response.clicked() {
-                    clicked = Some((pod.namespace.clone(), pod.name.clone()));
-                }
-            }
-        });
-    clicked
+    let table = Table {
+        page: "nav-pods",
+        columns: &columns,
+        selectable: true,
+        empty: (crate::nav::emoji("nav-pods"), t("no-pods")),
+    };
+    let clicked = tables.show(ui, p, &table, |index| {
+        let pod = &pods[index];
+        let status = widgets::with_emoji(widgets::phase_emoji(&pod.phase), &pod.phase);
+        Row {
+            label: format!("{}/{}, {}", pod.namespace, pod.name, pod.phase),
+            open: selected
+                .is_some_and(|(namespace, name)| namespace == &pod.namespace && name == &pod.name),
+            cells: vec![
+                (pod.name.as_str().into(), p.text_accent),
+                (pod.namespace.as_str().into(), p.text_primary),
+                (pod.ready.as_str().into(), p.text_primary),
+                (status.into(), p.phase_color(&pod.phase)),
+                (pod.restarts.to_string().into(), p.text_primary),
+                (pod.node.as_str().into(), p.text_primary),
+                (pod.age.as_str().into(), p.text_primary),
+            ],
+        }
+    })?;
+    let pod = pods.get(clicked)?;
+    Some((pod.namespace.clone(), pod.name.clone()))
 }
 
 fn forward_button(p: &Palette, existing: bool) -> egui::Button<'static> {
@@ -14834,11 +14856,13 @@ mod tests {
         PodRow {
             name: name.to_owned(),
             namespace: namespace.to_owned(),
+            uid: None,
             phase: phase.to_owned(),
             ready: "1/1".to_owned(),
             restarts: 0,
             node: "node-a".to_owned(),
             age: "3d".to_owned(),
+            created: None,
             ports: Vec::new(),
             containers: Vec::new(),
             default_container: None,
@@ -14974,6 +14998,25 @@ mod tests {
         let own = DetailLabel::Name("col-scheduling".to_owned());
         assert_eq!(cell_message(&own, cell), None);
         assert_eq!(cell_text(&own, cell), "Enabled");
+    }
+
+    #[test]
+    fn translated_cells_sort_by_the_words_on_screen() {
+        let label = DetailLabel::Key("col-scheduling");
+        let list = ResourceList {
+            columns: vec![label.clone()],
+            namespaced: false,
+            has_age: true,
+            rows: vec![
+                resource_row("a", None, "Enabled"),
+                resource_row("b", None, "Disabled"),
+            ],
+        };
+        let words = ["scheduling-enabled", "scheduling-disabled"];
+        assert_eq!(
+            sort_values(None, &list, &SortColumn::Kind(label)),
+            Some(words.map(|key| SortValue::text(&t(key))).to_vec())
+        );
     }
 
     #[test]
