@@ -8,6 +8,7 @@ mod charts;
 mod details;
 mod history;
 mod nav;
+mod object_actions;
 mod theme;
 mod updates;
 mod widgets;

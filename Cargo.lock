@@ -2391,6 +2391,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "tokio",
+ "tower",
  "windows-sys 0.61.2",
 ]
 

@@ -14,6 +14,7 @@ pub mod logs;
 pub mod mcp;
 pub mod mcp_runtime;
 pub mod metrics;
+pub mod object_actions;
 pub mod pods;
 pub mod portforward;
 pub mod preferences;

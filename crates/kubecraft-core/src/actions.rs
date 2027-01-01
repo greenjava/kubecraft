@@ -184,7 +184,7 @@ async fn scale_resource_with(
     .map_err(CoreError::from_kube)
 }
 
-fn dynamic_api(
+pub(crate) fn dynamic_api(
     client: Client,
     def: crate::resources::ResourceDef,
     namespace: Option<&str>,
