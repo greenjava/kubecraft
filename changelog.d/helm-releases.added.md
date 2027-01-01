@@ -1,0 +1,1 @@
+Manage Helm releases from their details: read values, manifest, notes and history, upgrade with edited values after a dry-run preview, roll back to a chosen revision, and uninstall. Secret data in manifests stays hidden until asked for.

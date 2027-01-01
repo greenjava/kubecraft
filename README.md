@@ -113,6 +113,13 @@ bar is kept.
   User Management (Service Accounts, Roles, Role Bindings, Cluster Roles, Cluster Role
   Bindings), Helm Releases and Charts (through the configured Helm binary, defaulting to
   `helm` from PATH when installed).
+- **Helm releases**: the drawer of a release shows its supplied and computed values, its
+  manifest with the data of Secrets hidden until asked for, its notes and its history. A
+  release can be rolled back to a chosen revision, uninstalled, or upgraded with edited values
+  and a chosen chart version after a server-side dry run that lists the resources it changes.
+  Helm does not record where a chart came from, so an upgrade asks for its source.
+  Changing a release needs write access to `secrets`, where Helm stores it, and to the
+  resources of its chart.
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Namespace-limited access**: picking a namespace limits lists, watches, pod metrics and

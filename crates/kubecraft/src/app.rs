@@ -21,6 +21,7 @@ use egui::{
     RichText, Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
+use kubecraft_core::helm::release::ReleaseTarget;
 use kubecraft_core::mcp::{
     BlockedClientsChange, ContextPolicy, McpMode, McpPolicy, McpProfile, now_unix,
 };
@@ -56,6 +57,7 @@ use crate::namespaces::{self, ListStatus, Namespaces};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::object_actions::{Cluster, ObjectActions};
 use crate::pod_logs::{self, LogTarget, PodLogs};
+use crate::releases::{self, Releases};
 use crate::theme::{self, Palette, radius, text};
 use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
@@ -184,7 +186,7 @@ fn resolved_extensions_dir(preferences: &Preferences) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn code_editor_ui(
+pub(crate) fn code_editor_ui(
     ui: &mut egui::Ui,
     p: &Palette,
     id_salt: &'static str,
@@ -2183,6 +2185,7 @@ pub struct KubecraftApp {
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
     updates: Updates,
+    releases: Releases,
     restart: RestartSlot,
 }
 
@@ -2912,6 +2915,7 @@ impl KubecraftApp {
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
             updates: Updates::default(),
+            releases: Releases::default(),
             restart: options.restart,
         };
         if let Some(error) = app.port_forward_store_error.clone() {
@@ -5341,6 +5345,30 @@ impl KubecraftApp {
                 );
             }
         }
+    }
+
+    /// The selected Helm release and the `name-version` of its chart.
+    fn release_target(&self) -> Option<(ReleaseTarget, String)> {
+        if self.page != Page::Resource("nav-releases") {
+            return None;
+        }
+        let (namespace, name) = self.selected_resource.clone()?;
+        let context = self.selected.as_ref()?;
+        let ResourceLoad::Ready(list) = &self.resource_load else {
+            return None;
+        };
+        let row = list
+            .rows
+            .iter()
+            .find(|row| row.namespace == namespace && row.name == name)?;
+        let chart = row.raw.get("chart").and_then(|chart| chart.as_str());
+        let target = ReleaseTarget {
+            kubeconfig: context_source_path(&context.source),
+            context: context.name.clone(),
+            namespace: namespace?,
+            name,
+        };
+        Some((target, chart.unwrap_or_default().to_owned()))
     }
 
     /// The object the details drawer shows, if it is open on one.
@@ -11935,6 +11963,11 @@ impl eframe::App for KubecraftApp {
         let automatic_update_check = !cfg!(debug_assertions)
             && !self.preferences_load_failed
             && self.preferences_saved.check_updates;
+        if self.releases.poll() && self.page == Page::Resource("nav-releases") {
+            let selected = self.selected_resource.take();
+            self.start_resource_load(ui.ctx(), "nav-releases");
+            self.pending_selection = selected;
+        }
         self.updates.poll(
             ui.ctx(),
             self.runtime.as_ref(),
@@ -12101,7 +12134,11 @@ impl eframe::App for KubecraftApp {
                             .is_some_and(|active| port_forward_spec_matches(&entry.spec, active))
                 })
             });
-        if pods_details || generic_details || port_forward_details {
+        let release_details = self.release_target();
+        if release_details.is_none() {
+            self.releases.close();
+        }
+        if pods_details || generic_details || port_forward_details || release_details.is_some() {
             egui::Panel::right("details")
                 .resizable(true)
                 .default_size(460.0)
@@ -12119,6 +12156,11 @@ impl eframe::App for KubecraftApp {
                         self.resource_details(ui, &p, key);
                     } else if port_forward_details {
                         self.port_forward_details_ui(ui, &p);
+                    } else if let Some((target, chart)) = &release_details {
+                        let setup = release_setup(self.runtime.as_ref(), &self.preferences);
+                        if self.releases.details_ui(ui, &p, &setup, target, chart) {
+                            self.selected_resource = None;
+                        }
                     }
                 });
         }
@@ -12129,6 +12171,8 @@ impl eframe::App for KubecraftApp {
         self.ensure_history(ui.ctx());
         window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
         self.action_dialogs(ui.ctx(), &p);
+        let setup = release_setup(self.runtime.as_ref(), &self.preferences);
+        self.releases.dialog_ui(ui.ctx(), &p, &setup);
         self.settings_dialog(ui.ctx(), &p);
         self.update_dialog(ui.ctx(), &p);
     }
@@ -12139,6 +12183,8 @@ impl Drop for KubecraftApp {
         if let Some(cancel) = self.resource_load_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        // Stops Helm, which the runtime would otherwise wait for.
+        self.releases = Releases::default();
         for entry in &mut self.port_forwards {
             if let Some(stop) = entry.stop.take() {
                 let _ = stop.send(true);
@@ -13387,6 +13433,19 @@ fn pods_donut_card(
             &optional_metric(capacity, MetricUnit::Pods),
         );
     });
+}
+
+fn release_setup<'a>(
+    runtime: Option<&'a tokio::runtime::Runtime>,
+    preferences: &'a Preferences,
+) -> releases::Setup<'a> {
+    releases::Setup {
+        runtime,
+        binary: preferences.helm_binary(),
+        timezone: &preferences.timezone,
+        editor_font: preferences.editor_font_pt(),
+        line_numbers: preferences.editor_line_numbers,
+    }
 }
 
 fn page_loadable(title_key: &'static str) -> bool {

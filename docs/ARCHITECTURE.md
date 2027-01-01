@@ -180,7 +180,34 @@ with `--all-namespaces`, or `--namespace` for a picked or fallback namespace, an
 bounded 4 MiB per-stream output capture and process-group/job-object tree termination on
 timeout, cancellation when a newer load replaces it, or lingering output pipes, parses the
 JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a clear error
-when helm is missing. Favorites are persisted as a JSON list of sidebar keys in the user
+when helm is missing. Helm 4 dropped `list --all`, so the list is asked again without it when
+Helm rejects the flag.
+
+`kubecraft-core::helm::release` reads and changes one release; `kubecraft/src/releases.rs`
+draws its drawer and dialogs.
+
+- **Target**: every command names the context, namespace and, when one was picked, kubeconfig
+  as attached flags (`--namespace=x`), and the `HELM_*` connection variables are removed from
+  its environment. Names, revisions, chart sources and versions are checked before Helm runs,
+  so none can be read as a flag. A repository or OCI chart needs one exact version.
+- **Upgrade**: values go to an owner-only temporary file that is deleted when the command
+  ends, and replace the earlier ones (`--reset-values`). The preview is `--dry-run=server`,
+  compared with the manifest and hooks of the revision it starts from. Repositories are only
+  searched for suggestions; the source is never guessed.
+- **Concurrent changes**: upgrade and rollback read the latest revision first and stop if it
+  is not the one on screen. Another client can still write between that check and the change.
+  Uninstall has no such check.
+- **Deadlines**: 30 seconds to read, 2 minutes to preview and 10 minutes to change, with
+  `--timeout=5m0s` for each Kubernetes operation. On Unix a stopped change gets SIGTERM and 10
+  seconds to record its failure before its process group is killed; on Windows it is killed at
+  once. Either way the result is reported as uncertain. Closing the window stops it too.
+- **Secrets**: values and manifests are never logged. `mask_secrets` hides the data of Secrets,
+  at any depth, and any document that cannot be parsed. It writes documents that hold a Secret
+  again, without their comments and with another layout; the others stay as they are. Chart URLs
+  with credentials, a query or a fragment are refused, since Helm repeats them in its errors.
+  Values, notes and Helm's own error messages are shown as they are.
+
+Favorites are persisted as a JSON list of sidebar keys in the user
 configuration directory.
 
 ## Port forwarding
