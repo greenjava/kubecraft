@@ -256,7 +256,7 @@ impl LogBuffer {
                 self.partial.extend_from_slice(window);
                 data = &data[window.len()..];
                 if self.partial.len() == MAX_LINE_BYTES {
-                    self.finish_line(char_boundary(&self.partial));
+                    self.finish_line(split_point(&self.partial));
                 }
             }
         }
@@ -286,6 +286,29 @@ impl LogBuffer {
             };
             self.bytes -= line.size();
         }
+    }
+}
+
+/// Where to cut `bytes` without splitting a character or a colour sequence at their end.
+fn split_point(bytes: &[u8]) -> usize {
+    /// Longer than any sensible colour sequence.
+    const MAX_ESCAPE: usize = 64;
+    let end = char_boundary(bytes);
+    let from = end.saturating_sub(MAX_ESCAPE);
+    match bytes[from..end].iter().rposition(|byte| *byte == 0x1b) {
+        Some(index) if from + index > 0 && is_open_escape(&bytes[from + index..end]) => {
+            from + index
+        }
+        _ => end,
+    }
+}
+
+/// Whether `bytes`, which start with ESC, end before their control sequence does.
+fn is_open_escape(bytes: &[u8]) -> bool {
+    match bytes.get(1) {
+        None => true,
+        Some(b'[') => !bytes[2..].iter().any(|byte| (0x40..=0x7e).contains(byte)),
+        Some(_) => false,
     }
 }
 
@@ -371,6 +394,30 @@ mod tests {
         buffer.push(&vec![0xff; 3 * MAX_LINE_BYTES]);
         buffer.finish();
         assert_eq!(buffer.take().len(), 3);
+    }
+
+    #[test]
+    fn endless_lines_are_not_split_inside_a_colour_sequence() {
+        let sequence = "\u{1b}[1;31m";
+        for cut in 0..=sequence.len() {
+            let mut buffer = LogBuffer::default();
+            let text = format!("{}{sequence}red", "x".repeat(MAX_LINE_BYTES - cut));
+            buffer.push(text.as_bytes());
+            buffer.finish();
+            let lines = texts(&mut buffer);
+            assert_eq!(lines.concat(), text);
+            assert_eq!(lines.len(), 2, "cut {cut}");
+            assert!(
+                lines.iter().any(|line| line.contains(sequence)),
+                "cut {cut}"
+            );
+        }
+        // A sequence that never ends does not stop the buffer.
+        let mut buffer = LogBuffer::default();
+        buffer.push(&vec![0x1b; 3 * MAX_LINE_BYTES]);
+        buffer.push(format!("\u{1b}[{}", "1;".repeat(MAX_LINE_BYTES)).as_bytes());
+        buffer.finish();
+        assert!(buffer.partial.is_empty() && buffer.take().len() >= 5);
     }
 
     /// Answers one request per connection with the matching response and records the targets.
@@ -474,11 +521,47 @@ mod tests {
     #[tokio::test]
     async fn other_refusals_keep_the_server_message() {
         let waiting = "container \"app\" in pod \"web\" is waiting to start";
-        let (client, _server) = serve(vec![api_error(404, "gone"), api_error(400, waiting)]).await;
+        let (client, _server) = serve(vec![
+            api_error(403, "pods is forbidden"),
+            api_error(400, waiting),
+        ])
+        .await;
         let result = stream_with_client(client, &request(Some("app"), true), |_| {}).await;
         assert!(
             matches!(&result, Err(LogStreamError::Core(CoreError::Api(message))) if message.contains(waiting)),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn forbidden_logs_are_reported_as_forbidden() {
+        let (client, _server) = serve(vec![
+            api_error(403, "pods is forbidden"),
+            api_error(403, "pods/log is forbidden"),
+        ])
+        .await;
+        let result = stream_with_client(client, &request(Some("app"), false), |_| {}).await;
+        assert_eq!(
+            result,
+            Err(LogStreamError::Core(CoreError::Forbidden(
+                "pods/log is forbidden".to_owned()
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_pod_or_login_stops_before_the_log_request() {
+        for (code, message) in [(404, "pods \"web\" not found"), (401, "Unauthorized")] {
+            let (client, server) = serve(vec![api_error(code, message)]).await;
+            let result = stream_with_client(client, &request(None, false), |event| {
+                panic!("unexpected {event:?}")
+            })
+            .await;
+            assert!(
+                matches!(&result, Err(LogStreamError::Core(CoreError::Api(text))) if text.contains(message)),
+                "{result:?}"
+            );
+            assert_eq!(server.await.expect("server").len(), 1);
+        }
     }
 }

@@ -81,12 +81,12 @@ pub fn default_container(pod: &Pod) -> Option<String> {
 
 /// Reads a pod to list its containers.
 ///
-/// Returns `None` when the API refuses the read: access to the logs or exec subresource does
-/// not imply access to the pod itself, so callers go on and let that request decide.
+/// Returns `None` when RBAC forbids the read: access to the logs or exec subresource does not
+/// imply access to the pod itself, so callers go on and let that request decide.
 pub(crate) async fn read_pod(api: &Api<Pod>, name: &str) -> Result<Option<Pod>, CoreError> {
     match api.get(name).await {
         Ok(pod) => Ok(Some(pod)),
-        Err(kube::Error::Api(_)) => Ok(None),
+        Err(kube::Error::Api(status)) if status.code == 403 => Ok(None),
         Err(error) => Err(CoreError::from_kube(error)),
     }
 }

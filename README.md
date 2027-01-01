@@ -126,7 +126,8 @@ bar is kept.
   ephemeral ones included), pause, read the log of the instance before the last restart,
   show timestamps, search, and copy or save the displayed lines. The panel keeps the last
   10,000 lines (4 MiB at most). Hiding it closes the stream; showing it again starts over
-  from the last 1000 lines.
+  from the last 1000 lines. Logs need `get` on `pods/log` in the pod namespace; `get` on
+  `pods` is optional and lets Kubecraft list the containers.
 - **Terminal**: pod details open an interactive shell TTY (default `/bin/sh`, configurable
   in Settings) in the bottom dock over the Kubernetes exec WebSocket, rendered with a VT
   emulator (colors, cursor, resize, clipboard copy/paste, configurable font size and

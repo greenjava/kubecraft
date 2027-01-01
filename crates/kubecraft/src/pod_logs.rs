@@ -901,6 +901,46 @@ mod tests {
     }
 
     #[test]
+    fn resuming_after_the_panel_was_hidden_opens_the_stream_again() {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = egui::Context::default();
+        let mut panel = PodLogs {
+            target: Some(LogTarget {
+                kubeconfig: Some(PathBuf::from("/missing/kubeconfig")),
+                context: "test".to_owned(),
+                namespace: "shop".to_owned(),
+                pod: "web".to_owned(),
+            }),
+            ..PodLogs::default()
+        };
+        attach(&mut panel, &runtime);
+        panel.paused = true;
+        panel.end_frame();
+        assert!(panel.stream.is_none() && panel.suspended);
+
+        let draw = |panel: &mut PodLogs| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                panel.ui(ui, &Palette::of(true), Some(&runtime));
+            });
+            output.textures_delta.clear();
+            panel.end_frame();
+        };
+        draw(&mut panel);
+        assert!(panel.stream.is_none(), "still paused");
+        let resume = Clicks {
+            pause: true,
+            ..Clicks::default()
+        };
+        panel.apply(&ctx, Some(&runtime), resume);
+        assert!(
+            ctx.has_requested_repaint(),
+            "the next frame comes by itself"
+        );
+        draw(&mut panel);
+        assert!(panel.stream.is_some() && !panel.suspended && !panel.paused);
+    }
+
+    #[test]
     fn finished_streams_are_not_reopened_when_hidden() {
         let runtime = Runtime::new().expect("runtime");
         let mut panel = PodLogs::default();
