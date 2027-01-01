@@ -4,6 +4,7 @@
 
 mod ansi;
 mod app;
+mod bulk;
 mod charts;
 mod custom;
 mod details;
@@ -14,6 +15,7 @@ mod nav;
 mod object_actions;
 mod pod_logs;
 mod releases;
+mod table;
 mod theme;
 mod updates;
 mod widgets;

@@ -229,6 +229,11 @@ impl CustomResources {
         };
     }
 
+    /// The custom kind that the list on screen was requested with.
+    pub fn loaded_kind(&self) -> Option<&CustomKind> {
+        self.loaded.as_deref()
+    }
+
     pub fn page_state(&self, page: &str) -> PageState {
         match (self.by_page.get(page), &self.loaded) {
             (None, _) => PageState::Missing,
@@ -396,7 +401,7 @@ fn kind_matches(kind: &CustomKind, filter: &str) -> bool {
 }
 
 /// The width of the column `index` that a custom resource names, for what it holds.
-pub fn column_width(name: &str, index: usize, rows: &[&ResourceRow]) -> f32 {
+pub fn column_width(name: &str, index: usize, rows: &[ResourceRow]) -> f32 {
     // Enough rows to fit usual values without reading a long list in every frame.
     const SAMPLE: usize = 200;
     let longest = rows

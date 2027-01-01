@@ -23,6 +23,8 @@ pub struct PodPort {
 pub struct PodRow {
     pub name: String,
     pub namespace: String,
+    /// The unique identifier that the cluster gave to this pod.
+    pub uid: Option<String>,
     pub phase: String,
     /// Ready containers over total containers, for example `2/3`.
     pub ready: String,
@@ -30,6 +32,8 @@ pub struct PodRow {
     pub node: String,
     /// Compact age since creation, in kubectl style (`12s`, `4m`, `3h`, `8d`).
     pub age: String,
+    /// Creation time in seconds since the Unix epoch.
+    pub created: Option<i64>,
     /// Declared container ports, for port-forwarding suggestions.
     pub ports: Vec<PodPort>,
     pub containers: Vec<PodContainer>,
@@ -51,6 +55,12 @@ impl PodRow {
             .map_or_else(String::new, |time| {
                 format_age_secs(Timestamp::now().duration_since(time.0).as_secs())
             });
+        let uid = pod.metadata.uid;
+        let created = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0.as_second());
         let declared = pod
             .spec
             .as_ref()
@@ -106,11 +116,13 @@ impl PodRow {
         Self {
             name,
             namespace,
+            uid,
             phase: status.phase.unwrap_or_else(|| "Unknown".to_owned()),
             ready: format!("{ready}/{total}"),
             restarts,
             node,
             age,
+            created,
             ports,
             containers: pod_containers,
             default_container,

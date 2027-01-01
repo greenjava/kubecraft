@@ -127,6 +127,19 @@ bar is kept.
   (`additionalPrinterColumns`, except those of `-o wide`), and have details, events, YAML
   editing and deletion. Paths of columns may use keys, indexes, `[*]` and filters on one
   field; a column with any other path shows `?`.
+- **Sorting**: a column heading of pods, resources, custom resources and Helm releases sorts
+  ascending, then descending, then back to the default order by namespace and name. Ages,
+  counts, ready ratios, quantities such as `250m` or `1Gi`, durations and versions are compared
+  by value, missing values come last, and each page remembers its sort until the app closes.
+- **Actions on several rows**: select rows with their checkboxes, Shift for a range, Ctrl (Cmd
+  on macOS) on a row, or the heading checkbox for every row that passes the filter. The
+  selection follows the objects through live updates and ends with the context, page or
+  namespace. Delete works for every kind except Helm pages; scale for Deployments, Stateful
+  Sets, Replica Sets and Replication Controllers. The confirmation lists every object, with
+  those hidden by the filter marked, and the context and namespaces. At most eight requests
+  run at once, each object gets its own result, and failures can be retried. An object
+  recreated under the same name in the meantime is left alone. Deleting needs the `delete`
+  verb on the kind, scaling `patch`.
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Namespace-limited access**: picking a namespace limits lists, watches, pod metrics and

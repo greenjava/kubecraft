@@ -4,6 +4,7 @@
 //! resource queries can be tested, scripted and reused without a window.
 
 pub mod actions;
+pub mod bulk;
 pub mod config;
 pub mod containers;
 pub mod custom;
@@ -27,6 +28,7 @@ pub mod prometheus;
 pub mod resources;
 pub mod scope;
 pub mod session;
+pub mod sort;
 pub mod store;
 pub mod terminal;
 pub mod update;
