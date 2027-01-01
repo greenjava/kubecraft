@@ -13,6 +13,7 @@ use kube::api::{Api, ApiResource, DynamicObject, ListParams};
 use kube::discovery::Scope;
 use serde_json::Value;
 
+use crate::details::DetailLabel;
 use crate::error::CoreError;
 use crate::pods::format_age_secs;
 use crate::scope::{ListScope, ScopeRequest, Scoped, ScopedError, namespaced_api, with_fallback};
@@ -45,8 +46,9 @@ pub struct ResourceRow {
 
 #[derive(Clone, Debug)]
 pub struct ResourceList {
-    /// Localization keys of the kind-specific columns, between Name/Namespace and Age.
-    pub columns: Vec<&'static str>,
+    /// The kind-specific columns, between Name/Namespace and Age. Custom resources name
+    /// theirs; those of built-in kinds are localization keys.
+    pub columns: Vec<DetailLabel>,
     pub namespaced: bool,
     /// Whether rows carry a creation age column.
     pub has_age: bool,
@@ -77,6 +79,10 @@ impl ResourceDef {
             kind: self.kind.to_owned(),
             plural: self.plural.to_owned(),
         }
+    }
+
+    pub(crate) fn column_labels(&self) -> Vec<DetailLabel> {
+        self.columns.iter().copied().map(DetailLabel::Key).collect()
     }
 }
 
@@ -749,7 +755,7 @@ pub async fn list_resources(
         .collect();
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(ResourceList {
-        columns: def.columns.to_vec(),
+        columns: def.column_labels(),
         namespaced: def.namespaced,
         has_age: true,
         rows,

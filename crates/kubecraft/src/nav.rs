@@ -108,6 +108,7 @@ pub fn emoji(title_key: &str) -> &'static str {
         "nav-crd-definitions" => "📘",
         "nav-extensions" => "🔌",
         "nav-mcp" => "🔗",
+        key if crate::custom::is_page(key) => "🔸",
         _ => FALLBACK_EMOJI,
     }
 }
@@ -310,7 +311,8 @@ pub fn section_for_page(page: Page) -> Option<&'static str> {
             | "nav-rolebindings"
             | "nav-clusterroles"
             | "nav-clusterrolebindings" => Some("user-management"),
-            "nav-crd-definitions" => Some("custom-resources"),
+            "nav-crd-definitions" => Some(crate::custom::SECTION),
+            key if crate::custom::is_page(key) => Some(crate::custom::SECTION),
             _ => None,
         },
         Page::Welcome | Page::AddCluster => None,

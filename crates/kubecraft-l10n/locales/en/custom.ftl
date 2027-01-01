@@ -1,0 +1,14 @@
+custom-kind-in-group = { $kind } ({ $group })
+custom-loading = Looking for custom resources…
+custom-none = This cluster defines no custom resources.
+custom-failed = The custom resources could not be read.
+custom-interrupted = New definitions may be missing: live updates are interrupted.
+custom-limited = Your credentials cannot list the definitions, so columns are missing and new kinds show up within a few minutes.
+custom-truncated = Only the first { $count } kinds are shown.
+custom-more-matches = { $count } more; refine the search.
+custom-show-instances = Show instances
+custom-absent-title = { $resource } is not available in this cluster
+custom-absent-body = Its definition does not exist, was removed or has no served version. The page opens by itself if the definition comes back.
+custom-version-title = This kind is now read as { $current }
+custom-version-body = You edited the YAML of { $edited }, which can no longer be saved as it is. Adapt your changes and the apiVersion line to { $current }, or reload the YAML and lose your changes.
+custom-version-reload = Reload the YAML

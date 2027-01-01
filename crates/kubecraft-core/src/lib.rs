@@ -6,6 +6,7 @@
 pub mod actions;
 pub mod config;
 pub mod containers;
+pub mod custom;
 pub mod details;
 pub mod drain;
 pub mod error;
@@ -21,6 +22,7 @@ pub mod object_actions;
 pub mod pods;
 pub mod portforward;
 pub mod preferences;
+pub mod printer;
 pub mod prometheus;
 pub mod resources;
 pub mod scope;
@@ -33,6 +35,7 @@ pub mod watch;
 pub use config::{
     ContextInfo, Inventory, inventory_from_yaml, load_inventory, load_inventory_from,
 };
+pub use custom::{CustomKind, ResourceKind};
 pub use details::{
     ContainerState, DetailEvent, DetailField, DetailLabel, DetailSection, DetailSnapshot,
     DetailTable, DetailValue, RelatedSection, ResourceLink, describe, fetch_details,

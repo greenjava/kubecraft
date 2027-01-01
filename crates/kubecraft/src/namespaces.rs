@@ -9,7 +9,7 @@ use egui_phosphor::regular as ph;
 use kubecraft_core::namespaces::{
     MAX_NAMESPACES, is_valid_namespace, load_namespaces, save_namespaces,
 };
-use kubecraft_core::{CoreError, ListScope, ScopeRequest, ScopedError, resource_def};
+use kubecraft_core::{CoreError, ListScope, ResourceKind, ScopeRequest, ScopedError};
 use kubecraft_l10n::{text as t, text_with_args};
 
 use crate::theme::{Palette, text};
@@ -370,36 +370,20 @@ impl Namespaces {
     }
 }
 
-/// The kind a page lists, as `kubectl` and RBAC rules name it.
-fn rbac_resource(title_key: &'static str) -> String {
-    match resource_def(title_key) {
-        Some(def) if def.group.is_empty() => def.plural.to_owned(),
-        Some(def) => format!("{}.{}", def.plural, def.group),
-        // Helm keeps its releases in Secrets.
-        None => "secrets".to_owned(),
-    }
-}
-
 /// An error followed by the missing rights when RBAC caused it.
-fn with_rbac_hint(
-    error: &CoreError,
-    title_key: &'static str,
-    scope: &ListScope,
-    verb: &str,
-) -> String {
+fn with_rbac_hint(error: &CoreError, kind: &ResourceKind, scope: &ListScope, verb: &str) -> String {
     if !error.is_forbidden() {
         return error.to_string();
     }
-    let namespaced = resource_def(title_key).is_none_or(|def| def.namespaced);
     let (key, namespace) = match scope {
         ListScope::Namespace(namespace) => ("rbac-denied-namespace", namespace.as_str()),
-        ListScope::Cluster if namespaced => ("rbac-denied-all-namespaces", ""),
+        ListScope::Cluster if kind.namespaced() => ("rbac-denied-all-namespaces", ""),
         ListScope::Cluster => ("rbac-denied-cluster", ""),
     };
     let hint = text_with_args(
         key,
         &[
-            ("resource", rbac_resource(title_key)),
+            ("resource", kind.rbac_resource()),
             ("namespace", namespace.to_owned()),
             ("verb", verb.to_owned()),
         ],
@@ -408,13 +392,23 @@ fn with_rbac_hint(
 }
 
 /// Why a page could not be loaded, with the rights to ask for when RBAC refused it.
-pub fn load_error_text(failure: &ScopedError, title_key: &'static str) -> String {
-    with_rbac_hint(&failure.error, title_key, &failure.scope, "list")
+pub fn load_error_text(failure: &ScopedError, kind: impl Into<ResourceKind>) -> String {
+    with_rbac_hint(&failure.error, &kind.into(), &failure.scope, "list")
 }
 
 /// Why the live updates of a page stopped, with the rights to ask for.
-pub fn watch_error_text(error: &CoreError, title_key: &'static str, scope: &ListScope) -> String {
-    with_rbac_hint(error, title_key, scope, "watch")
+pub fn watch_error_text(
+    error: &CoreError,
+    kind: impl Into<ResourceKind>,
+    scope: &ListScope,
+) -> String {
+    // A watch lists first. The API server names the verb that it refused.
+    let verb = if error.to_string().contains(" cannot list resource ") {
+        "list"
+    } else {
+        "watch"
+    };
+    with_rbac_hint(error, &kind.into(), scope, verb)
 }
 
 /// Explains above a list that it covers one namespace only because the rest is refused.
@@ -423,12 +417,12 @@ pub fn fallback_notice(
     ui: &mut egui::Ui,
     p: &Palette,
     namespace: &str,
-    title_key: &'static str,
+    kind: impl Into<ResourceKind>,
     actions: impl FnOnce(&mut egui::Ui),
 ) {
     let args = [
         ("namespace", namespace.to_owned()),
-        ("resource", rbac_resource(title_key)),
+        ("resource", kind.into().rbac_resource()),
     ];
     widgets::banner(
         ui,
@@ -577,6 +571,13 @@ mod tests {
             &ListScope::Cluster,
         );
         assert!(text.contains("kubectl auth can-i watch pods --all-namespaces"));
+        for verb in ["list", "watch"] {
+            let refused = CoreError::Forbidden(format!(
+                "pods is forbidden: User \"dev\" cannot {verb} resource \"pods\" in API group \"\""
+            ));
+            let text = watch_error_text(&refused, "nav-pods", &ListScope::Cluster);
+            assert!(text.contains(&format!("kubectl auth can-i {verb} pods")));
+        }
         let text = load_error_text(&denied(namespace("shop")), "nav-releases");
         assert!(text.contains("can-i list secrets -n shop"));
         // Other failures are left alone.

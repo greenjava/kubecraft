@@ -62,6 +62,37 @@ one definition and its extractor. Pods keep a typed model for their dedicated ta
 Cells carry a semantic `Tone` for status colours. Secret cells expose only type and key
 count, never values.
 
+## Custom resources
+
+`kubecraft-core::custom` covers the kinds that a cluster defines. `watch_custom_kinds` runs
+`watch_objects` over the definitions, 50 at a time, and keeps one small `CustomKind` of each
+(group, version, kind, plural, scope and columns); schemas are skipped while an answer is
+read. At most 5000 kinds and 24 columns per kind are kept. The version is the stored one if
+it is served, otherwise the one Kubernetes would prefer. When listing definitions is
+Forbidden, the kinds come from API discovery instead: every version of every group that
+Kubernetes does not own, each kind in the version its group prefers among those that have it,
+without columns, read again every five minutes. Versions that do not answer keep the kinds
+known before, and are asked again after 30 seconds, then less and less often.
+
+Pages are `&'static str` keys everywhere, so a custom page is an interned key,
+`crd/<group>/<plural>`, without the version. It is what favorites store and what the back and
+forward history holds, and it stays valid in a context without that definition: the page then
+says so and opens once the definition appears. `ResourceKind` is a built-in page key or a
+`CustomKind` and has the requests about it (`list`, `watch`, `details`, `replace` and
+`delete`), so callers do not tell them apart. `resource_def` only knows built-in kinds, and
+extensions and the MCP server remain limited to those.
+
+`kubecraft-core::printer` evaluates the printer columns with a bounded JSONPath subset.
+`details/custom.rs` in the core shows conditions as a table and flattens `spec`, `status` and
+other fields into dotted names, with a YAML block for what is nested deeper. The drawer adds
+events but no related objects, because nothing tells how a custom kind refers to others.
+
+In the app, `crates/kubecraft/src/custom.rs` starts the definition watch when something first
+shows custom kinds and stops it with the context. It compares the kind a list was requested
+with to the current one: a new version or other columns load the list again and keep the
+selection, and a removed definition closes the list, its watch and the drawer. YAML without
+edits follows the new version; edited YAML stays, with a warning and a button to reload it.
+
 ## Details drawer
 
 `kubecraft-core::details` describes one object for the drawer. `describe` is a pure function
@@ -260,7 +291,7 @@ picked namespace and a fallback (the kubeconfig context's namespace or `default`
 `with_fallback` retries a namespaced list there only when the cluster-wide one is Forbidden,
 and returns the scope that answered so the watch and the metrics use the same one. A picked
 namespace is never replaced, and cluster-scoped kinds ignore it. `namespaced_api` builds the
-handle for any `ApiResource`, so custom resources can use the same path. In the app, a change
+handle for any `ApiResource`, including custom resources. In the app, a change
 of page or namespace makes the loaded scope stale, which starts a new load and a new watch;
 request and watch numbers reject late answers. The Cluster, Workloads Overview and Nodes pages
 keep asking for all namespaces, and pods of one namespace are never summed into node or

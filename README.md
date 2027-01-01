@@ -120,6 +120,13 @@ bar is kept.
   Helm does not record where a chart came from, so an upgrade asks for its source.
   Changing a release needs write access to `secrets`, where Helm stores it, and to the
   resources of its chart.
+- **Custom resources**: the kinds defined by the cluster are listed in the sidebar by API
+  group, follow added, changed and removed definitions, and can be searched, pinned and
+  opened from the details of their definition. Instances are listed and watched live in the
+  stored version when it is served, with the columns of the definition
+  (`additionalPrinterColumns`, except those of `-o wide`), and have details, events, YAML
+  editing and deletion. Paths of columns may use keys, indexes, `[*]` and filters on one
+  field; a column with any other path shows `?`.
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Namespace-limited access**: picking a namespace limits lists, watches, pod metrics and
@@ -265,6 +272,8 @@ and a message says that live updates are interrupted.
 | Current pod usage | `list` on `pods.metrics.k8s.io` and `pods` | Same as the pods |
 | Helm Releases | `list` and `get` on `secrets` | Same as the releases |
 | Namespace menu | `list` on `namespaces` | `ClusterRole`; optional, names can be typed instead |
+| Custom resources | `list`, `watch` on the kind, such as `certificates.cert-manager.io` | Same as built-in kinds of that scope |
+| Columns and live changes of custom resources | `list`, `watch` on `customresourcedefinitions.apiextensions.k8s.io` | `ClusterRole`; optional, without it the kinds are read from the API groups every few minutes |
 | Nodes, Persistent Volumes, Cluster Roles and other cluster-scoped pages | `list`, `watch` on the kind | `ClusterRole` |
 | Node usage and cluster totals | `list` on `nodes`, `nodes.metrics.k8s.io` and, in all namespaces, `pods` | `ClusterRole` |
 
