@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   tests:
-    uses: greenjava/ai-review-kit/.github/workflows/tests.yml@v0.6.3
+    uses: greenjava/ai-review-kit/.github/workflows/tests.yml@v0.6.4
     with:
       setup_command: |
         export PATH="$HOME/.cargo/bin:$PATH"
