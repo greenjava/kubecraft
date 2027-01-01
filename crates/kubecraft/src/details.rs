@@ -165,7 +165,7 @@ fn section_emoji(key: &str) -> &'static str {
     }
 }
 
-fn label_text(label: &DetailLabel) -> String {
+pub fn label_text(label: &DetailLabel) -> String {
     match label {
         DetailLabel::Key(key) => t(key),
         DetailLabel::Name(name) => name.clone(),
@@ -449,9 +449,11 @@ mod tests {
             ],
         ];
         let core = include_str!("../../kubecraft-core/src/details.rs");
-        let core = core.split("#[cfg(test)]").next().unwrap_or(core);
-        let used: BTreeSet<&str> = core
+        let custom = include_str!("../../kubecraft-core/src/details/custom.rs");
+        let code = |file: &'static str| file.split("#[cfg(test)]").next().unwrap_or(file);
+        let used: BTreeSet<&str> = code(core)
             .split('"')
+            .chain(code(custom).split('"'))
             .chain(include_str!("details.rs").split('"'))
             .filter(|word| {
                 ["detail-", "col-", "graph-", "pod-", "nav-"]

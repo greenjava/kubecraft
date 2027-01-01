@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::details::DetailLabel;
 use crate::error::CoreError;
 use crate::resources::{ResourceCell, ResourceList, ResourceRow, Tone};
 use crate::scope::{ListScope, ScopeRequest, Scoped, ScopedError};
@@ -669,13 +670,15 @@ fn parse_releases_json(text: &str) -> Result<ResourceList, CoreError> {
         .collect();
     rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(ResourceList {
-        columns: vec![
+        columns: [
             "col-revision",
             "col-updated",
             "col-status",
             "col-chart",
             "col-app-version",
-        ],
+        ]
+        .map(DetailLabel::Key)
+        .to_vec(),
         namespaced: true,
         has_age: false,
         rows,
@@ -702,7 +705,7 @@ fn parse_charts_json(text: &str) -> Result<ResourceList, CoreError> {
 fn charts_list(mut rows: Vec<ResourceRow>) -> ResourceList {
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     ResourceList {
-        columns: vec!["col-url"],
+        columns: vec![DetailLabel::Key("col-url")],
         namespaced: false,
         has_age: false,
         rows,
@@ -886,6 +889,6 @@ esac
                 .expect("parses");
         assert!(!list.namespaced);
         assert_eq!(list.rows.len(), 1);
-        assert_eq!(list.columns, vec!["col-url"]);
+        assert_eq!(list.columns, vec![DetailLabel::Key("col-url")]);
     }
 }

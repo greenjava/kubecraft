@@ -159,3 +159,7 @@ detail-lines = { $count ->
 detail-state-ready = { $state }, prêt
 detail-state-exit = { $state } (code de sortie { $code })
 detail-incomplete = Aucun élément dans les premiers résultats ; la recherche est incomplète.
+detail-spec = Spécification
+detail-other-fields = Autres champs
+detail-more-fields = Champs supplémentaires
+detail-see-yaml = Voir l'onglet YAML

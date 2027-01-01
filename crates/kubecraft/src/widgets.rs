@@ -904,6 +904,8 @@ mod tests {
                 navigation.push((item.title_key, crate::nav::emoji(item.title_key)));
             }
         }
+        let custom = "crd/example.test/widgets";
+        navigation.push((custom, crate::nav::emoji(custom)));
         let shared = emoji::ALL.iter().map(|value| ("shared", *value));
         let mut missing = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

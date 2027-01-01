@@ -52,6 +52,7 @@ pub async fn watch_pods(
         PodRow::from_pod,
         |row| (row.namespace.clone(), row.name.clone()),
         |rows| rows,
+        None,
         stop,
         on_update,
     )
@@ -80,11 +81,12 @@ pub async fn watch_resource(
         |object| row_from_object(&def, object),
         |row| (row.namespace.clone(), row.name.clone()),
         |rows| ResourceList {
-            columns: def.columns.to_vec(),
+            columns: def.column_labels(),
             namespaced: def.namespaced,
             has_age: true,
             rows,
         },
+        None,
         stop,
         on_update,
     )
@@ -96,11 +98,13 @@ pub async fn watch_resource(
 ///
 /// `connect` builds the handle and is retried like any other failure. `to_row` converts an
 /// object, `key` identifies its row in the sorted snapshot and `snapshot` wraps all rows.
+/// `page` is the most objects to request at once; `None` asks for all of them.
 pub async fn watch_objects<K, R, Key, T, F>(
     connect: impl Fn() -> F,
     to_row: impl Fn(K) -> R,
     key: impl Fn(&R) -> Key,
     snapshot: impl Fn(Vec<R>) -> T,
+    page: Option<u32>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut on_update: impl FnMut(WatchUpdate<T>),
 ) where
@@ -110,12 +114,12 @@ pub async fn watch_objects<K, R, Key, T, F>(
     F: Future<Output = Result<Api<K>, CoreError>>,
 {
     let run = async {
-        let mut api = None;
+        let mut source = Source { api: None, page };
         let mut health = Health::default();
         loop {
             let result = watch_once(
                 &connect,
-                &mut api,
+                &mut source,
                 &to_row,
                 &key,
                 &snapshot,
@@ -145,10 +149,51 @@ pub async fn watch_objects<K, R, Key, T, F>(
     }
 }
 
+/// Where the objects of a watch come from.
+struct Source<K> {
+    /// Kept between attempts once it is connected.
+    api: Option<Api<K>>,
+    page: Option<u32>,
+}
+
+/// Lists all objects, `page` at a time if given, converted one by one, with the resource version to
+/// watch from.
+pub(crate) async fn list_pages<K, R>(
+    api: &Api<K>,
+    page: Option<u32>,
+    mut each: impl FnMut(K) -> R,
+) -> Result<(Vec<R>, String), CoreError>
+where
+    K: Clone + DeserializeOwned + Debug,
+{
+    let mut rows = Vec::new();
+    let mut params = ListParams {
+        limit: page,
+        ..ListParams::default()
+    };
+    loop {
+        let list = match api.list(&params).await {
+            Ok(list) => list,
+            // The list changed too much since its first page: read it again, in one piece.
+            Err(kube::Error::Api(status)) if status.code == 410 && params.limit.is_some() => {
+                rows.clear();
+                params = ListParams::default();
+                continue;
+            }
+            Err(error) => return Err(CoreError::from_kube(error)),
+        };
+        rows.extend(list.items.into_iter().map(&mut each));
+        match list.metadata.continue_ {
+            Some(token) if !token.is_empty() => params = params.continue_token(&token),
+            _ => return Ok((rows, list.metadata.resource_version.unwrap_or_default())),
+        }
+    }
+}
+
 /// One list and the watch that follows it. Returns when the stream ends.
 async fn watch_once<K, R, Key, T, F>(
     connect: &impl Fn() -> F,
-    api: &mut Option<Api<K>>,
+    source: &mut Source<K>,
     to_row: &impl Fn(K) -> R,
     key: &impl Fn(&R) -> Key,
     snapshot: &impl Fn(Vec<R>) -> T,
@@ -161,20 +206,13 @@ where
     Key: Ord,
     F: Future<Output = Result<Api<K>, CoreError>>,
 {
-    let api = match api {
+    let page = source.page;
+    let api = match &mut source.api {
         Some(api) => api,
-        None => api.insert(connect().await?),
+        none => none.insert(connect().await?),
     };
-    let list = api
-        .list(&ListParams::default())
-        .await
-        .map_err(CoreError::from_kube)?;
-    let resource_version = list.metadata.resource_version.unwrap_or_default();
-    let mut rows: BTreeMap<Key, R> = BTreeMap::new();
-    for object in list.items {
-        let row = to_row(object);
-        rows.insert(key(&row), row);
-    }
+    let (listed, resource_version) = list_pages(api, page, to_row).await?;
+    let mut rows: BTreeMap<Key, R> = listed.into_iter().map(|row| (key(&row), row)).collect();
     let all =
         |rows: &BTreeMap<Key, R>| WatchUpdate::Snapshot(snapshot(rows.values().cloned().collect()));
     on_update(all(&rows));
@@ -236,7 +274,10 @@ impl Health {
     }
 }
 
-async fn connect(kubeconfig: &Option<PathBuf>, context: &str) -> Result<Client, CoreError> {
+pub(crate) async fn connect(
+    kubeconfig: &Option<PathBuf>,
+    context: &str,
+) -> Result<Client, CoreError> {
     match kubeconfig {
         Some(path) => crate::session::connect_from(path, context).await,
         None => crate::session::connect(context).await,
@@ -244,7 +285,7 @@ async fn connect(kubeconfig: &Option<PathBuf>, context: &str) -> Result<Client, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{mpsc, watch};
@@ -256,7 +297,7 @@ mod tests {
 
     /// An API server that answers each request with the status and body `answer` picks for its
     /// path. Returns a kubeconfig for it and the requested paths.
-    async fn api_server(
+    pub(crate) async fn api_server(
         answer: impl Fn(&str) -> (u16, String) + Send + 'static,
     ) -> (tempfile::TempDir, PathBuf, mpsc::UnboundedReceiver<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

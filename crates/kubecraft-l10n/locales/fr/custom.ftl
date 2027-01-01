@@ -1,0 +1,14 @@
+custom-kind-in-group = { $kind } ({ $group })
+custom-loading = Recherche des ressources personnalisées…
+custom-none = Ce cluster ne définit aucune ressource personnalisée.
+custom-failed = Impossible de lire les ressources personnalisées.
+custom-interrupted = De nouvelles définitions peuvent manquer : les mises à jour en direct sont interrompues.
+custom-limited = Vos identifiants ne permettent pas de lister les définitions : les colonnes manquent et les nouveaux types apparaissent après quelques minutes.
+custom-truncated = Seuls les { $count } premiers types sont affichés.
+custom-more-matches = { $count } de plus ; précisez la recherche.
+custom-show-instances = Afficher les instances
+custom-absent-title = { $resource } n'est pas disponible dans ce cluster
+custom-absent-body = Sa définition n'existe pas, a été supprimée ou n'a aucune version servie. La page s'ouvre d'elle-même si la définition revient.
+custom-version-title = Ce type est maintenant lu en { $current }
+custom-version-body = Vous avez modifié le YAML de { $edited }, qui ne peut plus être enregistré tel quel. Adaptez vos modifications et la ligne apiVersion à { $current }, ou rechargez le YAML et perdez vos modifications.
+custom-version-reload = Recharger le YAML
