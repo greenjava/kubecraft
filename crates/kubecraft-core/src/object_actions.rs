@@ -1022,7 +1022,7 @@ mod tests {
         let error = run_with(client, &target, ObjectAction::TriggerCronJob)
             .await
             .expect_err("forbidden");
-        assert!(matches!(error, CoreError::Api(_)));
+        assert!(matches!(error, CoreError::Forbidden(_)));
         let error = error.to_string();
         for part in [
             "\"create\"",

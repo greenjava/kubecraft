@@ -115,6 +115,12 @@ bar is kept.
   `helm` from PATH when installed).
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
+- **Namespace-limited access**: picking a namespace limits lists, watches, pod metrics and
+  Helm releases to it. Credentials without cluster-wide rights work too: when listing every
+  namespace is refused, Kubecraft shows the namespace of the kubeconfig context (or
+  `default`) and says so. When the namespaces cannot be listed, type the ones you can use in
+  the namespace menu; they are remembered per context in `namespaces.json` in the user
+  configuration folder. See [Required RBAC](#required-rbac).
 - **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with ANSI
   SGR color rendering and a refresh action.
 - **Terminal**: pod details open an interactive shell TTY (default `/bin/sh`, configurable
@@ -233,6 +239,46 @@ bar is kept.
   administrator password through `pkexec`.
 - **Navigation**: back/forward history, context switcher, shared namespace and text
   filters, refresh per page, details drawer.
+
+## Required RBAC
+
+Kubecraft only uses the rights of the selected kubeconfig context. Each page needs `list`
+and `watch` on the kind it shows; without `watch` the list is read again every 30 seconds
+and a message says that live updates are interrupted.
+
+| To use | Verbs and resources | Where |
+| --- | --- | --- |
+| Pods and other namespaced pages | `list`, `watch` on the kind, such as `pods` or `deployments.apps` | A `Role` in each namespace, or a `ClusterRole` for all namespaces |
+| Current pod usage | `list` on `pods.metrics.k8s.io` and `pods` | Same as the pods |
+| Helm Releases | `list` and `get` on `secrets` | Same as the releases |
+| Namespace menu | `list` on `namespaces` | `ClusterRole`; optional, names can be typed instead |
+| Nodes, Persistent Volumes, Cluster Roles and other cluster-scoped pages | `list`, `watch` on the kind | `ClusterRole` |
+| Node usage and cluster totals | `list` on `nodes`, `nodes.metrics.k8s.io` and, in all namespaces, `pods` | `ClusterRole` |
+
+Logs, terminals, port forwards, usage history and changes need the additional rights listed
+with each feature above. A minimal role to browse workloads in one namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubecraft-viewer
+  namespace: team-a
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, configmaps, events]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [list]
+```
+
+Bind it with a `RoleBinding`, and set `namespace: team-a` in the kubeconfig context so that
+Kubecraft opens there. Extensions still read every namespace at once, so they get no data
+for the kinds these credentials cannot list cluster-wide.
 
 ## Status
 

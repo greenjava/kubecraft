@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::error::CoreError;
 use crate::resources::{ResourceCell, ResourceList, ResourceRow, Tone};
+use crate::scope::{ListScope, ScopeRequest, Scoped, ScopedError};
 
 const HELM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HELM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -20,7 +21,42 @@ pub fn releases(
     context: &str,
     binary: &str,
 ) -> Result<ResourceList, CoreError> {
-    releases_impl(kubeconfig, context, binary, None)
+    releases_impl(kubeconfig, context, binary, &ListScope::Cluster, None)
+}
+
+/// Lists Helm releases of the requested scope, falling back to one namespace when reading
+/// release Secrets in all of them is forbidden. Terminates the child when `cancel` is set.
+pub fn scoped_releases_with_cancel(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    binary: &str,
+    request: &ScopeRequest,
+    cancel: &AtomicBool,
+) -> Result<Scoped<ResourceList>, ScopedError> {
+    let list = |scope: &ListScope| releases_impl(kubeconfig, context, binary, scope, Some(cancel));
+    let first = request.first(true);
+    let (scope, result, fell_back) = match list(&first) {
+        Err(error) => match request.after_error(true, &first, &error) {
+            Some(next) => {
+                let result = list(&next);
+                (next, result, true)
+            }
+            None => (first, Err(error), false),
+        },
+        result => (first, result, false),
+    };
+    match result {
+        Ok(value) => Ok(Scoped {
+            value,
+            scope,
+            fell_back,
+        }),
+        Err(error) => Err(ScopedError {
+            error,
+            scope,
+            fell_back,
+        }),
+    }
 }
 
 /// Lists Helm releases, terminating the child promptly when `cancel` becomes true.
@@ -30,24 +66,28 @@ pub fn releases_with_cancel(
     binary: &str,
     cancel: &AtomicBool,
 ) -> Result<ResourceList, CoreError> {
-    releases_impl(kubeconfig, context, binary, Some(cancel))
+    releases_impl(
+        kubeconfig,
+        context,
+        binary,
+        &ListScope::Cluster,
+        Some(cancel),
+    )
 }
 
 fn releases_impl(
     kubeconfig: Option<&Path>,
     context: &str,
     binary: &str,
+    scope: &ListScope,
     cancel: Option<&AtomicBool>,
 ) -> Result<ResourceList, CoreError> {
-    let args = [
-        "list",
-        "--all-namespaces",
-        "--all",
-        "--output",
-        "json",
-        "--kube-context",
-        context,
-    ];
+    let mut args = vec!["list"];
+    match scope.namespace() {
+        Some(namespace) => args.extend(["--namespace", namespace]),
+        None => args.push("--all-namespaces"),
+    }
+    args.extend(["--all", "--output", "json", "--kube-context", context]);
     let output = run_helm_with_cancel(&args, kubeconfig, binary, cancel)?;
     parse_releases_json(&String::from_utf8_lossy(&output))
 }
@@ -659,6 +699,39 @@ mod tests {
             error.to_string().contains("cancelled"),
             "unexpected error: {error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_releases_fall_back_to_one_namespace() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let helm = dir.path().join("helm");
+        std::fs::write(
+            &helm,
+            r#"#!/bin/sh
+case "$*" in
+  *--all-namespaces*) echo 'Error: secrets is forbidden: User "dev" cannot list' >&2; exit 1 ;;
+  *"--namespace shop"*) echo '[{"name":"api","namespace":"shop","revision":"1","status":"deployed"}]' ;;
+  *) echo 'Error: secrets is forbidden: User "dev" cannot list' >&2; exit 1 ;;
+esac
+"#,
+        )
+        .expect("write script");
+        std::fs::set_permissions(&helm, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let binary = helm.to_string_lossy();
+        let cancel = AtomicBool::new(false);
+        let list = |request: &ScopeRequest| {
+            scoped_releases_with_cancel(None, "dev", &binary, request, &cancel)
+        };
+        let shop = list(&ScopeRequest::new(None, Some("shop"))).expect("fallback");
+        assert!(shop.fell_back);
+        assert_eq!(shop.scope, ListScope::Namespace("shop".to_owned()));
+        assert_eq!(shop.value.rows.len(), 1);
+        let picked = list(&ScopeRequest::new(Some("batch".to_owned()), Some("shop")));
+        let failure = picked.expect_err("a picked namespace is not replaced");
+        assert!(!failure.fell_back);
+        assert!(failure.error.is_forbidden());
     }
 
     #[test]

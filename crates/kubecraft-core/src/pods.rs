@@ -1,4 +1,4 @@
-//! Cluster-wide pod listing.
+//! Pod listing.
 
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Pod;
@@ -6,6 +6,7 @@ use kube::Client;
 use kube::api::{Api, ListParams};
 
 use crate::error::CoreError;
+use crate::scope::ListScope;
 
 /// A port declared by a container of a pod.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,9 +126,12 @@ pub fn format_age_secs(secs: i64) -> String {
     }
 }
 
-/// Lists pods across all namespaces, sorted by namespace and name.
-pub async fn list_pods(client: Client) -> Result<Vec<PodRow>, CoreError> {
-    let api: Api<Pod> = Api::all(client);
+/// Lists the pods of `scope`, sorted by namespace and name.
+pub async fn list_pods(client: Client, scope: &ListScope) -> Result<Vec<PodRow>, CoreError> {
+    let api: Api<Pod> = match scope.namespace() {
+        Some(namespace) => Api::namespaced(client, namespace),
+        None => Api::all(client),
+    };
     let list = api
         .list(&ListParams::default())
         .await

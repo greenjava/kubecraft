@@ -15,12 +15,14 @@ pub mod logs;
 pub mod mcp;
 pub mod mcp_runtime;
 pub mod metrics;
+pub mod namespaces;
 pub mod object_actions;
 pub mod pods;
 pub mod portforward;
 pub mod preferences;
 pub mod prometheus;
 pub mod resources;
+pub mod scope;
 pub mod session;
 pub mod store;
 pub mod terminal;
@@ -45,8 +47,9 @@ pub use pods::{PodPort, PodRow, list_pods};
 pub use resources::{
     RawListQuery, RawResourcePage, ResourceCell, ResourceDef, ResourceList, ResourceRow, Tone,
     all_resource_definitions, fetch_host_resources, fetch_resources, fetch_resources_from,
-    get_raw_resource, list_raw_resources, list_resources, resource_def, resource_def_by_plural,
-    resource_supported, row_from_object, yaml_for_raw,
+    fetch_scoped_resources, get_raw_resource, list_raw_resources, list_resources, resource_def,
+    resource_def_by_plural, resource_supported, row_from_object, yaml_for_raw,
 };
-pub use session::{fetch_pods, fetch_pods_from};
+pub use scope::{ListScope, ScopeRequest, Scoped, ScopedError};
+pub use session::fetch_pods;
 pub use store::KubeconfigStore;

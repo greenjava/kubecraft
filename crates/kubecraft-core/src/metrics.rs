@@ -16,6 +16,7 @@ use kube::api::{Api, ApiResource, DynamicObject, ListParams};
 use kube::discovery::Scope;
 
 use crate::error::CoreError;
+use crate::scope::{ListScope, namespaced_api};
 
 /// Resource usage of one pod reported by metrics-server.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,9 +89,11 @@ pub struct NodeResources {
     pub pods_allocatable: Option<u64>,
 }
 
-/// One cluster-wide metrics snapshot, including partial results and per-section errors.
+/// One metrics snapshot, including partial results and per-section errors.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetricsSnapshot {
+    /// The namespaces `pod_usage` and `pod_resources` cover. Nodes are always cluster-wide.
+    pub pod_scope: ListScope,
     pub pod_usage: Vec<MetricSample>,
     pub node_usage: Vec<NodeMetricSample>,
     pub pod_resources: Vec<PodResources>,
@@ -127,6 +130,11 @@ impl MetricsSnapshot {
 
     pub fn pod_resources_available(&self) -> bool {
         self.pod_resources_error.is_none() && self.pod_resources_timeout_secs.is_none()
+    }
+
+    /// Whether the pods of the whole cluster are known, so they can be summed per node.
+    pub fn covers_all_pods(&self) -> bool {
+        self.pod_resources_available() && self.pod_scope == ListScope::Cluster
     }
 
     pub fn node_resources_available(&self) -> bool {
@@ -220,19 +228,24 @@ pub async fn fetch_pod_metrics_page_with_client(
     })
 }
 
-/// Fetches usage, requests, limits and capacity from the default kubeconfig.
-pub async fn fetch_metrics_snapshot(context: &str) -> Result<MetricsSnapshot, CoreError> {
+/// Fetches usage, requests, limits and capacity from the default kubeconfig. `scope` limits
+/// the pods; nodes are always read cluster-wide.
+pub async fn fetch_metrics_snapshot(
+    context: &str,
+    scope: &ListScope,
+) -> Result<MetricsSnapshot, CoreError> {
     let client = crate::session::connect(context).await?;
-    metrics_snapshot_with(client).await
+    metrics_snapshot_with(client, scope).await
 }
 
 /// Fetches usage, requests, limits and capacity from an explicit kubeconfig path.
 pub async fn fetch_metrics_snapshot_from(
     path: &Path,
     context: &str,
+    scope: &ListScope,
 ) -> Result<MetricsSnapshot, CoreError> {
     let client = crate::session::connect_from(path, context).await?;
-    metrics_snapshot_with(client).await
+    metrics_snapshot_with(client, scope).await
 }
 
 /// Deadline for one snapshot section, shorter than the UI's 15-second outer request timeout
@@ -253,11 +266,14 @@ async fn with_section_timeout<T>(
     }
 }
 
-async fn metrics_snapshot_with(client: kube::Client) -> Result<MetricsSnapshot, CoreError> {
+async fn metrics_snapshot_with(
+    client: kube::Client,
+    scope: &ListScope,
+) -> Result<MetricsSnapshot, CoreError> {
     let (pod_usage, node_usage, pods, nodes) = tokio::join!(
-        with_section_timeout(pod_metrics_with(client.clone())),
+        with_section_timeout(pod_metrics_with(client.clone(), scope)),
         with_section_timeout(node_metrics_with(client.clone())),
-        with_section_timeout(pod_resources_with(client.clone())),
+        with_section_timeout(pod_resources_with(client.clone(), scope)),
         with_section_timeout(node_resources_with(client)),
     );
 
@@ -276,6 +292,7 @@ async fn metrics_snapshot_with(client: kube::Client) -> Result<MetricsSnapshot, 
     let (node_resources, node_resources_error, node_resources_timeout_secs) = section(nodes);
 
     Ok(MetricsSnapshot {
+        pod_scope: scope.clone(),
         pod_usage,
         node_usage,
         pod_resources,
@@ -332,8 +349,9 @@ fn collect_samples<T>(
 
 async fn pod_metrics_with(
     client: kube::Client,
+    scope: &ListScope,
 ) -> Result<MetricsCollection<MetricSample>, CoreError> {
-    let objects = list_metrics_resource(client, "PodMetrics", "pods", Scope::Namespaced).await?;
+    let objects = list_metrics_resource(client, "PodMetrics", "pods", true, scope).await?;
     let mut collection = collect_samples(objects, sample_from);
     collection
         .samples
@@ -344,7 +362,8 @@ async fn pod_metrics_with(
 async fn node_metrics_with(
     client: kube::Client,
 ) -> Result<MetricsCollection<NodeMetricSample>, CoreError> {
-    let objects = list_metrics_resource(client, "NodeMetrics", "nodes", Scope::Cluster).await?;
+    let objects =
+        list_metrics_resource(client, "NodeMetrics", "nodes", false, &ListScope::Cluster).await?;
     let mut collection = collect_samples(objects, node_sample_from);
     collection.samples.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(collection)
@@ -373,7 +392,8 @@ async fn list_metrics_resource(
     client: kube::Client,
     kind: &str,
     plural: &str,
-    scope: Scope,
+    namespaced: bool,
+    scope: &ListScope,
 ) -> Result<Vec<DynamicObject>, CoreError> {
     let resource = ApiResource {
         group: "metrics.k8s.io".to_owned(),
@@ -382,7 +402,7 @@ async fn list_metrics_resource(
         kind: kind.to_owned(),
         plural: plural.to_owned(),
     };
-    let api: Api<DynamicObject> = Api::dynamic(client, &resource, &scope);
+    let api = namespaced_api(client, &resource, namespaced, scope);
     let mut items = Vec::new();
     let mut continue_token = None;
     let mut seen_tokens = HashSet::new();
@@ -521,8 +541,14 @@ fn usage_from(object: &DynamicObject) -> Option<(f64, f64)> {
     Some((cpu, memory))
 }
 
-async fn pod_resources_with(client: kube::Client) -> Result<Vec<PodResources>, CoreError> {
-    let api: Api<Pod> = Api::all(client);
+async fn pod_resources_with(
+    client: kube::Client,
+    scope: &ListScope,
+) -> Result<Vec<PodResources>, CoreError> {
+    let api: Api<Pod> = match scope.namespace() {
+        Some(namespace) => Api::namespaced(client, namespace),
+        None => Api::all(client),
+    };
     let mut items = Vec::new();
     let mut continue_token = None;
     let mut seen_tokens = HashSet::new();

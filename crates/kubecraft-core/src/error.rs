@@ -12,6 +12,8 @@ pub enum CoreError {
     /// This covers HTTP error responses, response decoding failures and client-side API
     /// operation errors; it is not by itself a reachability signal.
     Api(String),
+    /// The API server refused the request because RBAC does not allow it.
+    Forbidden(String),
     /// A Kubernetes API request could not complete because the server was unreachable.
     Unreachable(String),
     /// A local validation, request input or non-API operation error.
@@ -40,13 +42,20 @@ impl CoreError {
     /// [`CoreError::Unreachable`]. `Api` is a broad operation error, not a guarantee that the
     /// API server answered.
     pub fn from_kube(error: kube::Error) -> Self {
-        let message = error.to_string();
+        let message = match &error {
+            // The server's sentence already names the user, verb, resource and namespace.
+            kube::Error::Api(status) if status.code == 403 && !status.message.is_empty() => {
+                status.message.clone()
+            }
+            _ => error.to_string(),
+        };
         Self::from_kube_with(&error, message)
     }
 
     /// Converts a kube client error using a caller-formatted message.
     pub fn from_kube_with(error: &kube::Error, message: String) -> Self {
         match error {
+            kube::Error::Api(status) if status.code == 403 => Self::Forbidden(message),
             // HTTP API errors and response decoding belong to API operations.
             kube::Error::Api(_) | kube::Error::SerdeError(_) | kube::Error::FromUtf8(_) => {
                 Self::Api(message)
@@ -71,6 +80,15 @@ impl CoreError {
             | kube::Error::UpgradeConnection(_) => Self::Unreachable(message),
         }
     }
+
+    /// Whether missing RBAC rights caused this error. Helm only reports them as text.
+    pub fn is_forbidden(&self) -> bool {
+        match self {
+            Self::Forbidden(_) => true,
+            Self::Helm(message) => message.contains(" is forbidden: "),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for CoreError {
@@ -78,7 +96,9 @@ impl fmt::Display for CoreError {
         match self {
             Self::Kubeconfig(message) => write!(f, "kubeconfig: {message}"),
             Self::Connect(message) => write!(f, "connection: {message}"),
-            Self::Api(message) => write!(f, "Kubernetes API: {message}"),
+            Self::Api(message) | Self::Forbidden(message) => {
+                write!(f, "Kubernetes API: {message}")
+            }
             Self::Unreachable(message) => write!(f, "Kubernetes API unreachable: {message}"),
             Self::Invalid(message) | Self::Timeout(message) => write!(f, "{message}"),
             Self::Stream(message) => write!(f, "stream: {message}"),
@@ -98,16 +118,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kube_api_errors_stay_api_errors() {
-        let status: kube::core::Status = serde_json::from_value(serde_json::json!({
-            "status": "Failure",
-            "message": "pods is forbidden",
-            "reason": "Forbidden",
-            "code": 403
-        }))
-        .expect("valid status");
-        let error = CoreError::from_kube(kube::Error::Api(Box::new(status)));
-        assert!(matches!(error, CoreError::Api(_)));
+    fn kube_api_errors_stay_api_errors_and_denials_are_recognized() {
+        let error = |code: u16, reason: &str| {
+            let status: kube::core::Status = serde_json::from_value(serde_json::json!({
+                "status": "Failure",
+                "message": "pods cannot be listed",
+                "reason": reason,
+                "code": code
+            }))
+            .expect("valid status");
+            CoreError::from_kube(kube::Error::Api(Box::new(status)))
+        };
+        let missing = error(404, "NotFound");
+        assert!(matches!(missing, CoreError::Api(_)));
+        assert!(!missing.is_forbidden());
+        let denied = error(403, "Forbidden");
+        assert!(matches!(denied, CoreError::Forbidden(_)));
+        assert!(denied.is_forbidden());
+        assert_eq!(denied.to_string(), "Kubernetes API: pods cannot be listed");
+        assert!(
+            CoreError::Helm("secrets is forbidden: User \"dev\" cannot list".to_owned())
+                .is_forbidden()
+        );
     }
 
     #[test]
