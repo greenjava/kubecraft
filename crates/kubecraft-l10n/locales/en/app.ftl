@@ -97,7 +97,6 @@ dock-new-tab = New tab
 dock-terminal = Terminal session
 dock-pod-logs = Pod logs
 dock-terminal-placeholder = Terminal sessions are not implemented yet.
-dock-logs-placeholder = Pod log streaming is not implemented yet.
 dock-collapse = Minimize
 dock-expand = Open
 dock-close-tab = Close tab
@@ -221,3 +220,36 @@ extensions-logs = Extension logs
 favorite-add = Add { $name } to favorites
 favorite-remove = Remove { $name } from favorites
 logs-hint = Select a pod and choose Logs to read its output.
+logs-container = Container
+logs-pause = Pause
+logs-resume = Resume
+logs-previous = Previous container
+logs-previous-help = Log of the instance that ran before the last restart
+logs-no-previous = No previous log for container { $container }: it has not restarted, or the log was removed from the node.
+logs-timestamps = Timestamps
+logs-search = Search logs
+logs-match-previous = Previous match
+logs-match-next = Next match
+logs-matches = { $count ->
+    [one] { $current }/{ $count } matching line
+   *[other] { $current }/{ $count } matching lines
+}
+logs-copy = Copy displayed logs
+logs-save = Save displayed logs
+logs-saved = Saved to { $path }
+logs-save-failed = Could not save the logs: { $error }
+logs-empty = This container has no log output.
+logs-status-live = Live
+logs-status-paused = Paused
+logs-status-ended = Ended
+logs-lines = { $count ->
+    [one] { $count } line
+   *[other] { $count } lines
+}
+logs-lines-truncated = { $count ->
+    [one] last { $count } line
+   *[other] last { $count } lines
+}
+container-init = { $name } (init)
+container-ephemeral = { $name } (ephemeral)
+container-not-running = This container is not running.

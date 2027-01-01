@@ -5,6 +5,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, ListParams};
 
+use crate::containers::{PodContainer, default_container, pod_containers};
 use crate::error::CoreError;
 use crate::scope::ListScope;
 
@@ -31,11 +32,16 @@ pub struct PodRow {
     pub age: String,
     /// Declared container ports, for port-forwarding suggestions.
     pub ports: Vec<PodPort>,
+    pub containers: Vec<PodContainer>,
+    /// The container used for logs and terminals when none was chosen.
+    pub default_container: Option<String>,
 }
 
 impl PodRow {
     /// Converts a Kubernetes pod object into the row model.
     pub fn from_pod(pod: Pod) -> Self {
+        let pod_containers = pod_containers(&pod);
+        let default_container = default_container(&pod);
         let name = pod.metadata.name.unwrap_or_default();
         let namespace = pod.metadata.namespace.unwrap_or_default();
         let age = pod
@@ -106,6 +112,8 @@ impl PodRow {
             node,
             age,
             ports,
+            containers: pod_containers,
+            default_container,
         }
     }
 }

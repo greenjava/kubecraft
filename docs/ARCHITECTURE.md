@@ -164,7 +164,16 @@ drops the sender and shows how far the drain went; closing the window is held un
 stops the drain or keeps it. A request in flight at that moment may still take effect, which the
 dialog shows as an unknown answer.
 
-`kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
+`kubecraft-core::logs` fetches pod logs with a 1000-line tail for the MCP server and
+extensions, and streams them for the Pod logs panel. Each stream writes into its own
+`LogBuffer`, bounded to 10,000 lines and 4 MiB; `crates/kubecraft/src/pod_logs.rs` drains it
+when it draws. Choosing another pod, container or context, closing the tab or hiding the
+panel drops the stream, which closes the connection and discards late output. A panel shown
+again opens a new stream from the last 1000 lines. `kubecraft-core::containers` lists the
+containers of a pod and picks the default one for logs and terminals: the
+`kubectl.kubernetes.io/default-container` annotation, otherwise the first regular container.
+
+`kubecraft-core::helm` runs
 the configured Helm binary, defaulting to `helm` from `PATH` (`list --all -o json`
 with `--all-namespaces`, or `--namespace` for a picked or fallback namespace, and
 `repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
