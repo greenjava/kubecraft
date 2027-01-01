@@ -2,6 +2,7 @@
 //! covers, and what to tell the user when RBAC refuses a request.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use egui::RichText;
 use egui_phosphor::regular as ph;
@@ -13,6 +14,9 @@ use kubecraft_l10n::{text as t, text_with_args};
 
 use crate::theme::{Palette, text};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
+
+/// How long to wait before asking again for a namespace list that failed without a refusal.
+const LIST_RETRY: Duration = Duration::from_secs(30);
 
 /// What one loaded list was asked for and what it covers.
 #[derive(Default)]
@@ -58,7 +62,11 @@ enum NamespaceList {
     Idle,
     Loading,
     Ready(Vec<String>),
-    Unavailable,
+    /// RBAC refuses the list; only a refresh asks again.
+    Refused,
+    /// The list failed for another reason. It is asked again at this time, or is being asked
+    /// again when there is none.
+    Failed(Option<Instant>),
 }
 
 struct Draft {
@@ -119,19 +127,32 @@ impl Namespaces {
     }
 
     /// The number of a namespace list request to start now, if one is needed.
-    pub fn begin_list(&mut self) -> Option<u64> {
-        if !matches!(self.list, NamespaceList::Idle) {
-            return None;
+    pub fn begin_list(&mut self, now: Instant) -> Option<u64> {
+        match &mut self.list {
+            NamespaceList::Idle => self.list = NamespaceList::Loading,
+            // The menu keeps offering to type a namespace meanwhile.
+            NamespaceList::Failed(retry) if retry.is_some_and(|retry| retry <= now) => {
+                *retry = None;
+            }
+            _ => return None,
         }
-        self.list = NamespaceList::Loading;
         self.request = self.request.wrapping_add(1);
         Some(self.request)
     }
 
     /// Stores a namespace list, unless the context changed since it was requested.
-    pub fn finish_list(&mut self, request: u64, result: Option<Vec<String>>) {
+    pub fn finish_list(
+        &mut self,
+        request: u64,
+        result: Result<Vec<String>, CoreError>,
+        now: Instant,
+    ) {
         if request == self.request {
-            self.list = result.map_or(NamespaceList::Unavailable, NamespaceList::Ready);
+            self.list = match result {
+                Ok(namespaces) => NamespaceList::Ready(namespaces),
+                Err(error) if error.is_forbidden() => NamespaceList::Refused,
+                Err(_) => NamespaceList::Failed(Some(now + LIST_RETRY)),
+            };
         }
     }
 
@@ -144,7 +165,7 @@ impl Namespaces {
 
     /// Whether the credentials look limited to some namespaces.
     pub fn is_limited(&self) -> bool {
-        matches!(self.list, NamespaceList::Unavailable)
+        matches!(self.list, NamespaceList::Refused)
             || self.pods.fallback().is_some()
             || self.resources.fallback().is_some()
     }
@@ -203,7 +224,7 @@ impl Namespaces {
                         }
                     }
                 });
-            if matches!(self.list, NamespaceList::Unavailable) {
+            if matches!(self.list, NamespaceList::Refused | NamespaceList::Failed(_)) {
                 ui.separator();
                 if widgets::menu_choice(
                     ui,
@@ -463,25 +484,59 @@ mod tests {
 
     #[test]
     fn stale_namespace_lists_are_ignored() {
+        let now = Instant::now();
         let mut namespaces = Namespaces::default();
-        let old = namespaces.begin_list().expect("first request");
-        assert!(namespaces.begin_list().is_none());
+        let old = namespaces.begin_list(now).expect("first request");
+        assert!(namespaces.begin_list(now).is_none());
         namespaces.open_with(Ok(vec!["typed".to_owned()]));
-        namespaces.finish_list(old, Some(vec!["other-context".to_owned()]));
+        namespaces.finish_list(old, Ok(vec!["other-context".to_owned()]), now);
         assert_eq!(namespaces.known(std::iter::empty()), ["typed"]);
         assert!(!namespaces.is_limited());
 
-        let current = namespaces.begin_list().expect("new request");
-        namespaces.finish_list(current, Some(vec!["shop".to_owned(), "batch".to_owned()]));
+        let current = namespaces.begin_list(now).expect("new request");
+        namespaces.finish_list(
+            current,
+            Ok(vec!["shop".to_owned(), "batch".to_owned()]),
+            now,
+        );
         assert_eq!(
             namespaces.known(["shop", "loaded"].into_iter()),
             ["batch", "loaded", "shop", "typed"]
         );
 
         namespaces.refresh_list();
-        let refused = namespaces.begin_list().expect("refresh");
-        namespaces.finish_list(refused, None);
+        let refused = namespaces.begin_list(now).expect("refresh");
+        namespaces.finish_list(refused, Err(CoreError::Forbidden("no".to_owned())), now);
         assert!(namespaces.is_limited());
+    }
+
+    #[test]
+    fn a_failed_namespace_list_is_asked_again_but_a_refused_one_is_not() {
+        let now = Instant::now();
+        let later = now + LIST_RETRY;
+        let down = || Err(CoreError::Unreachable("down".to_owned()));
+        let mut namespaces = Namespaces::default();
+        let first = namespaces.begin_list(now).expect("first request");
+        namespaces.finish_list(first, down(), now);
+        // An outage says nothing about the rights of the user.
+        assert!(!namespaces.is_limited());
+        assert!(namespaces.begin_list(now).is_none());
+        let second = namespaces.begin_list(later).expect("retry");
+        assert!(namespaces.begin_list(later).is_none());
+
+        // A refresh replaces the retry that has not answered yet.
+        namespaces.refresh_list();
+        let third = namespaces.begin_list(later).expect("refresh");
+        namespaces.finish_list(second, down(), later);
+        namespaces.finish_list(third, Ok(vec!["shop".to_owned()]), later);
+        assert_eq!(namespaces.known(std::iter::empty()), ["shop"]);
+
+        namespaces.refresh_list();
+        let refused = namespaces.begin_list(later).expect("refresh");
+        namespaces.finish_list(refused, Err(CoreError::Forbidden("no".to_owned())), later);
+        assert!(namespaces.begin_list(later + LIST_RETRY * 2).is_none());
+        namespaces.refresh_list();
+        assert!(namespaces.begin_list(later).is_some());
     }
 
     #[test]

@@ -230,6 +230,8 @@ request and watch numbers reject late answers. The Cluster, Workloads Overview a
 keep asking for all namespaces, and pods of one namespace are never summed into node or
 cluster totals. `kubecraft-core::namespaces` stores typed namespaces per context and
 kubeconfig in `namespaces.json`, written atomically with owner-only permissions on Unix.
+The app lists the namespaces once per context; a refused list waits for a refresh, any other
+failure is tried again after 30 seconds.
 
 `kubecraft-core::terminal` opens an interactive TTY exec through the
 Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout and

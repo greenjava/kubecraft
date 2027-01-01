@@ -880,8 +880,7 @@ enum WorkerEvent {
     },
     NamespacesListed {
         request: u64,
-        /// `None` when the namespaces cannot be listed.
-        namespaces: Option<Vec<String>>,
+        namespaces: Result<Vec<String>, kubecraft_core::CoreError>,
     },
     ResourcesLoaded {
         context: ActiveContext,
@@ -3801,7 +3800,7 @@ impl KubecraftApp {
         let (Some(active), Some(runtime)) = (self.selected.clone(), self.runtime.as_ref()) else {
             return;
         };
-        let Some(request) = self.namespaces.begin_list() else {
+        let Some(request) = self.namespaces.begin_list(Instant::now()) else {
             return;
         };
         let tx = self.tx.clone();
@@ -3816,8 +3815,8 @@ impl KubecraftApp {
             )
             .await;
             let namespaces = result
-                .ok()
-                .map(|list| list.value.rows.into_iter().map(|row| row.name).collect());
+                .map(|list| list.value.rows.into_iter().map(|row| row.name).collect())
+                .map_err(|failure| failure.error);
             let _ = tx.send(WorkerEvent::NamespacesListed {
                 request,
                 namespaces,
@@ -3870,7 +3869,9 @@ impl KubecraftApp {
                 WorkerEvent::NamespacesListed {
                     request,
                     namespaces,
-                } => self.namespaces.finish_list(request, namespaces),
+                } => self
+                    .namespaces
+                    .finish_list(request, namespaces, Instant::now()),
                 WorkerEvent::Failed {
                     request,
                     message,
