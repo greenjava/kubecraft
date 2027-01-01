@@ -43,6 +43,9 @@ change is not obvious from the subject.
   category is `added`, `changed`, `deprecated`, `removed`, `fixed` or `security` (see
   `changelog.d/README.md`). Do not edit `CHANGELOG.md` in feature PRs.
 - Preview notes with `node scripts/changelog.mjs notes <tag>`.
+- The in-app updater relies on the package names of the Release workflow and on the signed
+  `SHA256SUMS`; change `kubecraft-core::update` together with either. Never commit the
+  private signing key.
 - Publish releases from an annotated `vX.Y.Z` tag on `main`; the Release workflow verifies
   the tag, runs checks, packages Linux (DEB/RPM/AppImage), Windows (NSIS) and macOS (DMG)
   and publishes a GitHub Release. Tags containing `-` publish as prereleases.
@@ -50,7 +53,7 @@ change is not obvious from the subject.
   `node scripts/changelog.mjs archive <version> <YYYY-MM-DD>`; it reads the tag, updates
   `CHANGELOG.md` and deletes only unchanged tagged fragments.
 - Document packaging/signing limitations honestly (currently unsigned Windows/macOS builds,
-  no auto-updater, no Homebrew/WinGet/Snap/Flatpak publishing).
+  no Homebrew/WinGet/Snap/Flatpak publishing).
 
 ## Code and documentation rules
 

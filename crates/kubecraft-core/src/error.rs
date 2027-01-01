@@ -28,6 +28,8 @@ pub enum CoreError {
     Contexts(String),
     /// A Helm command failed or helm is not installed.
     Helm(String),
+    /// Kubecraft could not check for, download or install its own update.
+    Update(String),
 }
 
 impl CoreError {
@@ -84,6 +86,7 @@ impl fmt::Display for CoreError {
             Self::Preferences(message) => write!(f, "preferences: {message}"),
             Self::Contexts(message) => write!(f, "context discovery: {message}"),
             Self::Helm(message) => write!(f, "Helm: {message}"),
+            Self::Update(message) => write!(f, "update: {message}"),
         }
     }
 }

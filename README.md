@@ -79,8 +79,8 @@ subcommand when the app uses a custom kubeconfig.
 The window follows the Freelens workspace layout in native egui:
 
 - top bar with home, back and forward navigation and a tabbed Settings dialog for
-  application (interface language, integrated title bar, maximized startup, locale
-  timezone), appearance (System/Dark/Light and zoom), Kubernetes (Helm binary path),
+  application (interface language, integrated title bar, maximized startup, updates,
+  locale timezone), appearance (System/Dark/Light and zoom), Kubernetes (Helm binary path),
   editor (font size and line numbers), terminal (shell path, font size and scrollback)
   and extensions (folder, reload and loaded command counts);
 - cluster sidebar with the context avatar and dropdown, menu search, and the
@@ -206,6 +206,10 @@ bar is kept.
   they are in the pod. Annotations, Config Map entries, environment values, commands and
   messages are cut at 4000 characters. The YAML tab shows the whole object, including the
   encoded data of a Secret.
+- **Updates**: Kubecraft asks GitHub for the latest stable release at startup and once a day
+  (Settings can turn this off) and shows its notes. Nothing is downloaded before you agree.
+  The signature is verified before installing; DEB and RPM packages then ask for an
+  administrator password through `pkexec`.
 - **Navigation**: back/forward history, context switcher, shared namespace and text
   filters, refresh per page, details drawer.
 
@@ -218,8 +222,10 @@ current version; [CHANGELOG.md](CHANGELOG.md) lists what each release brought.
 Known limitations:
 
 - Windows and macOS builds are not signed, so both systems warn on first launch.
-- There is no automatic update: install new versions from the
-  [releases page](https://github.com/greenjava/kubecraft/releases).
+- Kubecraft offers new versions and installs them when you agree, but copies up to 0.3.0
+  cannot: install the next version once from the
+  [releases page](https://github.com/greenjava/kubecraft/releases). Local builds, read-only
+  locations and image-based Linux systems only link to that page.
 - Windows packages are x64 only.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the application is built.

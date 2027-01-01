@@ -33,6 +33,14 @@ jobs:
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
+      # The app only installs releases signed with this key, so stop before building anything.
+      - name: Verify the update signing key is configured
+        run: |
+          if [ "$(grep -vc '^untrusted comment:' crates/kubecraft-core/update-key.pub)" -ne 1 ]; then
+            echo "::error::crates/kubecraft-core/update-key.pub has no key; see RELEASING.md"
+            exit 1
+          fi
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -272,6 +280,7 @@ jobs:
     needs: [verify, linux, windows, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     timeout-minutes: 15
@@ -291,6 +300,33 @@ jobs:
 
       - name: Generate release notes
         run: node scripts/changelog.mjs notes "$GITHUB_REF_NAME" > release-notes.md
+
+      - name: Install Minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+
+      - name: Sign package checksums
+        env:
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.UPDATE_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::The release environment has no UPDATE_SIGNING_KEY secret; see RELEASING.md"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/update.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          (cd dist && find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum) > SHA256SUMS
+          printf '%s\n' "$SIGNING_PASSWORD" \
+            | minisign -S -H -s "$key" -m SHA256SUMS -t "Kubecraft $GITHUB_REF_NAME"
+          # Installed copies check a prehashed (-H) signature against the committed key, so anything
+          # else must not be published.
+          minisign -V -H -p crates/kubecraft-core/update-key.pub -m SHA256SUMS
+          mv SHA256SUMS SHA256SUMS.minisig dist/
 
       - name: Publish GitHub Release
         env:
