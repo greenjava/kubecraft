@@ -30,6 +30,8 @@ pub mod emoji {
     pub const RUN: &str = "▶";
     pub const PAUSE: &str = "⏸";
     pub const TRIGGER: &str = "⚡";
+    pub const CORDON: &str = "⛔";
+    pub const DRAIN: &str = "⏬";
     pub const SAVE: &str = "💾";
     pub const OPEN_FILE: &str = "📂";
     pub const UNDO: &str = "↩";
@@ -77,6 +79,8 @@ pub mod emoji {
         RUN,
         PAUSE,
         TRIGGER,
+        CORDON,
+        DRAIN,
         SAVE,
         OPEN_FILE,
         UNDO,

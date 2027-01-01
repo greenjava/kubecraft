@@ -192,6 +192,18 @@ bar is kept.
   not wait for the rollout to finish. Trigger needs the `get` verb on `cronjobs` and `create`
   on `jobs`. The other actions need `patch` on the workload, plus `get` for restart and
   rollback, and `list` on `replicasets` for rollback.
+- **Node actions**: the details drawer cordons, uncordons and drains a node, and the node list
+  has a Scheduling column. A drain works like `kubectl drain`: it cordons the node, evicts its
+  pods through the Eviction API so that PodDisruptionBudgets are respected, asks again for
+  refused evictions, and waits until the pods are gone. Static pods and Daemon Set pods stay.
+  It stops if the node is uncordoned, deleted or replaced meanwhile.
+  A preview lists what will be evicted; pods without a controller and pods with `emptyDir` data
+  each need a choice that is off by default. The grace period and the time limit (10 minutes by
+  default) can be changed. Kubecraft itself does the work, one drain at a time: leaving the
+  context stops it, closing the window asks first, and if Kubecraft is killed it ends there.
+  Ending a drain never uncordons the node, and evicted pods are not restored. Cordon and
+  uncordon need `patch` on `nodes`; a drain also needs `get` on `nodes`, `list` on `pods` in the
+  whole cluster and `create` on `pods/eviction`.
 - **MCP server**: `kubecraft mcp --stdio` exposes read and write Kubernetes tools
   (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`, `list_pod_metrics`,
   `apply_resource`, `scale_resource`, `delete_resource`, `exec_pod`, `port_forward`,

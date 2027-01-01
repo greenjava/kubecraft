@@ -1,6 +1,7 @@
 //! Kubecraft's main window, reproducing the Freelens workspace layout: top navigation
 //! bar, cluster sidebar, resource pages, details drawer, bottom dock and status bar.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -38,7 +39,8 @@ use kubecraft_core::prometheus::{
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
 use kubecraft_core::{
     ContextInfo, DetailSection, DetailSnapshot, KubeconfigStore, MetricSample, MetricsSnapshot,
-    NodeMetricSample, PodPort, PodRow, ResourceLink, ResourceList, ResourceRow, Tone, resource_def,
+    NodeMetricSample, PodPort, PodRow, ResourceCell, ResourceLink, ResourceList, ResourceRow, Tone,
+    resource_def,
 };
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -49,6 +51,7 @@ use crate::charts::{
     donut_chart, legend_row, time_series_chart,
 };
 use crate::details;
+use crate::drain::CloseChoice;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::object_actions::{Cluster, ObjectActions};
@@ -1893,20 +1896,27 @@ fn action_target(title_key: &'static str, row: &ResourceRow) -> Option<ObjectRef
 }
 
 /// Replaces the row of the same object, unless the watch already brought this generation:
-/// that row has the change too, and its status may be newer.
+/// that row has the change too, and its status may be newer. Nodes have no generation; their
+/// resource version, which only grows, tells which row is newer.
 fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
     let identity = |row: &ResourceRow| {
         let metadata = row.raw.get("metadata");
         let field = |key: &str| metadata.and_then(|metadata| metadata.get(key)).cloned();
+        let version = field("resourceVersion")
+            .and_then(|version| version.as_str()?.parse::<u64>().ok())
+            .filter(|_| field("generation").is_none());
         (
             field("uid"),
             field("generation").and_then(|value| value.as_i64()),
+            version,
         )
     };
-    let (uid, generation) = identity(&row);
+    let (uid, generation, version) = identity(&row);
     if let Some(old) = rows.iter_mut().find(|old| {
-        let (old_uid, old_generation) = identity(old);
-        old_uid == uid && old_generation < generation
+        let (old_uid, old_generation, old_version) = identity(old);
+        let newer = old_generation < generation
+            || matches!((old_version, version), (Some(old), Some(new)) if old < new);
+        old_uid == uid && newer
     }) {
         *old = row;
     }
@@ -7953,7 +7963,7 @@ impl KubecraftApp {
             },
             _ => match &self.resource_load {
                 ResourceLoad::Ready(list) => {
-                    filtered_resources(&list.rows, namespace_filter, &self.pod_filter).len()
+                    filtered_resources(list, namespace_filter, &self.pod_filter).len()
                 }
                 _ => 0,
             },
@@ -9945,8 +9955,7 @@ impl KubecraftApp {
                         } else {
                             None
                         };
-                        let filtered =
-                            filtered_resources(&list.rows, namespace_filter, &self.pod_filter);
+                        let filtered = filtered_resources(list, namespace_filter, &self.pod_filter);
                         resources_table(
                             ui,
                             p,
@@ -10164,7 +10173,7 @@ impl KubecraftApp {
                                 .map(|(key, cell)| {
                                     (
                                         t(key),
-                                        tone_text(&cell.text, cell.tone),
+                                        tone_text(&cell_text(key, cell), cell.tone),
                                         Some(tone_color(p, cell.tone)),
                                     )
                                 })
@@ -11794,7 +11803,10 @@ impl eframe::App for KubecraftApp {
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
-            if self.mcp_save_blocking() {
+            if self.object_actions.hold_close() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.mcp_save_blocking() {
                 self.close_after_mcp_save = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11879,6 +11891,11 @@ impl eframe::App for KubecraftApp {
             .frame(Frame::new().fill(p.layout_bg).inner_margin(top_bar_margin))
             .show(ui, |ui| self.top_bar(ui, &p));
         self.updates.notice(ui, &p);
+        match self.object_actions.drain_ui(ui, &p, self.runtime.as_ref()) {
+            Some(CloseChoice::Close) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(CloseChoice::Stay) => updates::set_restart(&self.restart, None),
+            None => {}
+        }
 
         egui::Panel::bottom("status-bar")
             .frame(
@@ -14031,13 +14048,31 @@ pub(crate) fn tone_color(p: &Palette, tone: Tone) -> Color32 {
     }
 }
 
+/// The message for a cell that holds a word of Kubecraft rather than a value of the cluster.
+fn cell_message(column: &str, cell: &ResourceCell) -> Option<&'static str> {
+    match (column, cell.text.as_str()) {
+        ("col-scheduling", "Enabled") => Some("scheduling-enabled"),
+        ("col-scheduling", "Disabled") => Some("scheduling-disabled"),
+        _ => None,
+    }
+}
+
+/// A cell as it is shown, in the language of the interface.
+fn cell_text<'a>(column: &str, cell: &'a ResourceCell) -> Cow<'a, str> {
+    match cell_message(column, cell) {
+        Some(key) => Cow::Owned(t(key)),
+        None => Cow::Borrowed(&cell.text),
+    }
+}
+
 fn filtered_resources<'a>(
-    rows: &'a [ResourceRow],
+    list: &'a ResourceList,
     namespace: Option<&str>,
     filter: &str,
 ) -> Vec<&'a ResourceRow> {
     let query = filter.trim().to_lowercase();
-    rows.iter()
+    list.rows
+        .iter()
         .filter(|row| namespace.is_none_or(|wanted| row.namespace.as_deref() == Some(wanted)))
         .filter(|row| {
             query.is_empty()
@@ -14047,10 +14082,11 @@ fn filtered_resources<'a>(
                     .as_ref()
                     .is_some_and(|namespace| namespace.to_lowercase().contains(&query))
                 || row.age.to_lowercase().contains(&query)
-                || row
-                    .cells
+                || list
+                    .columns
                     .iter()
-                    .any(|cell| cell.text.to_lowercase().contains(&query))
+                    .zip(&row.cells)
+                    .any(|(key, cell)| cell_text(key, cell).to_lowercase().contains(&query))
         })
         .collect()
 }
@@ -14147,10 +14183,10 @@ fn resources_table(
                     );
                     column += 1;
                 }
-                for (cell_index, _) in columns.iter().enumerate() {
+                for (cell_index, key) in columns.iter().enumerate() {
                     if let Some(cell) = row.cells.get(cell_index) {
                         draw(
-                            &tone_text(&cell.text, cell.tone),
+                            &tone_text(&cell_text(key, cell), cell.tone),
                             tone_color(p, cell.tone),
                             widths[column],
                         );
@@ -14534,10 +14570,15 @@ mod tests {
 
     #[test]
     fn resource_filter_matches_name_namespace_and_cells() {
-        let rows = vec![
-            resource_row("api", Some("payments"), "2/2"),
-            resource_row("worker", Some("batch"), "0/1"),
-        ];
+        let rows = ResourceList {
+            columns: vec!["col-ready"],
+            namespaced: true,
+            has_age: true,
+            rows: vec![
+                resource_row("api", Some("payments"), "2/2"),
+                resource_row("worker", Some("batch"), "0/1"),
+            ],
+        };
         assert_eq!(filtered_resources(&rows, None, "api").len(), 1);
         assert_eq!(filtered_resources(&rows, None, "payments").len(), 1);
         assert_eq!(filtered_resources(&rows, None, "0/1").len(), 1);
@@ -14546,6 +14587,62 @@ mod tests {
             filtered_resources(&rows, Some("payments"), "worker").len(),
             0
         );
+    }
+
+    #[test]
+    fn the_scheduling_words_are_messages_of_every_language() {
+        let row = |node: serde_json::Value| {
+            let def = kubecraft_core::resource_def("nav-nodes").expect("nodes");
+            (def.columns, (def.cells)(&node))
+        };
+        for (node, expected) in [
+            (serde_json::json!({}), "scheduling-enabled"),
+            (
+                serde_json::json!({"spec": {"unschedulable": true}}),
+                "scheduling-disabled",
+            ),
+        ] {
+            let (columns, cells) = row(node);
+            let keys: Vec<_> = columns
+                .iter()
+                .zip(&cells)
+                .filter_map(|(column, cell)| cell_message(column, cell))
+                .collect();
+            assert_eq!(keys, [expected]);
+            for language in kubecraft_l10n::offered_languages() {
+                let catalog = std::fs::read_to_string(format!(
+                    "{}/../kubecraft-l10n/locales/{language}/columns.ftl",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .expect("catalog");
+                let line = format!("{expected} = ");
+                assert!(catalog.lines().any(|text| text.starts_with(&line)));
+            }
+        }
+        // The same word in another column is a value of the cluster.
+        let cell = &resource_row("a", None, "Enabled").cells[0];
+        assert_eq!(cell_message("col-status", cell), None);
+    }
+
+    #[test]
+    fn a_node_row_is_only_replaced_by_a_later_version() {
+        let row = |version: &str, cordoned: bool| ResourceRow {
+            raw: serde_json::json!({
+                "metadata": {"uid": "a", "resourceVersion": version},
+                "spec": {"unschedulable": cordoned}
+            }),
+            ..resource_row("worker-1", None, "")
+        };
+        for (shown, answer, replaced) in [
+            ("99", "100", true),
+            ("100", "99", false),
+            ("100", "100", false),
+            ("100", "unknown", false),
+        ] {
+            let mut rows = vec![row(shown, false)];
+            replace_row(&mut rows, row(answer, true));
+            assert_eq!(rows[0].raw["spec"]["unschedulable"], replaced, "{answer}");
+        }
     }
 
     #[test]

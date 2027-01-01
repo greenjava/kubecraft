@@ -130,16 +130,39 @@ for workloads, and replaces resources from edited YAML through dynamic Kubernete
 
 `kubecraft-core::object_actions` holds the one-click actions of the details drawer.
 `ObjectAction::offered` maps a page and the state of an object to its actions and `run`
-performs one within 30 seconds. Changes are JSON merge patches that carry the UID of the
-object on screen, so an object recreated under the same name is refused. A rollback reads the
+performs one within 30 seconds. Changes are JSON merge patches that carry the UID of the object
+on screen, so an object recreated under the same name is refused. A rollback reads the
 Deployment and the ReplicaSets it controls, sends the difference between the two pod templates
 without the `pod-template-hash` label, with the `resourceVersion` it read, and reads again
 after a conflict. A trigger creates a Job owned by the Cron Job with the
 `cronjob.kubernetes.io/instantiate: manual` annotation. Forbidden requests name the missing
 verb, resource and namespace. `kubecraft/src/object_actions.rs` draws the action bar and the
-dialogs, runs actions on Tokio, and drops results of a context that is no longer open. To add
-an action, for another kind too, add an `ObjectAction` variant, its arms in `offered` and
-`run_with`, and its `wording`; the bar, the confirmation and the progress come with it.
+dialogs, runs actions on Tokio, and drops results of a context that is no longer open. It keeps
+track of requests in flight across context changes, so that their object is still busy when the
+user comes back. To add an action, for another kind too, add an `ObjectAction` variant, its
+arms in `offered` and `run_with`, and its `wording`; the bar, the confirmation and the progress
+come with it.
+
+`kubecraft-core::drain` drains a node. `plan` lists its pods and sorts them with the rules of
+`kubectl drain`; unlike kubectl it does not check that the DaemonSet of a pod still exists.
+`drain` cordons the node, plans again, and stops before any eviction when a pod needs a choice
+that was not made. It then sends evictions (`pods/eviction`, at most 10 at once) with the UID
+of each pod, and lists the pods of the node every 2 seconds until they are gone. Answers 429,
+502, 503 and 504, conflicts, lost connections and namespaces being deleted are tried again
+after 5 seconds, or after the delay the server asks for, up to 60; other errors fail that pod
+and the others go on. Its client does not use the retries of `kube`, which would hide the
+refusals of a PodDisruptionBudget. The time limit covers the whole drain and each request has
+30 seconds. Before each batch of 10 evictions and at the end it reads the node again, and stops
+when the node is not cordoned or has another UID. The API server cannot refuse a late uncordon
+by resource version, because cordoning a cordoned node does not change that version, so a late
+uncordon can still meet the evictions of one batch.
+
+The drain only exists in the future that `drain` returns, and sending or dropping its `stop`
+ends it. `crates/kubecraft/src/drain.rs` owns that sender, so the drain cannot outlive what
+shows it: a dialog, or a notice on every page while the dialog is hidden. Leaving the context
+drops the sender and shows how far the drain went; closing the window is held until the user
+stops the drain or keeps it. A request in flight at that moment may still take effect, which the
+dialog shows as an unknown answer.
 
 `kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
 the configured Helm binary, defaulting to `helm` from `PATH` (`list --all-namespaces --all

@@ -14,6 +14,7 @@ use kubecraft_core::{ResourceLink, ResourceRow};
 use kubecraft_l10n::{text as t, text_with_args};
 use tokio::runtime::Runtime;
 
+use crate::drain::{CloseChoice, Drains};
 use crate::theme::{Palette, text};
 use crate::widgets::{self, ButtonKind, Level, emoji};
 
@@ -91,6 +92,20 @@ fn wording(action: ObjectAction) -> Wording {
             "object-action-trigger-done",
             Some("object-action-trigger-confirm"),
         ),
+        ObjectAction::Cordon => (
+            emoji::CORDON,
+            "object-action-cordon",
+            "object-action-cordon-running",
+            "object-action-cordon-done",
+            None,
+        ),
+        ObjectAction::Uncordon => (
+            emoji::SUCCESS,
+            "object-action-uncordon",
+            "object-action-uncordon-running",
+            "object-action-uncordon-done",
+            None,
+        ),
     };
     Wording {
         emoji,
@@ -108,6 +123,7 @@ enum RunState {
 
 struct ActionRun {
     id: u64,
+    cluster: Option<Cluster>,
     object: ObjectRef,
     action: ObjectAction,
     state: RunState,
@@ -143,6 +159,7 @@ pub struct ObjectActions {
     cluster: Option<Cluster>,
     runs: Vec<ActionRun>,
     dialog: Option<Dialog>,
+    drains: Drains,
 }
 
 impl Default for ObjectActions {
@@ -155,20 +172,31 @@ impl Default for ObjectActions {
             cluster: None,
             runs: Vec::new(),
             dialog: None,
+            drains: Drains::default(),
         }
     }
 }
 
 impl ObjectActions {
     /// Takes the results that arrived. Those of another context than `cluster` are dropped;
-    /// a request already sent is not interrupted.
+    /// a request already sent is not interrupted, but a drain is stopped.
     pub fn poll(&mut self, cluster: Option<Cluster>) -> Vec<Finished> {
         if self.cluster != cluster {
             self.cluster = cluster;
-            self.runs.clear();
+            // A request that was sent goes on. When the user comes back before it ends, its
+            // object has to be busy still: a late uncordon would undo the cordon of a drain.
+            self.runs
+                .retain(|run| matches!(run.state, RunState::Running));
             self.dialog = None;
+            self.drains.leave_context();
         }
         let mut finished = Vec::new();
+        if let Some(node) = self.drains.poll(self.cluster.as_ref()) {
+            finished.push(Finished {
+                title_key: "nav-nodes",
+                result: Ok(Some(node)),
+            });
+        }
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Finished(id, result) => finished.extend(self.finish(id, result)),
@@ -192,6 +220,10 @@ impl ObjectActions {
 
     fn finish(&mut self, id: u64, result: Result<ActionOutcome, String>) -> Option<Finished> {
         let index = self.runs.iter().position(|run| run.id == id)?;
+        if self.runs[index].cluster != self.cluster {
+            self.runs.remove(index);
+            return None;
+        }
         let title_key = self.runs[index].object.title_key;
         let result = match result {
             Ok(outcome) => {
@@ -213,6 +245,22 @@ impl ObjectActions {
             }
         };
         Some(Finished { title_key, result })
+    }
+
+    /// Whether the window has to stay open because a drain runs; asks what to do with it.
+    pub fn hold_close(&mut self) -> bool {
+        self.drains.hold_close()
+    }
+
+    /// Draws the running drain, on every page. Returns the answer to
+    /// [`ObjectActions::hold_close`] once there is one.
+    pub fn drain_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        runtime: Option<&Runtime>,
+    ) -> Option<CloseChoice> {
+        self.drains.ui(ui, p, runtime, self.cluster.as_ref())
     }
 
     fn next_id(&mut self) -> u64 {
@@ -273,6 +321,7 @@ impl ObjectActions {
             .retain(|run| matches!(run.state, RunState::Running));
         self.runs.push(ActionRun {
             id,
+            cluster: Some(cluster.clone()),
             object: object.clone(),
             action,
             state: RunState::Running,
@@ -293,6 +342,14 @@ impl ObjectActions {
         });
     }
 
+    /// The last action on `object` of the open context.
+    fn run_of(&self, object: &ObjectRef) -> Option<&ActionRun> {
+        self.runs
+            .iter()
+            .rev()
+            .find(|run| run.object == *object && run.cluster == self.cluster)
+    }
+
     /// Draws the actions of an object and the state of the last one. Returns the created
     /// object when its link was clicked.
     pub fn bar_ui(
@@ -308,10 +365,11 @@ impl ObjectActions {
             return None;
         }
         let busy = self
-            .runs
-            .iter()
-            .any(|run| run.object == *object && matches!(run.state, RunState::Running));
+            .run_of(object)
+            .is_some_and(|run| matches!(run.state, RunState::Running))
+            || self.drains.is_draining(object);
         let mut clicked = None;
+        let mut open_drain = false;
         ui.horizontal_wrapped(|ui| {
             for action in offered {
                 let wording = wording(action);
@@ -326,7 +384,17 @@ impl ObjectActions {
                     clicked = Some(action);
                 }
             }
+            if object.title_key == "nav-nodes" {
+                open_drain = self.drains.button_ui(ui, p, !busy);
+            }
         });
+        if open_drain {
+            // A drain cordons the node, so the result of an earlier action no longer holds.
+            let cluster = self.cluster.as_ref();
+            self.runs
+                .retain(|run| run.object != *object || run.cluster.as_ref() != cluster);
+            self.drains.open(ui.ctx(), runtime, cluster, object.clone());
+        }
         if let Some(action) = clicked {
             let on_delete = raw
                 .pointer("/spec/updateStrategy/type")
@@ -335,7 +403,7 @@ impl ObjectActions {
             self.request(ui.ctx(), runtime, object.clone(), action, on_delete);
         }
         let mut link = None;
-        if let Some(run) = self.runs.iter().rev().find(|run| run.object == *object) {
+        if let Some(run) = self.run_of(object) {
             let wording = wording(run.action);
             match &run.state {
                 RunState::Running => widgets::loading(ui, p, &t(wording.running)),
@@ -466,7 +534,7 @@ fn revisions_ui(ui: &mut egui::Ui, p: &Palette, revisions: &Revisions, picked: &
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn cluster(context: &str) -> Option<Cluster> {
@@ -489,6 +557,7 @@ mod tests {
         let id = actions.next_id();
         actions.runs.push(ActionRun {
             id,
+            cluster: actions.cluster.clone(),
             object: object("nav-deployments"),
             action,
             state: RunState::Running,
@@ -497,7 +566,7 @@ mod tests {
     }
 
     /// Labels of one frame, with whether the widget is disabled.
-    fn labels(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, bool)> {
+    pub(crate) fn labels(mut draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, bool)> {
         assert!(kubecraft_l10n::set_language("en"));
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -553,6 +622,8 @@ mod tests {
                 ObjectAction::SuspendCronJob,
                 ObjectAction::ResumeCronJob,
                 ObjectAction::TriggerCronJob,
+                ObjectAction::Cordon,
+                ObjectAction::Uncordon,
             ] {
                 let wording = wording(action);
                 for key in [
@@ -632,6 +703,31 @@ mod tests {
             .send(Event::Finished(id, Err("no access".to_owned())));
         assert!(actions.poll(cluster("prod")).is_empty());
         assert!(actions.dialog.is_none() && actions.runs.is_empty());
+    }
+
+    #[test]
+    fn a_pending_uncordon_still_prevents_a_drain_after_a_context_change() {
+        let mut actions = ObjectActions::default();
+        actions.poll(cluster("dev"));
+        let id = running(&mut actions, ObjectAction::Uncordon);
+        let node = object("nav-nodes");
+        actions.runs[0].object = node.clone();
+        let drain = |actions: &mut ObjectActions| {
+            let shown = labels(|ui| {
+                let raw = serde_json::json!({"spec": {"unschedulable": true}});
+                actions.bar_ui(ui, &Palette::of(true), None, &node, &raw);
+            });
+            disabled(&shown, "Drain…")
+        };
+        assert_eq!(drain(&mut actions), Some(true));
+        actions.poll(cluster("prod"));
+        assert_eq!(drain(&mut actions), Some(false));
+        actions.poll(cluster("dev"));
+        assert_eq!(drain(&mut actions), Some(true));
+        let done = Event::Finished(id, Ok(ActionOutcome::default()));
+        let _ = actions.tx.send(done);
+        assert_eq!(actions.poll(cluster("dev")).len(), 1);
+        assert_eq!(drain(&mut actions), Some(false));
     }
 
     #[test]

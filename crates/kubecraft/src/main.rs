@@ -6,6 +6,7 @@ mod ansi;
 mod app;
 mod charts;
 mod details;
+mod drain;
 mod history;
 mod nav;
 mod object_actions;
