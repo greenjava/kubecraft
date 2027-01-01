@@ -11,6 +11,7 @@ mod history;
 mod namespaces;
 mod nav;
 mod object_actions;
+mod pod_logs;
 mod theme;
 mod updates;
 mod widgets;

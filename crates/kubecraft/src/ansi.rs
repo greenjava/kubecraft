@@ -1,6 +1,8 @@
 //! ANSI SGR parsing for colored log output in the dock.
 
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use std::ops::Range;
+
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use egui::{Color32, FontFamily, FontId, Stroke};
 
 const TERMINAL_PALETTE: [u32; 16] = [
@@ -9,7 +11,7 @@ const TERMINAL_PALETTE: [u32; 16] = [
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct AnsiStyle {
+pub struct AnsiStyle {
     fg: Option<Color32>,
     bg: Option<Color32>,
     bold: bool,
@@ -164,24 +166,16 @@ fn text_format(style: AnsiStyle, default_fg: Color32, default_bg: Color32) -> Te
     }
 }
 
-fn push_text(
-    job: &mut LayoutJob,
-    text: &str,
-    style: AnsiStyle,
-    default_fg: Color32,
-    default_bg: Color32,
-) {
-    if text.is_empty() {
-        return;
-    }
-    job.append(text, 0.0, text_format(style, default_fg, default_bg));
-}
-
-/// Parses ANSI SGR sequences in log text and builds a colored [`LayoutJob`].
+/// Builds a colored [`LayoutJob`] from log text that starts with `style` active.
 ///
 /// Non-SGR CSI and OSC control sequences are stripped; printable text is kept verbatim
 /// with its active foreground/background colors and attributes.
-pub fn ansi_log_job(text: &str, default_fg: Color32, default_bg: Color32) -> LayoutJob {
+pub fn ansi_log_job(
+    text: &str,
+    mut style: AnsiStyle,
+    default_fg: Color32,
+    default_bg: Color32,
+) -> LayoutJob {
     let mut job = LayoutJob {
         wrap: TextWrapping {
             max_width: f32::INFINITY,
@@ -189,8 +183,55 @@ pub fn ansi_log_job(text: &str, default_fg: Color32, default_bg: Color32) -> Lay
         },
         ..Default::default()
     };
+    parse_ansi(text, &mut style, |text, style| {
+        job.append(text, 0.0, text_format(style, default_fg, default_bg));
+    });
+    job
+}
+
+/// Strips control sequences from `text` and leaves in `style` what is active after it.
+pub fn ansi_plain_text(text: &str, style: &mut AnsiStyle) -> String {
+    let mut plain = String::with_capacity(text.len());
+    parse_ansi(text, style, |text, _| plain.push_str(text));
+    plain
+}
+
+/// Gives the sorted byte `ranges` of the job's text their own colours.
+pub fn highlight(job: &mut LayoutJob, ranges: &[Range<usize>], fg: Color32, bg: Color32) {
+    for range in ranges {
+        let mut sections = Vec::with_capacity(job.sections.len() + 2);
+        for section in job.sections.drain(..) {
+            let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
+            let from = range.start.clamp(start, end);
+            let to = range.end.clamp(start, end);
+            for (part, marked) in [(start..from, false), (from..to, true), (to..end, false)] {
+                if part.is_empty() {
+                    continue;
+                }
+                let mut format = section.format.clone();
+                if marked {
+                    format.color = fg;
+                    format.background = bg;
+                }
+                sections.push(LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: ByteIndex(part.start)..ByteIndex(part.end),
+                    format,
+                });
+            }
+        }
+        job.sections = sections;
+    }
+}
+
+/// Passes each run of printable text to `emit` with its style.
+fn parse_ansi(text: &str, style: &mut AnsiStyle, mut emit: impl FnMut(&str, AnsiStyle)) {
+    let mut push_text = |text: &str, style: AnsiStyle| {
+        if !text.is_empty() {
+            emit(text, style);
+        }
+    };
     let bytes = text.as_bytes();
-    let mut style = AnsiStyle::default();
     let mut plain_start = 0;
     let mut index = 0;
     while index < bytes.len() {
@@ -198,13 +239,7 @@ pub fn ansi_log_job(text: &str, default_fg: Color32, default_bg: Color32) -> Lay
             index += 1;
             continue;
         }
-        push_text(
-            &mut job,
-            &text[plain_start..index],
-            style,
-            default_fg,
-            default_bg,
-        );
+        push_text(&text[plain_start..index], *style);
         if index + 1 >= bytes.len() {
             index = bytes.len();
             plain_start = index;
@@ -219,7 +254,7 @@ pub fn ansi_log_job(text: &str, default_fg: Color32, default_bg: Color32) -> Lay
                 if end < bytes.len() {
                     let parameters = String::from_utf8_lossy(&bytes[index + 2..end]);
                     if bytes[end] == b'm' {
-                        apply_sgr(&parameters, &mut style);
+                        apply_sgr(&parameters, style);
                     }
                     index = end + 1;
                 } else {
@@ -252,14 +287,7 @@ pub fn ansi_log_job(text: &str, default_fg: Color32, default_bg: Color32) -> Lay
         }
         plain_start = index;
     }
-    push_text(
-        &mut job,
-        &text[plain_start..],
-        style,
-        default_fg,
-        default_bg,
-    );
-    job
+    push_text(&text[plain_start..], *style);
 }
 
 #[cfg(test)]
@@ -277,6 +305,7 @@ mod tests {
     fn renders_xterm_foreground_colors_and_strips_sequences() {
         let job = ansi_log_job(
             "\x1b[32mLOG\x1b[39m \x1b[38;5;3m[NestFactory]\x1b[39m: starting",
+            AnsiStyle::default(),
             Color32::WHITE,
             Color32::BLACK,
         );
@@ -301,6 +330,7 @@ mod tests {
     fn handles_reset_truecolor_background_and_attributes() {
         let job = ansi_log_job(
             "\x1b[1;31mERR\x1b[0m \x1b[38;2;12;34;56;4mraw\x1b[22;24;39;44m bg",
+            AnsiStyle::default(),
             Color32::WHITE,
             Color32::TRANSPARENT,
         );
@@ -316,6 +346,7 @@ mod tests {
     fn handles_escapes_before_multibyte_chars_and_invalid_sgr_values() {
         let job = ansi_log_job(
             "\x1bé\x1b中visible\x1b[1;99999;31mERR",
+            AnsiStyle::default(),
             Color32::WHITE,
             Color32::TRANSPARENT,
         );
@@ -328,6 +359,7 @@ mod tests {
     fn strips_osc_titles_and_ignores_malformed_escapes() {
         let job = ansi_log_job(
             "\x1b]0;title\x07visible\x1b[2K text\x1b",
+            AnsiStyle::default(),
             Color32::WHITE,
             Color32::TRANSPARENT,
         );
@@ -344,6 +376,7 @@ mod tests {
                 for weight in ["", "1;", "2;", "1;2;"] {
                     let job = ansi_log_job(
                         &format!("\u{1b}[{weight}{code}mtext"),
+                        AnsiStyle::default(),
                         p.text_accent,
                         p.dock_info_bg,
                     );
@@ -357,5 +390,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn style_carries_over_to_the_next_line() {
+        let mut style = AnsiStyle::default();
+        assert_eq!(ansi_plain_text("\x1b[31mfirst", &mut style), "first");
+        let job = ansi_log_job("second", style, Color32::WHITE, Color32::BLACK);
+        assert_eq!(job.sections[0].format.color, indexed_color(1));
+        assert_eq!(ansi_plain_text("\x1b[0m", &mut style), "");
+        assert_eq!(style, AnsiStyle::default());
+    }
+
+    #[test]
+    fn highlight_splits_sections_and_keeps_the_text() {
+        let mut job = ansi_log_job(
+            "ab\x1b[31mcdef",
+            AnsiStyle::default(),
+            Color32::WHITE,
+            Color32::BLACK,
+        );
+        highlight(&mut job, &[1..3, 5..6], Color32::BLUE, Color32::YELLOW);
+        let marked: String = job
+            .sections
+            .iter()
+            .filter(|section| section.format.background == Color32::YELLOW)
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect::<Vec<_>>()
+            .join("|");
+        assert_eq!(job.text, "abcdef");
+        assert_eq!(marked, "b|c|f");
+        let covered: usize = job
+            .sections
+            .iter()
+            .map(|section| section.byte_range.end.0 - section.byte_range.start.0)
+            .sum();
+        assert_eq!(covered, job.text.len());
     }
 }

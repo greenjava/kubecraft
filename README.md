@@ -121,12 +121,17 @@ bar is kept.
   `default`) and says so. When the namespaces cannot be listed, type the ones you can use in
   the namespace menu; they are remembered per context in `namespaces.json` in the user
   configuration folder. See [Required RBAC](#required-rbac).
-- **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with ANSI
-  SGR color rendering and a refresh action.
+- **Logs**: pod details open the bottom dock on the pod logs, starting with the last 1000
+  lines and following new output, with ANSI SGR colors. Choose the container (init and
+  ephemeral ones included), pause, read the log of the instance before the last restart,
+  show timestamps, search, and copy or save the displayed lines. The panel keeps the last
+  10,000 lines (4 MiB at most). Hiding it closes the stream; showing it again starts over
+  from the last 1000 lines.
 - **Terminal**: pod details open an interactive shell TTY (default `/bin/sh`, configurable
   in Settings) in the bottom dock over the Kubernetes exec WebSocket, rendered with a VT
   emulator (colors, cursor, resize, clipboard copy/paste, configurable font size and
-  scrollback, control keys and arrows). Pod exec needs `get` and
+  scrollback, control keys and arrows). A pod with several containers asks which one to
+  use. Pod exec needs `get` and
   `create` on the `pods/exec` subresource in the pod namespace; Kubecraft reports the
   required RBAC verbs when the API returns Forbidden:
   `kubectl auth can-i get pods --subresource=exec -n <namespace>` and

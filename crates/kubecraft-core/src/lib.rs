@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod config;
+pub mod containers;
 pub mod details;
 pub mod drain;
 pub mod error;

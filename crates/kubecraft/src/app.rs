@@ -16,7 +16,6 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb};
 
-use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, Pos2, Rect, ResizeDirection,
     RichText, Sense, Stroke, pos2, vec2,
@@ -46,7 +45,6 @@ use kubecraft_core::{
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
-use crate::ansi::ansi_log_job;
 use crate::charts::{
     ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
     donut_chart, legend_row, time_series_chart,
@@ -57,6 +55,7 @@ use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, Ti
 use crate::namespaces::{self, ListStatus, Namespaces};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::object_actions::{Cluster, ObjectActions};
+use crate::pod_logs::{self, LogTarget, PodLogs};
 use crate::theme::{self, Palette, radius, text};
 use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
@@ -896,14 +895,6 @@ enum WorkerEvent {
         scope: ListScope,
         fell_back: bool,
     },
-    LogsLoaded {
-        key: PodKey,
-        text: String,
-    },
-    LogsFailed {
-        key: PodKey,
-        message: String,
-    },
     ActionFinished {
         refresh: ActionRefresh,
         result: Result<(), String>,
@@ -1721,13 +1712,6 @@ impl DrawerState {
     }
 }
 
-enum TextLoad {
-    Idle,
-    Loading,
-    Ready(String),
-    Failed(String),
-}
-
 #[derive(Clone)]
 enum DeleteTarget {
     Pod {
@@ -2096,10 +2080,7 @@ pub struct KubecraftApp {
     pending_selection: Option<ResourceKey>,
     drawer: DrawerState,
     favorites: Vec<String>,
-    logs_key: Option<PodKey>,
-    logs_load: TextLoad,
-    logs_layout: Option<LayoutJob>,
-    logs_layout_theme: bool,
+    logs: PodLogs,
     delete_target: Option<DeleteTarget>,
     scale_target: Option<ScaleTarget>,
     scale_value: i32,
@@ -2832,10 +2813,7 @@ impl KubecraftApp {
             pending_selection: None,
             drawer: DrawerState::default(),
             favorites: kubecraft_core::favorites::load_favorites(),
-            logs_key: None,
-            logs_load: TextLoad::Idle,
-            logs_layout: None,
-            logs_layout_theme: false,
+            logs: PodLogs::default(),
             delete_target: None,
             scale_target: None,
             scale_value: 1,
@@ -3265,6 +3243,7 @@ impl KubecraftApp {
             self.invalidate_extension_run();
             self.stop_watch();
             self.close_all_terminals();
+            self.close_logs();
             self.stop_all_port_forward_tasks();
             self.reset_port_forward_context_state();
             self.reset_metrics();
@@ -3688,6 +3667,7 @@ impl KubecraftApp {
         self.invalidate_extension_run();
         self.stop_watch();
         self.close_all_terminals();
+        self.close_logs();
         self.stop_all_port_forward_tasks();
         self.reset_port_forward_context_state();
         self.reset_metrics();
@@ -3932,18 +3912,6 @@ impl KubecraftApp {
                         self.namespaces.resources.finished(scope, fell_back);
                         self.resource_load = ResourceLoad::Failed(message);
                         self.selected_resource = None;
-                    }
-                }
-                WorkerEvent::LogsLoaded { key, text } => {
-                    if self.logs_key.as_ref() == Some(&key) {
-                        self.logs_load = TextLoad::Ready(text);
-                        self.logs_layout = None;
-                    }
-                }
-                WorkerEvent::LogsFailed { key, message } => {
-                    if self.logs_key.as_ref() == Some(&key) {
-                        self.logs_load = TextLoad::Failed(message);
-                        self.logs_layout = None;
                     }
                 }
                 WorkerEvent::ActionFinished { refresh, result } => match result {
@@ -5576,48 +5544,44 @@ impl KubecraftApp {
         });
     }
 
-    fn start_logs_load(&mut self, ctx: &egui::Context, namespace: String, name: String) {
+    fn open_logs(&mut self, ctx: &egui::Context, namespace: String, pod: String) {
         let Some(active) = self.selected.clone() else {
             return;
         };
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
+        self.open_dock_tab(DockKind::Logs);
+        self.set_logs_title(format!("{} · {pod}", t("dock-pod-logs")));
+        let target = LogTarget {
+            kubeconfig: match active.source {
+                ContextSource::Default => None,
+                ContextSource::File(path) => Some(path),
+            },
+            context: active.name,
+            namespace,
+            pod,
         };
-        let tx = self.tx.clone();
-        let repaint = ctx.clone();
-        let key = (namespace, name);
-        self.logs_key = Some(key.clone());
-        self.logs_load = TextLoad::Loading;
-        self.logs_layout = None;
-        runtime.spawn(async move {
-            let result = match &active.source {
-                ContextSource::Default => {
-                    kubecraft_core::logs::fetch_pod_logs(&active.name, &key.0, &key.1, None).await
-                }
-                ContextSource::File(path) => {
-                    kubecraft_core::logs::fetch_pod_logs_from(
-                        path,
-                        &active.name,
-                        &key.0,
-                        &key.1,
-                        None,
-                    )
-                    .await
-                }
-            };
-            let event = match result {
-                Ok(text) => WorkerEvent::LogsLoaded {
-                    key: key.clone(),
-                    text,
-                },
-                Err(error) => WorkerEvent::LogsFailed {
-                    key: key.clone(),
-                    message: error.to_string(),
-                },
-            };
-            let _ = tx.send(event);
-            repaint.request_repaint();
-        });
+        self.logs.open(ctx, self.runtime.as_ref(), target);
+    }
+
+    fn close_logs(&mut self) {
+        self.logs.clear();
+        self.set_logs_title(t("dock-pod-logs"));
+    }
+
+    fn set_logs_title(&mut self, title: String) {
+        let mut tabs = self.dock.tabs.iter_mut();
+        if let Some(tab) = tabs.find(|tab| tab.kind == DockKind::Logs) {
+            tab.title = title;
+        }
+    }
+
+    fn default_container(&self, namespace: &str, name: &str) -> Option<String> {
+        let LoadState::Ready(pods) = &self.connection else {
+            return None;
+        };
+        pods.iter()
+            .find(|pod| pod.namespace == namespace && pod.name == name)?
+            .default_container
+            .clone()
     }
 
     fn spawn_delete(&mut self, ctx: &egui::Context, target: DeleteTarget) {
@@ -11392,7 +11356,7 @@ impl KubecraftApp {
         };
         let mut close = false;
         let mut open_logs = false;
-        let mut open_terminal = false;
+        let mut open_terminal: Option<Option<String>> = None;
         let mut open_link = None;
         let mut ports_action: Option<PortForwardPortsAction> = None;
         let mut ask_delete = false;
@@ -11445,17 +11409,28 @@ impl KubecraftApp {
                                 {
                                     close = true;
                                 }
-                                if icon_button(
+                                let terminal = icon_button(
                                     ui,
                                     p,
                                     ph::TERMINAL_WINDOW,
                                     &t("terminal-action"),
                                     true,
                                     false,
-                                )
-                                .clicked()
-                                {
-                                    open_terminal = true;
+                                );
+                                let pod = pod.as_ref();
+                                match pod.filter(|pod| pod.containers.len() > 1) {
+                                    Some(pod) => {
+                                        if let Some(name) =
+                                            pod_logs::terminal_menu(&terminal, &pod.containers)
+                                        {
+                                            open_terminal = Some(Some(name));
+                                        }
+                                    }
+                                    None if terminal.clicked() => {
+                                        open_terminal =
+                                            Some(pod.and_then(|pod| pod.default_container.clone()));
+                                    }
+                                    None => {}
                                 }
                                 if icon_button(ui, p, ph::LIST, &t("logs-action"), true, false)
                                     .clicked()
@@ -11515,20 +11490,10 @@ impl KubecraftApp {
             self.selected_pod = None;
         }
         if open_logs {
-            self.open_dock_tab(DockKind::Logs);
-            let title = format!("{} · {}", t("dock-pod-logs"), selected.1);
-            if let Some(tab) = self
-                .dock
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.kind == DockKind::Logs)
-            {
-                tab.title = title;
-            }
-            self.start_logs_load(ui.ctx(), selected.0.clone(), selected.1.clone());
+            self.open_logs(ui.ctx(), selected.0.clone(), selected.1.clone());
         }
-        if open_terminal {
-            self.open_terminal_for_pod(ui.ctx(), selected.0.clone(), selected.1.clone(), None);
+        if let Some(container) = open_terminal {
+            self.open_terminal_for_pod(ui.ctx(), selected.0.clone(), selected.1.clone(), container);
         }
         if let Some(action) = ports_action {
             let port_options = pod
@@ -11831,7 +11796,8 @@ impl KubecraftApp {
             match kind {
                 DockKind::Terminal => {
                     if let Some((namespace, name)) = self.selected_pod.clone() {
-                        self.open_terminal_for_pod(ui.ctx(), namespace, name, None);
+                        let container = self.default_container(&namespace, &name);
+                        self.open_terminal_for_pod(ui.ctx(), namespace, name, container);
                     } else {
                         self.open_dock_tab(DockKind::Terminal);
                     }
@@ -11853,7 +11819,6 @@ impl KubecraftApp {
             self.dock.expanded = !self.dock.expanded;
         }
 
-        let mut reload_logs = false;
         if self.dock.expanded
             && let Some((tab_id, kind)) = self.dock.active.and_then(|id| {
                 self.dock
@@ -11884,73 +11849,10 @@ impl KubecraftApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_min_size(vec2(ui.available_width(), 150.0));
-                            if matches!(self.logs_load, TextLoad::Ready(_))
-                                && (self.logs_layout.is_none()
-                                    || self.logs_layout_theme != self.dark)
-                            {
-                                let layout = match &self.logs_load {
-                                    TextLoad::Ready(text) => {
-                                        Some(ansi_log_job(text, p.text_accent, p.dock_info_bg))
-                                    }
-                                    _ => None,
-                                };
-                                self.logs_layout = layout;
-                                self.logs_layout_theme = self.dark;
-                            }
-                            match &self.logs_load {
-                                TextLoad::Loading => {
-                                    widgets::loading(ui, p, &t("loading-logs"));
-                                }
-                                TextLoad::Failed(message) => {
-                                    if error_banner(ui, p, &t("error-logs-title"), message) {
-                                        reload_logs = true;
-                                    }
-                                }
-                                TextLoad::Ready(_) => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(t("dock-pod-logs"))
-                                                .size(text::SMALL)
-                                                .color(p.text_primary),
-                                        );
-                                        if icon_button(
-                                            ui,
-                                            p,
-                                            ph::ARROW_CLOCKWISE,
-                                            &t("refresh-logs"),
-                                            true,
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            reload_logs = true;
-                                        }
-                                    });
-                                    egui::ScrollArea::both().auto_shrink([false, false]).show(
-                                        ui,
-                                        |ui| {
-                                            let job = match &self.logs_layout {
-                                                Some(job) => job.clone(),
-                                                None => LayoutJob::default(),
-                                            };
-                                            ui.add(
-                                                egui::Label::new(job)
-                                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                                    .selectable(true),
-                                            );
-                                        },
-                                    );
-                                }
-                                TextLoad::Idle => {
-                                    widgets::empty_state(ui, p, emoji::LOGS, &t("logs-hint"));
-                                }
-                            }
+                            self.logs.ui(ui, p, self.runtime.as_ref());
                         });
                 }
             }
-        }
-        if reload_logs && let Some((namespace, name)) = self.logs_key.clone() {
-            self.start_logs_load(ui.ctx(), namespace, name);
         }
     }
 
@@ -11984,8 +11886,9 @@ impl KubecraftApp {
         let Some((kind, active_closed)) = self.dock.remove_tab(id) else {
             return;
         };
-        if kind == DockKind::Terminal {
-            self.close_terminal_session(id);
+        match kind {
+            DockKind::Terminal => self.close_terminal_session(id),
+            DockKind::Logs => self.logs.clear(),
         }
         if active_closed {
             settle_terminal_after_active_close(&mut self.terminals, &mut self.dock, had_focus);
@@ -12178,6 +12081,7 @@ impl eframe::App for KubecraftApp {
                     .inner_margin(right_edge_margin),
             )
             .show(ui, |ui| self.dock_ui(ui, &p));
+        self.logs.end_frame();
 
         let generic_key = match self.page {
             Page::Resource(key) if key != "nav-pods" && kubecraft_core::resource_supported(key) => {
@@ -12987,7 +12891,7 @@ fn toolbar_search(ui: &mut egui::Ui, p: &Palette, id: &'static str, query: &mut 
 }
 
 /// A failed load with its Retry button; returns whether that was clicked.
-fn error_banner(ui: &mut egui::Ui, p: &Palette, title: &str, message: &str) -> bool {
+pub(crate) fn error_banner(ui: &mut egui::Ui, p: &Palette, title: &str, message: &str) -> bool {
     widgets::banner(ui, p, Level::Error, title, message, |ui| {
         ui.add_space(8.0);
         ui.add(widgets::button(
@@ -14774,6 +14678,8 @@ mod tests {
             node: "node-a".to_owned(),
             age: "3d".to_owned(),
             ports: Vec::new(),
+            containers: Vec::new(),
+            default_container: None,
         }
     }
 
