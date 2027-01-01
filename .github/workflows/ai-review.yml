@@ -20,8 +20,8 @@ jobs:
       statuses: write
     uses: greenjava/ai-review-kit/.github/workflows/review.yml@v0.6.1
     with:
-      backend: mistral-agents
-      model: mistral-5-flash
+      backend: litellm
+      model: openrouter/deepseek/deepseek-v4.1-flash-1214
       reasoning_effort: high
       allowed_authors: greenjava
       allowed_associations: OWNER,MEMBER,COLLABORATOR
@@ -29,4 +29,4 @@ jobs:
       status_context: review / review
       block_on: blocking
     secrets:
-      LLM_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      LLM_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
