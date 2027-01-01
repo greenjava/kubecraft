@@ -65,4 +65,6 @@ Colour never carries a meaning alone: statuses have a mark (`widgets::phase_emoj
   direction of a column. Lists of more than 200 rows only expose the rows near the visible ones.
 - Escape closes dialogs, except while an action on several objects runs: that one has a Stop
   button. A click outside does not, so forms are not lost.
-- Ctrl+K (Cmd+K on macOS) goes to the sidebar search, except in a terminal, where shells use it.
+- Ctrl+K (Cmd+K on macOS) opens the search, except in a terminal, where shells use it.
+- In the search the field keeps the focus: arrows move the selected line, which is announced as
+  its active descendant.

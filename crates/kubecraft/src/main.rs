@@ -15,6 +15,7 @@ mod nav;
 mod object_actions;
 mod pod_logs;
 mod releases;
+mod search;
 mod table;
 mod theme;
 mod updates;

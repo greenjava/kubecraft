@@ -74,6 +74,8 @@ pub struct CustomResources {
     found: Option<CustomKinds>,
     groups: Vec<Group>,
     by_page: HashMap<&'static str, Arc<CustomKind>>,
+    /// Counts the changes of the kinds.
+    revision: u64,
     /// Why the definitions are not followed.
     error: Option<String>,
     /// The kind that the list on screen was requested with.
@@ -94,6 +96,7 @@ impl Default for CustomResources {
             found: None,
             groups: Vec::new(),
             by_page: HashMap::new(),
+            revision: 0,
             error: None,
             loaded: None,
             open_groups: HashSet::new(),
@@ -109,6 +112,7 @@ impl CustomResources {
         // Dropping the sender stops the watch.
         self.stop = None;
         self.found = None;
+        self.revision = self.revision.wrapping_add(1);
         self.groups.clear();
         self.by_page.clear();
         self.error = None;
@@ -181,6 +185,7 @@ impl CustomResources {
                     }
                 }
                 self.found = Some(found);
+                self.revision = self.revision.wrapping_add(1);
             }
             WatchUpdate::Failed(error) => self.error = Some(error_text(&error)),
             WatchUpdate::Recovered => self.error = None,
@@ -336,21 +341,46 @@ impl CustomResources {
         click
     }
 
-    /// Says in the sidebar why kinds are missing or incomplete.
-    fn notices_ui(&self, ui: &mut egui::Ui, p: &Palette) {
+    /// The known kinds, sorted by group.
+    pub fn kinds(&self) -> &[Arc<CustomKind>] {
+        self.found.as_ref().map_or(&[], |found| &found.kinds)
+    }
+
+    /// A number that changes with the kinds.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether the cluster has not answered yet.
+    pub fn is_loading(&self) -> bool {
+        self.found.is_none() && self.error.is_none()
+    }
+
+    /// Why kinds are missing or incomplete, if they are.
+    pub fn gap(&self) -> Option<String> {
         let found = self.found.as_ref();
-        let error = self.error.as_deref();
-        let (key, count) = match (found, error) {
+        let (key, count) = match (found, self.error.as_deref()) {
             (None, None) => ("custom-loading", 0),
             (None, Some(_)) => ("custom-failed", 0),
             (Some(found), _) if found.from_api_groups => ("custom-limited", 0),
             (Some(_), Some(_)) => ("custom-interrupted", 0),
             (Some(found), None) if found.truncated => ("custom-truncated", found.kinds.len()),
-            (Some(found), None) if found.kinds.is_empty() => ("custom-none", 0),
-            _ => return,
+            _ => return None,
         };
-        let response = padded_note(ui, p, &text_with_args(key, &[("count", count.to_string())]));
-        if let Some(error) = error {
+        Some(text_with_args(key, &[("count", count.to_string())]))
+    }
+
+    /// Says in the sidebar why kinds are missing or incomplete.
+    fn notices_ui(&self, ui: &mut egui::Ui, p: &Palette) {
+        let none = || {
+            let empty = self.found.as_ref()?.kinds.is_empty();
+            empty.then(|| t("custom-none"))
+        };
+        let Some(notice) = self.gap().or_else(none) else {
+            return;
+        };
+        let response = padded_note(ui, p, &notice);
+        if let Some(error) = &self.error {
             response.on_hover_text(error);
         }
     }

@@ -78,12 +78,12 @@ subcommand when the app uses a custom kubeconfig.
 
 The window follows the Freelens workspace layout in native egui:
 
-- top bar with home, back and forward navigation and a tabbed Settings dialog for
+- top bar with home, back and forward navigation, the search and a tabbed Settings dialog for
   application (interface language, integrated title bar, maximized startup, updates,
   locale timezone), appearance (System/Dark/Light and zoom), Kubernetes (Helm binary path),
   editor (font size and line numbers), terminal (shell path, font size and scrollback)
   and extensions (folder, reload and loaded command counts);
-- cluster sidebar with the context avatar and dropdown, menu search, and the
+- cluster sidebar with the context avatar and dropdown, a menu filter, and the
   Cluster / Nodes / Workloads / Config / Network / Storage / Namespaces / Events /
   Helm / User Management / Custom Resources navigation tree;
 - cluster overview with context facts, pod summary cards and pods needing attention;
@@ -140,6 +140,22 @@ bar is kept.
   run at once, each object gets its own result, and failures can be retried. An object
   recreated under the same name in the meantime is left alone. Deleting needs the `delete`
   verb on the kind, scaling `patch`.
+- **Search**: Ctrl+K (Cmd+K on macOS) or the magnifier in the top bar finds pages, and
+  objects of any kind, custom ones included, by name and namespace. Exact names come first,
+  then names that start with the words, then names that contain them, then matches in the
+  namespace only. With `ns:`, objects in a namespace of exactly that name come before those in
+  namespaces that only start with it. Arrows and Page Up/Down select, Enter opens the page
+  with the details drawer, Escape closes.
+  - `kind:deploy` limits the kinds: a singular, plural or usual short name, `plural.group`,
+    or the start of one of them when no kind has that exact name.
+  - `ns:shop` limits the namespaces to those that start with `shop`.
+  - Each filter takes several values, as in `api kind:pod,svc ns:shop`. All words have to
+    match.
+  - The dialog says which kinds were refused, failed or were cut short. Events are only
+    searched with `kind:event`. At most 10,000 objects per kind, 100,000 in total and 500
+    kinds are read, and names are reused for a minute, so very recent objects may be missing.
+    Results are not refreshed while the dialog stays open unchanged; **Search again** reads
+    everything again.
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
 - **Namespace-limited access**: picking a namespace limits lists, watches, pod metrics and
@@ -287,6 +303,7 @@ and a message says that live updates are interrupted.
 | Namespace menu | `list` on `namespaces` | `ClusterRole`; optional, names can be typed instead |
 | Custom resources | `list`, `watch` on the kind, such as `certificates.cert-manager.io` | Same as built-in kinds of that scope |
 | Columns and live changes of custom resources | `list`, `watch` on `customresourcedefinitions.apiextensions.k8s.io` | `ClusterRole`; optional, without it the kinds are read from the API groups every few minutes |
+| Search | `list` on the kinds to find | Same as those kinds; without `ClusterRole` rights up to 20 namespaces are searched: the picked or kubeconfig one, the typed ones, then those of the cluster when they can be listed |
 | Nodes, Persistent Volumes, Cluster Roles and other cluster-scoped pages | `list`, `watch` on the kind | `ClusterRole` |
 | Node usage and cluster totals | `list` on `nodes`, `nodes.metrics.k8s.io` and, in all namespaces, `pods` | `ClusterRole` |
 

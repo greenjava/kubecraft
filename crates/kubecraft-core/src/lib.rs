@@ -27,6 +27,7 @@ pub mod printer;
 pub mod prometheus;
 pub mod resources;
 pub mod scope;
+pub mod search;
 pub mod session;
 pub mod sort;
 pub mod store;

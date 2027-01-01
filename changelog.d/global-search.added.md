@@ -1,0 +1,1 @@
+Search the whole context with Ctrl+K (Cmd+K on macOS) or the top-bar magnifier: pages and resources of any kind, custom ones included, by name and namespace, with `kind:` and `ns:` filters. The dialog says which kinds could not be searched completely.

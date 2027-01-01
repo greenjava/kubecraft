@@ -170,6 +170,25 @@ impl Namespaces {
             || self.resources.fallback().is_some()
     }
 
+    /// Up to `max` namespaces to look in when a kind cannot be listed in all of them: `first`,
+    /// then the typed ones, then those of the cluster.
+    pub fn candidates(&self, first: String, max: usize) -> Vec<String> {
+        let listed: &[String] = match &self.list {
+            NamespaceList::Ready(namespaces) => namespaces,
+            _ => &[],
+        };
+        let mut candidates = vec![first];
+        for namespace in self.remembered.iter().chain(listed) {
+            if candidates.len() >= max {
+                break;
+            }
+            if !candidates.contains(namespace) {
+                candidates.push(namespace.clone());
+            }
+        }
+        candidates
+    }
+
     /// Every known namespace, with those of the `loaded` objects.
     fn known<'a>(&'a self, loaded: impl Iterator<Item = &'a str>) -> Vec<String> {
         let listed: &[String] = match &self.list {
@@ -474,6 +493,20 @@ mod tests {
         assert_eq!(denied.fallback(), Some("default"));
         assert!(!denied.is_stale(&request(None, "default")));
         assert!(denied.is_stale(&request(None, "shop")));
+    }
+
+    #[test]
+    fn a_search_looks_in_the_picked_then_typed_then_listed_namespaces() {
+        let mut namespaces = Namespaces {
+            remembered: vec!["batch".to_owned(), "shop".to_owned()],
+            ..Namespaces::default()
+        };
+        let candidates = |namespaces: &Namespaces, max| namespaces.candidates("shop".into(), max);
+        assert_eq!(candidates(&namespaces, 9), ["shop", "batch"]);
+        let listed = ["api", "batch", "web"].map(str::to_owned).to_vec();
+        namespaces.list = NamespaceList::Ready(listed);
+        assert_eq!(candidates(&namespaces, 9), ["shop", "batch", "api", "web"]);
+        assert_eq!(candidates(&namespaces, 3), ["shop", "batch", "api"]);
     }
 
     #[test]

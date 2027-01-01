@@ -118,6 +118,27 @@ already sent.
 as a restart, add a `BulkAction` variant, its kinds in `offered`, its request in `apply` and its
 wording in `wording`; confirmation, progress, results and retry follow.
 
+## Search
+
+`kubecraft-core::search` finds objects of any `ResourceKind`. `search_kinds` lists kinds sent
+to it through a channel, six at a time and 250 objects per request, and reports the names page
+by page. It asks for `PartialObjectMetadataList` only, so the API server never sends contents
+such as the data of a Secret. Metadata still holds annotations, which can repeat a manifest.
+Each page is held in memory until it is parsed; only names and namespaces are kept after that. An
+answer over 32 MiB or a kind that takes over 30 seconds is reported as a failure.
+
+A namespaced kind that may not be listed in all namespaces is listed in the picked namespace or
+that of the kubeconfig, in the typed ones and in those the cluster lists, 20 at most.
+`KindReport` records refusals, errors and limits (10,000 objects per kind, 100,000 in total).
+`SearchIndex` keeps the names for 60 seconds and ranks them for a `Query`, so typing sends no
+request for known kinds.
+
+In the app, `crates/kubecraft/src/search.rs` asks the cluster 300 ms after the last change of
+the text, and only then starts following the custom kinds. Closing the dialog or changing the
+context aborts the requests; a generation number rejects updates that were already queued. Kinds
+read to the end stay cached when the dialog closes, but not when the context changes. When these
+namespaces change, only the kinds that were searched one namespace at a time are read again.
+
 ## Details drawer
 
 `kubecraft-core::details` describes one object for the drawer. `describe` is a pure function
