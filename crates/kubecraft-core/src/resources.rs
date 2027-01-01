@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::error::CoreError;
 use crate::pods::format_age_secs;
+use crate::scope::{ListScope, ScopeRequest, Scoped, ScopedError, namespaced_api, with_fallback};
 
 /// Semantic tone of a cell, mapped to theme colours by the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,19 @@ pub struct ResourceDef {
     pub namespaced: bool,
     pub columns: &'static [&'static str],
     pub cells: fn(&Value) -> Vec<ResourceCell>,
+}
+
+impl ResourceDef {
+    /// The API coordinates of this kind.
+    pub fn api_resource(&self) -> ApiResource {
+        ApiResource {
+            group: self.group.to_owned(),
+            version: self.version.to_owned(),
+            api_version: self.api_version.to_owned(),
+            kind: self.kind.to_owned(),
+            plural: self.plural.to_owned(),
+        }
+    }
 }
 
 /// Whether the sidebar page `title_key` maps to a listable resource.
@@ -658,7 +672,7 @@ pub async fn fetch_host_resources(
         let Some(definition) = resource_def_by_plural(kind) else {
             continue;
         };
-        if let Ok(list) = list_resources(client.clone(), definition).await {
+        if let Ok(list) = list_resources(client.clone(), definition, &ListScope::Cluster).await {
             let items: Vec<&Value> = list.rows.iter().map(|row| &row.raw).collect();
             if let Ok(json) = serde_json::to_string(&items) {
                 resources.insert(kind.clone(), json);
@@ -675,7 +689,30 @@ pub async fn fetch_resources(
 ) -> Result<ResourceList, CoreError> {
     let def = resource_def(title_key).ok_or_else(|| unsupported(title_key))?;
     let client = crate::session::connect(context).await?;
-    list_resources(client, def).await
+    list_resources(client, def, &ListScope::Cluster).await
+}
+
+/// Connects to `context` and lists the given resource kind in the requested scope, falling
+/// back to one namespace when listing all of them is forbidden. `kubeconfig` is `None` for
+/// the default one.
+pub async fn fetch_scoped_resources(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    title_key: &'static str,
+    request: &ScopeRequest,
+) -> Result<Scoped<ResourceList>, ScopedError> {
+    let def = resource_def(title_key).ok_or_else(|| ScopedError {
+        error: unsupported(title_key),
+        scope: ListScope::Cluster,
+        fell_back: false,
+    })?;
+    let client =
+        crate::session::connect_scoped(kubeconfig, context, request, def.namespaced).await?;
+    with_fallback(request, def.namespaced, |scope| {
+        let client = client.clone();
+        async move { list_resources(client, def, &scope).await }
+    })
+    .await
 }
 
 /// Connects to an explicit kubeconfig path and lists the given resource kind.
@@ -686,28 +723,21 @@ pub async fn fetch_resources_from(
 ) -> Result<ResourceList, CoreError> {
     let def = resource_def(title_key).ok_or_else(|| unsupported(title_key))?;
     let client = crate::session::connect_from(path, context).await?;
-    list_resources(client, def).await
+    list_resources(client, def, &ListScope::Cluster).await
 }
 
 fn unsupported(title_key: &str) -> CoreError {
     CoreError::Invalid(format!("resource page `{title_key}` is not supported"))
 }
 
-/// Lists a resource kind from an already-built client.
-pub async fn list_resources(client: Client, def: ResourceDef) -> Result<ResourceList, CoreError> {
-    let api_resource = ApiResource {
-        group: def.group.to_owned(),
-        version: def.version.to_owned(),
-        api_version: def.api_version.to_owned(),
-        kind: def.kind.to_owned(),
-        plural: def.plural.to_owned(),
-    };
-    let scope = if def.namespaced {
-        Scope::Namespaced
-    } else {
-        Scope::Cluster
-    };
-    let api: Api<DynamicObject> = Api::dynamic(client, &api_resource, &scope);
+/// Lists a resource kind in `scope` from an already-built client. A cluster-scoped kind
+/// ignores `scope`.
+pub async fn list_resources(
+    client: Client,
+    def: ResourceDef,
+    scope: &ListScope,
+) -> Result<ResourceList, CoreError> {
+    let api = namespaced_api(client, &def.api_resource(), def.namespaced, scope);
     let list = api
         .list(&ListParams::default())
         .await

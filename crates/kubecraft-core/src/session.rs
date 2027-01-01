@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::error::CoreError;
 use crate::pods::{PodRow, list_pods};
+use crate::scope::{ScopeRequest, Scoped, ScopedError, with_fallback};
 
 const MAX_BLOCKING_CLIENT_TASKS: usize = 4;
 const CLIENT_TASK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -442,16 +443,37 @@ pub async fn connect_verified(
     .await
 }
 
-/// Connects to `context` and lists pods in every namespace.
-pub async fn fetch_pods(context: &str) -> Result<Vec<PodRow>, CoreError> {
-    let client = connect(context).await?;
-    list_pods(client).await
+/// Connects to `context` and lists the pods of the requested scope, falling back to one
+/// namespace when listing all of them is forbidden. `kubeconfig` is `None` for the default one.
+pub async fn fetch_pods(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    request: &ScopeRequest,
+) -> Result<Scoped<Vec<PodRow>>, ScopedError> {
+    let client = connect_scoped(kubeconfig, context, request, true).await?;
+    with_fallback(request, true, |scope| {
+        let client = client.clone();
+        async move { list_pods(client, &scope).await }
+    })
+    .await
 }
 
-/// Connects to `context` using an explicit kubeconfig path and lists pods in every namespace.
-pub async fn fetch_pods_from(path: &Path, context: &str) -> Result<Vec<PodRow>, CoreError> {
-    let client = connect_from(path, context).await?;
-    list_pods(client).await
+/// Connects to `context` for a scoped request.
+pub(crate) async fn connect_scoped(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    request: &ScopeRequest,
+    namespaced: bool,
+) -> Result<Client, ScopedError> {
+    match kubeconfig {
+        Some(path) => connect_from(path, context).await,
+        None => connect(context).await,
+    }
+    .map_err(|error| ScopedError {
+        error,
+        scope: request.first(namespaced),
+        fell_back: false,
+    })
 }
 
 #[cfg(test)]

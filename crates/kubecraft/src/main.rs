@@ -8,6 +8,7 @@ mod charts;
 mod details;
 mod drain;
 mod history;
+mod namespaces;
 mod nav;
 mod object_actions;
 mod theme;

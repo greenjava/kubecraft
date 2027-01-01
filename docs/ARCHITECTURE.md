@@ -165,8 +165,9 @@ stops the drain or keeps it. A request in flight at that moment may still take e
 dialog shows as an unknown answer.
 
 `kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
-the configured Helm binary, defaulting to `helm` from `PATH` (`list --all-namespaces --all
--o json` and `repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
+the configured Helm binary, defaulting to `helm` from `PATH` (`list --all -o json`
+with `--all-namespaces`, or `--namespace` for a picked or fallback namespace, and
+`repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
 bounded 4 MiB per-stream output capture and process-group/job-object tree termination on
 timeout, cancellation when a newer load replaces it, or lingering output pipes, parses the
 JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a clear error
@@ -213,8 +214,24 @@ a declared TCP port keep a manual custom TCP port action.
 
 `kubecraft-core::watch` lists a resource, keeps a map keyed by namespace/name, consumes
 Kubernetes watch events, pushes snapshots to the UI and reconnects after stream closure.
-The app runs at most one watch for the active context/page behind a `tokio::sync::watch`
-stop channel. `kubecraft-core::terminal` opens an interactive TTY exec through the
+Its engine, `watch_objects`, takes any `kube::Api` handle; it reports a refused request at
+once and other errors after three failures in a row, retries after 2 to 30 seconds and
+tells when live updates work again. The app runs at most one watch for the active
+context/page/namespace behind a `tokio::sync::watch` stop channel.
+
+`kubecraft-core::scope` decides which namespaces a request covers. A `ScopeRequest` holds the
+picked namespace and a fallback (the kubeconfig context's namespace or `default`);
+`with_fallback` retries a namespaced list there only when the cluster-wide one is Forbidden,
+and returns the scope that answered so the watch and the metrics use the same one. A picked
+namespace is never replaced, and cluster-scoped kinds ignore it. `namespaced_api` builds the
+handle for any `ApiResource`, so custom resources can use the same path. In the app, a change
+of page or namespace makes the loaded scope stale, which starts a new load and a new watch;
+request and watch numbers reject late answers. The Cluster, Workloads Overview and Nodes pages
+keep asking for all namespaces, and pods of one namespace are never summed into node or
+cluster totals. `kubecraft-core::namespaces` stores typed namespaces per context and
+kubeconfig in `namespaces.json`, written atomically with owner-only permissions on Unix.
+
+`kubecraft-core::terminal` opens an interactive TTY exec through the
 Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout and
 resize requests with async channels and output events. Each terminal dock tab owns its own
 `alacritty_terminal` grid and exec session; opening a terminal for a pod always adds a new

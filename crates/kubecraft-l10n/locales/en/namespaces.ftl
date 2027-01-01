@@ -1,0 +1,14 @@
+namespace-add = Add a namespace…
+namespace-add-title = Add a namespace
+namespace-add-help = Kubecraft could not list the namespaces of this cluster. Type the name of one you can use; it is remembered for this context.
+namespace-add-show = Add and show
+namespace-remembered = Remembered for this context
+namespace-forget = Forget { $namespace }
+namespace-invalid = A namespace name has 1 to 63 lowercase letters, digits or hyphens, and starts and ends with a letter or digit.
+namespace-too-many = At most { $count } namespaces can be remembered for one context.
+scope-fallback-title = Showing namespace { $namespace } only
+scope-fallback-body = Your credentials cannot list { $resource } in all namespaces. Pick another namespace, or ask an administrator for the "list" and "watch" verbs on { $resource } in a ClusterRole bound by a ClusterRoleBinding.
+rbac-denied-namespace = Your credentials need the "list" and "watch" verbs on { $resource } in namespace { $namespace }. Pick another namespace, or ask an administrator for a Role and RoleBinding there. Check with: kubectl auth can-i { $verb } { $resource } -n { $namespace }
+rbac-denied-all-namespaces = Your credentials need the "list" and "watch" verbs on { $resource } in all namespaces. Pick one namespace, or ask an administrator for a ClusterRole and ClusterRoleBinding. Check with: kubectl auth can-i { $verb } { $resource } --all-namespaces
+rbac-denied-cluster = { $resource } belong to the whole cluster, so access to a namespace is not enough. Ask an administrator for the "list" and "watch" verbs in a ClusterRole bound by a ClusterRoleBinding. Check with: kubectl auth can-i { $verb } { $resource }
+watch-error-title = Live updates are interrupted; Kubecraft keeps retrying

@@ -1,0 +1,14 @@
+namespace-add = Ajouter un namespace…
+namespace-add-title = Ajouter un namespace
+namespace-add-help = Kubecraft n'a pas pu lister les namespaces de ce cluster. Saisissez le nom d'un namespace auquel vous avez accès ; il est mémorisé pour ce contexte.
+namespace-add-show = Ajouter et afficher
+namespace-remembered = Mémorisés pour ce contexte
+namespace-forget = Oublier { $namespace }
+namespace-invalid = Un nom de namespace comporte de 1 à 63 lettres minuscules, chiffres ou tirets, et commence et finit par une lettre ou un chiffre.
+namespace-too-many = Au plus { $count } namespaces peuvent être mémorisés pour un contexte.
+scope-fallback-title = Seul le namespace { $namespace } est affiché
+scope-fallback-body = Vos identifiants ne permettent pas de lister { $resource } dans tous les namespaces. Choisissez un autre namespace, ou demandez à un administrateur les verbes « list » et « watch » sur { $resource } dans un ClusterRole lié par un ClusterRoleBinding.
+rbac-denied-namespace = Vos identifiants ont besoin des verbes « list » et « watch » sur { $resource } dans le namespace { $namespace }. Choisissez un autre namespace, ou demandez à un administrateur un Role et un RoleBinding. Pour vérifier : kubectl auth can-i { $verb } { $resource } -n { $namespace }
+rbac-denied-all-namespaces = Vos identifiants ont besoin des verbes « list » et « watch » sur { $resource } dans tous les namespaces. Choisissez un namespace, ou demandez à un administrateur un ClusterRole et un ClusterRoleBinding. Pour vérifier : kubectl auth can-i { $verb } { $resource } --all-namespaces
+rbac-denied-cluster = { $resource } : ces objets appartiennent au cluster entier, l'accès à un namespace ne suffit donc pas. Demandez à un administrateur les verbes « list » et « watch » dans un ClusterRole lié par un ClusterRoleBinding. Pour vérifier : kubectl auth can-i { $verb } { $resource }
+watch-error-title = Mises à jour en direct interrompues ; Kubecraft réessaie
