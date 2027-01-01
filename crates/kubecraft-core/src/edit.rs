@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use kube::Client;
 use kube::api::{DynamicObject, PostParams};
+use kube::core::Status;
 use serde_json::Value;
 
 use crate::actions::dynamic_api;
@@ -331,7 +332,7 @@ async fn replace(
 }
 
 /// The server's own explanation; `kube` appends a debug dump of the whole status to it.
-fn describe(error: &kube::Error) -> String {
+pub(crate) fn describe(error: &kube::Error) -> String {
     let message = match error {
         kube::Error::Api(status) if !status.message.is_empty() => status.message.clone(),
         _ => error.to_string(),
@@ -339,16 +340,24 @@ fn describe(error: &kube::Error) -> String {
     CoreError::from_kube_with(error, message).to_string()
 }
 
+/// RBAC and admission both answer 403; only RBAC names the user and the verb.
+pub(crate) fn is_rbac_denial(status: &Status) -> bool {
+    let message = status.message.as_str();
+    status.code == 403 && message.contains("User \"") && message.contains(" cannot ")
+}
+
+/// Whether an admission webhook cannot take part in a dry run.
+pub(crate) fn lacks_dry_run(status: &Status) -> bool {
+    status.message.contains("does not support dry run")
+}
+
 /// Tells an object the server refuses from a check it could not do.
 fn classify_dry_run_error(error: kube::Error) -> DryRunOutcome {
     let refused = match &error {
         kube::Error::Api(status) => {
-            let message = status.message.as_str();
-            // RBAC and admission both answer 403; only RBAC names the user and the verb.
-            let denied =
-                status.code == 403 && message.contains("User \"") && message.contains(" cannot ");
-            let unsupported = message.contains("does not support dry run");
-            matches!(status.code, 400 | 403 | 409 | 413 | 422) && !denied && !unsupported
+            matches!(status.code, 400 | 403 | 409 | 413 | 422)
+                && !is_rbac_denial(status)
+                && !lacks_dry_run(status)
         }
         _ => false,
     };

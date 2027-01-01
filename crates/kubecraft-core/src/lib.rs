@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod config;
+pub mod create;
 pub mod details;
 pub mod diff;
 pub mod edit;
@@ -13,6 +14,7 @@ pub mod exec;
 pub mod favorites;
 pub mod helm;
 pub mod logs;
+pub mod manifest;
 pub mod mcp;
 pub mod mcp_runtime;
 pub mod metrics;

@@ -174,6 +174,32 @@ connection. Watch updates replace the text only while it has no unsaved edits. L
 resource, page or context, or closing the window, asks first; while edits are unsaved,
 kubeconfig changes on disk are applied later.
 
+## Creating resources
+
+`kubecraft-core::create` turns a text into objects and creates them. `manifest` splits the
+documents while bounding size, nesting and alias expansion (the MCP server uses the same
+parser), and refuses duplicate and merge keys. Namespaces and CustomResourceDefinitions are
+moved to the front; the rest keeps its order. Everything that ends up in a request path is
+checked to be a DNS name first. `prepare` asks discovery for each API version, or takes the kind
+from a definition in the same text, fills in the namespace, and sends every object as a dry run
+(eight at a time, 30 seconds each). An object whose namespace or definition comes from the same
+text is reported as waiting rather than refused.
+
+`create` sends the objects one after the other on the connection they were checked on, so a
+kubeconfig changed in between cannot redirect them. It only uses `POST` with strict field
+validation: a taken name is a 409 and stays as it is. This connection never repeats a request by
+itself, unlike the default of `kube`, because the server may have stored an object before
+answering 503 or 504. Such an answer, a timeout (60 seconds) or a lost connection is reported as
+"may have been created". A retry skips what was created or exists, and objects with a generated
+name whose answer was lost. Objects are not sent when their namespace or definition failed. A
+new definition takes a moment to be served, as does the service account of a new namespace, so
+these refusals are tried again for up to 30 seconds.
+
+`crates/kubecraft/src/create.rs` holds the dialog and its own channel. The target is fixed when
+the dialog opens, and answers to an older request are dropped. Secret values are hidden in the
+review, and types that hold objects have no `Debug` output. Closing asks first when the text is
+the user's own or a creation is running.
+
 ## Port forwarding
 
 `kubecraft-core::portforward` runs local TCP listeners bound to `127.0.0.1` (a chosen port

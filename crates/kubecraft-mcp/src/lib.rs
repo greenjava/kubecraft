@@ -7,13 +7,12 @@
 //! the desktop app; Secret data/stringData values are always redacted and every tool
 //! response is bounded in size.
 
-mod manifest;
-
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kubecraft_core::manifest;
 use kubecraft_core::mcp::{
     ContextPolicy, MAX_CLIENT_NAME_BYTES, McpContext, McpContextList, McpMode, McpPolicy,
     is_valid_namespace, load_policy, locate_context_from, mcp_contexts_from, now_unix,
@@ -60,6 +59,12 @@ const MAX_METRICS_SAMPLES: usize = 500;
 const MAX_NAMESPACE_LIST_PAGES: usize = 100;
 const MAX_APPROVAL_DIFF_BYTES: usize = 6000;
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
+const MANIFEST_LIMITS: manifest::Limits = manifest::Limits {
+    depth: 32,
+    nodes: 50_000,
+    string_bytes: 1024 * 1024,
+    strict_keys: false,
+};
 const MAX_EXEC_ARGS: usize = 64;
 const MAX_EXEC_ARG_BYTES: usize = 512;
 const MAX_EXEC_COMMAND_BYTES: usize = 2048;
@@ -1388,7 +1393,7 @@ impl KubecraftMcp {
         )?;
         validate_identifier("resource name", &params.name)?;
         validate_manifest_limits(&params.manifest)?;
-        let manifest = manifest::parse(&params.manifest)
+        let manifest = manifest::parse(&params.manifest, &MANIFEST_LIMITS)
             .map_err(|error| format!("invalid YAML/JSON manifest: {error}"))?;
         if !manifest.is_object() {
             return Err("the resource manifest must be a YAML/JSON object".into());

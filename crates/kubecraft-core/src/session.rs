@@ -70,12 +70,39 @@ pub async fn connect_from(path: &Path, context: &str) -> Result<Client, CoreErro
     run_client_task(move || connect_blocking_from(&path, &context)).await
 }
 
-fn build_client(mut kubeconfig: Kubeconfig, context: &str) -> Result<Client, CoreError> {
+/// Builds a client that sends each request once.
+///
+/// By default `kube` sends a request again after a 429, 503 or 504. The server may have stored
+/// an object before it answered 503 or 504, so a repeated creation could store a second one or
+/// report the first as already existing.
+pub(crate) async fn connect_without_retry(
+    kubeconfig_path: Option<&Path>,
+    context: &str,
+) -> Result<Client, CoreError> {
+    let path = kubeconfig_path.map(Path::to_path_buf);
+    let context = context.to_owned();
+    run_client_task(move || {
+        let kubeconfig = match &path {
+            Some(path) => Kubeconfig::read_from(path),
+            None => Kubeconfig::read(),
+        }
+        .map_err(|error| CoreError::Kubeconfig(error.to_string()))?;
+        let mut config = client_config(kubeconfig, &context)?;
+        config.default_retry = false;
+        Client::try_from(config).map_err(|error| CoreError::Connect(error.to_string()))
+    })
+    .await
+}
+
+fn build_client(kubeconfig: Kubeconfig, context: &str) -> Result<Client, CoreError> {
+    let config = client_config(kubeconfig, context)?;
+    Client::try_from(config).map_err(|error| CoreError::Connect(error.to_string()))
+}
+
+fn client_config(mut kubeconfig: Kubeconfig, context: &str) -> Result<Config, CoreError> {
     kubeconfig.current_context = Some(context.to_owned());
     bound_exec_auth(&mut kubeconfig, context);
-    let config =
-        Config::try_from(kubeconfig).map_err(|error| CoreError::Connect(error.to_string()))?;
-    Client::try_from(config).map_err(|error| CoreError::Connect(error.to_string()))
+    Config::try_from(kubeconfig).map_err(|error| CoreError::Connect(error.to_string()))
 }
 
 /// Wraps an exec auth plugin command with kubecraft's bounded-timeout helper mode so a hung

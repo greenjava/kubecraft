@@ -48,6 +48,7 @@ use crate::charts::{
     ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
     donut_chart, legend_row, time_series_chart,
 };
+use crate::create::{self, Creator};
 use crate::details;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
 use crate::nav::{NavSection, Page, section_for_page, sections};
@@ -181,7 +182,7 @@ fn resolved_extensions_dir(preferences: &Preferences) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn code_editor_ui(
+pub(crate) fn code_editor_ui(
     ui: &mut egui::Ui,
     p: &Palette,
     id_salt: &'static str,
@@ -2108,6 +2109,7 @@ pub struct KubecraftApp {
     port_forward_start_queue: VecDeque<u64>,
     show_yaml: bool,
     yaml: YamlEditor,
+    create: Creator,
     /// Navigation waiting for the user to drop unsaved YAML edits.
     pending_leave: Option<Leave>,
     terminals: HashMap<u64, TerminalSession>,
@@ -2840,6 +2842,7 @@ impl KubecraftApp {
             port_forward_start_queue: VecDeque::new(),
             show_yaml: false,
             yaml: YamlEditor::default(),
+            create: Creator::default(),
             pending_leave: None,
             terminals: HashMap::new(),
             terminal_output: Arc::new(Mutex::new(TerminalOutputQueue::default())),
@@ -3311,7 +3314,10 @@ impl KubecraftApp {
             self.runtime_warning = Some(warning);
         }
         // Reloading can close the edited context, so it waits for unsaved edits.
-        if !self.yaml.dirty() && self.watch_fingerprint() != self.config_fingerprint {
+        if !self.yaml.dirty()
+            && !self.create.is_open()
+            && self.watch_fingerprint() != self.config_fingerprint
+        {
             self.reload_contexts(ctx);
         }
         // Keep the poll chain alive even after a successful poll during idle periods.
@@ -5655,24 +5661,50 @@ impl KubecraftApp {
         }
     }
 
-    /// Whether unsaved YAML edits hold back a navigation, which then waits for the user.
+    /// Whether unsaved YAML holds back a navigation, which then waits for the user.
     fn hold_unsaved(&mut self, leave: impl FnOnce() -> Leave) -> bool {
-        let hold = self.yaml.dirty();
+        let hold = self.yaml.dirty() || self.create.dirty();
         if hold {
+            self.create.stop_asking();
             self.pending_leave = Some(leave());
         }
         hold
+    }
+
+    /// Opens the create dialog on the current cluster and namespace.
+    fn open_create(&mut self) {
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        let namespace = self
+            .namespace_filter
+            .clone()
+            .or_else(|| self.selected_context()?.namespace.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        self.create.open(create::Target {
+            kubeconfig: context_source_path(&active.source),
+            context: active.name,
+            namespace,
+            known_namespaces: self.available_namespaces(),
+        });
     }
 
     fn yaml_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
         if let Some(command) = self.yaml.dialogs(ctx, p) {
             self.run_yaml_command(ctx, command);
         }
+        self.create.show(
+            ctx,
+            p,
+            self.runtime.as_ref(),
+            self.preferences.editor_font_pt(),
+            self.preferences.editor_line_numbers,
+        );
         if self.pending_leave.is_none() {
             return;
         }
         // A save may have finished while the question was open.
-        let choice = if self.yaml.dirty() {
+        let choice = if self.yaml.dirty() || self.create.dirty() {
             yaml_edit::leave_dialog(ctx, p)
         } else {
             Some(true)
@@ -5680,6 +5712,7 @@ impl KubecraftApp {
         match choice {
             Some(true) => {
                 self.yaml.reset();
+                self.create.close();
                 match self.pending_leave.take() {
                     Some(Leave::Page(page)) => self.open_page(page),
                     Some(Leave::Back) => self.go_back(),
@@ -6123,6 +6156,7 @@ impl KubecraftApp {
         let mut go_back = false;
         let mut go_forward = false;
         let mut open_settings = false;
+        let mut open_create = false;
         let mut toggle_maximize = false;
         let mut close_requested = false;
         let integrated_titlebar = self.integrated_titlebar;
@@ -6224,10 +6258,26 @@ impl KubecraftApp {
                 {
                     open_settings = true;
                 }
+                let can_create = self.selected.is_some() && self.page != Page::Welcome;
+                if icon_button(
+                    ui,
+                    p,
+                    ph::PLUS,
+                    &t("create-tooltip"),
+                    can_create,
+                    self.create.is_open(),
+                )
+                .clicked()
+                {
+                    open_create = true;
+                }
             });
         });
         if open_settings {
             self.settings_open = true;
+        }
+        if open_create {
+            self.open_create();
         }
         if close_requested && !self.hold_unsaved(|| Leave::CloseWindow) {
             if self.mcp_save_blocking() {
