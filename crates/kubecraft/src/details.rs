@@ -348,7 +348,7 @@ fn state_text(state: &ContainerState) -> String {
     }
 }
 
-fn time_text(time: &str, timezone: &str) -> String {
+pub fn time_text(time: &str, timezone: &str) -> String {
     match kubecraft_core::preferences::age_and_clock(timezone, time) {
         Some((age, date)) => text_with_args("detail-time", &[("age", age), ("date", date)]),
         None => time.to_owned(),

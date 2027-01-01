@@ -1,5 +1,8 @@
 //! Helm CLI integration for Releases and Charts pages.
 
+pub mod release;
+
+use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
@@ -82,13 +85,21 @@ fn releases_impl(
     scope: &ListScope,
     cancel: Option<&AtomicBool>,
 ) -> Result<ResourceList, CoreError> {
-    let mut args = vec!["list"];
-    match scope.namespace() {
-        Some(namespace) => args.extend(["--namespace", namespace]),
-        None => args.push("--all-namespaces"),
-    }
-    args.extend(["--all", "--output", "json", "--kube-context", context]);
-    let output = run_helm_with_cancel(&args, kubeconfig, binary, cancel)?;
+    let list = |every_state: &[&str]| {
+        let mut args = vec!["list"];
+        match scope.namespace() {
+            Some(namespace) => args.extend(["--namespace", namespace]),
+            None => args.push("--all-namespaces"),
+        }
+        args.extend(["--output", "json", "--kube-context", context]);
+        args.extend_from_slice(every_state);
+        run_helm_with_cancel(&args, kubeconfig, binary, cancel)
+    };
+    // Helm 3 needs `--all` to list every state; Helm 4 always does and rejects the flag.
+    let output = match list(&["--all"]) {
+        Err(error) if error.message.contains("unknown flag: --all") => list(&[])?,
+        result => result?,
+    };
     parse_releases_json(&String::from_utf8_lossy(&output))
 }
 
@@ -116,7 +127,8 @@ fn charts_impl(
         kubeconfig,
         binary,
         cancel,
-    )?;
+    )
+    .or_else(HelmFailure::no_repositories_as_empty)?;
     let text = String::from_utf8_lossy(&output);
     if text.trim().is_empty() {
         return Ok(charts_list(Vec::new()));
@@ -129,9 +141,72 @@ fn run_helm_with_cancel(
     kubeconfig: Option<&Path>,
     binary: &str,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<u8>, CoreError> {
+) -> Result<Vec<u8>, HelmFailure> {
     run_helm_with_timeout_and_cancel(args, kubeconfig, binary, HELM_TIMEOUT, cancel)
 }
+
+/// Why a Helm command gave no usable output.
+#[derive(Debug)]
+struct HelmFailure {
+    message: String,
+    /// Helm was started and then stopped by Kubecraft, so what it did is unknown.
+    interrupted: bool,
+}
+
+impl HelmFailure {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            interrupted: false,
+        }
+    }
+
+    fn interrupted(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            interrupted: true,
+        }
+    }
+
+    /// Helm fails when no repository is configured; for a listing that is an empty answer.
+    fn no_repositories_as_empty(self) -> Result<Vec<u8>, Self> {
+        if !self.interrupted && self.message.contains("no repositories") {
+            Ok(Vec::new())
+        } else {
+            Err(self)
+        }
+    }
+}
+
+impl From<HelmFailure> for CoreError {
+    fn from(failure: HelmFailure) -> Self {
+        Self::Helm(failure.message)
+    }
+}
+
+/// The bounds of one Helm process.
+struct HelmLimits {
+    timeout: Duration,
+    /// Most bytes kept of each output stream.
+    output: usize,
+    /// How long Helm may take to record a failure after being asked to stop (Unix only).
+    grace: Duration,
+}
+
+/// Connection settings Helm reads from the environment. They would override the selected
+/// kubeconfig, context and namespace.
+const HELM_CONNECTION_ENV: &[&str] = &[
+    "HELM_KUBECONTEXT",
+    "HELM_NAMESPACE",
+    "HELM_KUBEAPISERVER",
+    "HELM_KUBEASUSER",
+    "HELM_KUBEASGROUPS",
+    "HELM_KUBECAFILE",
+    "HELM_KUBEINSECURE_SKIP_TLS_VERIFY",
+    "HELM_KUBETLS_SERVER_NAME",
+    "HELM_KUBETOKEN",
+    "HELM_DEBUG",
+];
 
 #[cfg(windows)]
 struct HelmJob {
@@ -331,10 +406,31 @@ fn terminate_helm_child(child: &mut Child, _job: Option<&HelmJob>) {
     let _ = child.wait();
 }
 
-fn append_helm_output(output: &mut Vec<u8>, bytes: &[u8], label: &str) -> Result<(), CoreError> {
-    if output.len().saturating_add(bytes.len()) > MAX_HELM_OUTPUT_BYTES {
-        return Err(CoreError::Helm(format!(
-            "helm {label} exceeded {MAX_HELM_OUTPUT_BYTES} bytes"
+/// Asks Helm to stop on its own, which lets it mark the release as failed instead of leaving
+/// it pending. Returns whether the request could be sent.
+fn ask_helm_to_stop(child: &Child) -> bool {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // SAFETY: kill(2) with a negative pid signals our dedicated process group.
+        pid > 1 && unsafe { libc::kill(-pid, libc::SIGTERM) } == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
+    }
+}
+
+fn append_helm_output(
+    output: &mut Vec<u8>,
+    bytes: &[u8],
+    label: &str,
+    limit: usize,
+) -> Result<(), HelmFailure> {
+    if output.len().saturating_add(bytes.len()) > limit {
+        return Err(HelmFailure::interrupted(format!(
+            "helm {label} exceeded {limit} bytes"
         )));
     }
     output.extend_from_slice(bytes);
@@ -347,10 +443,27 @@ fn run_helm_with_timeout_and_cancel(
     binary: &str,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<u8>, CoreError> {
+) -> Result<Vec<u8>, HelmFailure> {
+    let limits = HelmLimits {
+        timeout,
+        output: MAX_HELM_OUTPUT_BYTES,
+        grace: Duration::ZERO,
+    };
+    run_helm(args, kubeconfig, binary, &limits, cancel)
+}
+
+/// Runs Helm without a shell. Output goes back to the caller and is never logged: values and
+/// manifests can hold secrets.
+fn run_helm<S: AsRef<OsStr>>(
+    args: &[S],
+    kubeconfig: Option<&Path>,
+    binary: &str,
+    limits: &HelmLimits,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, HelmFailure> {
     let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
     if cancelled() {
-        return Err(CoreError::Helm("helm command cancelled".to_owned()));
+        return Err(HelmFailure::new("helm command cancelled".to_owned()));
     }
     let binary = binary.trim();
     let binary = if binary.is_empty() { "helm" } else { binary };
@@ -360,6 +473,9 @@ fn run_helm_with_timeout_and_cancel(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for name in HELM_CONNECTION_ENV {
+        command.env_remove(name);
+    }
     if let Some(path) = kubeconfig {
         command.env("KUBECONFIG", path);
     }
@@ -370,11 +486,11 @@ fn run_helm_with_timeout_and_cancel(
     }
     let mut child = command
         .spawn()
-        .map_err(|error| CoreError::Helm(format!("could not run helm: {error}")))?;
+        .map_err(|error| HelmFailure::new(format!("could not run helm: {error}")))?;
     let job = HelmJob::create().filter(|job| job.assign(&child));
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         terminate_helm_child(&mut child, job.as_ref());
-        return Err(CoreError::Helm(
+        return Err(HelmFailure::interrupted(
             "helm output pipes were not captured".to_owned(),
         ));
     };
@@ -385,7 +501,7 @@ fn run_helm_with_timeout_and_cancel(
         .and_then(|()| stderr.set_nonblocking())
     {
         terminate_helm_child(&mut child, job.as_ref());
-        return Err(CoreError::Helm(format!(
+        return Err(HelmFailure::interrupted(format!(
             "could not configure helm output pipes: {error}"
         )));
     }
@@ -395,18 +511,29 @@ fn run_helm_with_timeout_and_cancel(
     let mut stderr_eof = false;
     let mut status = None;
     let mut buffer = [0_u8; 8192];
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + limits.timeout;
+    let mut stopping: Option<String> = None;
     while status.is_none() || !stdout_eof || !stderr_eof {
-        if cancelled() {
+        let expired = Instant::now() >= deadline;
+        if stopping.is_none() && (expired || cancelled()) {
+            let reason = if expired {
+                format!(
+                    "helm command timed out after {:.1}s",
+                    limits.timeout.as_secs_f32()
+                )
+            } else {
+                "helm command cancelled".to_owned()
+            };
+            if !limits.grace.is_zero() && status.is_none() && ask_helm_to_stop(&child) {
+                deadline = Instant::now() + limits.grace;
+                stopping = Some(reason);
+            } else {
+                terminate_helm_child(&mut child, job.as_ref());
+                return Err(HelmFailure::interrupted(reason));
+            }
+        } else if expired {
             terminate_helm_child(&mut child, job.as_ref());
-            return Err(CoreError::Helm("helm command cancelled".to_owned()));
-        }
-        if Instant::now() >= deadline {
-            terminate_helm_child(&mut child, job.as_ref());
-            return Err(CoreError::Helm(format!(
-                "helm command timed out after {:.1}s",
-                timeout.as_secs_f32()
-            )));
+            return Err(HelmFailure::interrupted(stopping.unwrap_or_default()));
         }
         let mut progressed = false;
         if !stdout_eof {
@@ -416,9 +543,12 @@ fn run_helm_with_timeout_and_cancel(
                     progressed = true;
                 }
                 Ok(Some(count)) => {
-                    if let Err(error) =
-                        append_helm_output(&mut stdout_output, &buffer[..count], "stdout")
-                    {
+                    if let Err(error) = append_helm_output(
+                        &mut stdout_output,
+                        &buffer[..count],
+                        "stdout",
+                        limits.output,
+                    ) {
                         terminate_helm_child(&mut child, job.as_ref());
                         return Err(error);
                     }
@@ -427,7 +557,7 @@ fn run_helm_with_timeout_and_cancel(
                 Ok(None) => {}
                 Err(error) => {
                     terminate_helm_child(&mut child, job.as_ref());
-                    return Err(CoreError::Helm(format!(
+                    return Err(HelmFailure::interrupted(format!(
                         "could not read helm stdout: {error}"
                     )));
                 }
@@ -440,9 +570,12 @@ fn run_helm_with_timeout_and_cancel(
                     progressed = true;
                 }
                 Ok(Some(count)) => {
-                    if let Err(error) =
-                        append_helm_output(&mut stderr_output, &buffer[..count], "stderr")
-                    {
+                    if let Err(error) = append_helm_output(
+                        &mut stderr_output,
+                        &buffer[..count],
+                        "stderr",
+                        limits.output,
+                    ) {
                         terminate_helm_child(&mut child, job.as_ref());
                         return Err(error);
                     }
@@ -451,7 +584,7 @@ fn run_helm_with_timeout_and_cancel(
                 Ok(None) => {}
                 Err(error) => {
                     terminate_helm_child(&mut child, job.as_ref());
-                    return Err(CoreError::Helm(format!(
+                    return Err(HelmFailure::interrupted(format!(
                         "could not read helm stderr: {error}"
                     )));
                 }
@@ -466,7 +599,9 @@ fn run_helm_with_timeout_and_cancel(
                 Ok(None) => {}
                 Err(error) => {
                     terminate_helm_child(&mut child, job.as_ref());
-                    return Err(CoreError::Helm(format!("could not wait for helm: {error}")));
+                    return Err(HelmFailure::interrupted(format!(
+                        "could not wait for helm: {error}"
+                    )));
                 }
             }
         }
@@ -477,16 +612,16 @@ fn run_helm_with_timeout_and_cancel(
     }
     let Some(status) = status else {
         terminate_helm_child(&mut child, job.as_ref());
-        return Err(CoreError::Helm(
+        return Err(HelmFailure::interrupted(
             "helm process status was not captured".to_owned(),
         ));
     };
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_output).trim().to_owned();
-        if stderr.contains("no repositories") {
-            return Ok(Vec::new());
+        if let Some(reason) = stopping {
+            return Err(HelmFailure::interrupted(reason));
         }
-        return Err(CoreError::Helm(if stderr.is_empty() {
+        let stderr = String::from_utf8_lossy(&stderr_output).trim().to_owned();
+        return Err(HelmFailure::new(if stderr.is_empty() {
             "helm command failed".to_owned()
         } else {
             stderr
@@ -631,9 +766,10 @@ mod tests {
             None,
         )
         .expect_err("slow helm should time out");
+        assert!(error.interrupted);
         assert!(
-            error.to_string().contains("timed out"),
-            "unexpected error: {error}"
+            error.message.contains("timed out"),
+            "unexpected error: {error:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -652,9 +788,10 @@ mod tests {
             None,
         )
         .expect_err("descendant holding stdout should hit the deadline");
+        assert!(error.interrupted);
         assert!(
-            error.to_string().contains("timed out"),
-            "unexpected error: {error}"
+            error.message.contains("timed out"),
+            "unexpected error: {error:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -684,8 +821,8 @@ mod tests {
             .expect("worker thread should not panic")
             .expect_err("cancelled helm should fail");
         assert!(
-            error.to_string().contains("cancelled"),
-            "unexpected error: {error}"
+            error.message.contains("cancelled"),
+            "unexpected error: {error:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }

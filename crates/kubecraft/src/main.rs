@@ -12,6 +12,7 @@ mod namespaces;
 mod nav;
 mod object_actions;
 mod pod_logs;
+mod releases;
 mod theme;
 mod updates;
 mod widgets;
