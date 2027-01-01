@@ -1,0 +1,124 @@
+name: Debug AI review
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        effort: [high, none]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch PR 38
+        run: git fetch --no-tags origin pull/38/head:pr38
+      - uses: actions/checkout@v7
+        with:
+          repository: greenjava/ai-review-kit
+          ref: v0.6.2
+          path: .ai-review-kit
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install litellm pydantic
+      - name: Run probe
+        env:
+          EFFORT: ${{ matrix.effort }}
+          LLM_MODEL: openrouter/deepseek/deepseek-v4.1-flash-1214
+          LLM_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          HEAD: 1918cf0dba7b0e79dddf2b0ea9264cd4c99cf4b7
+          TEST_RESULTS: /tmp/test-results.txt
+        run: |
+          printf '42 passed\n' > /tmp/test-results.txt
+          PYTHONPATH="$GITHUB_WORKSPACE/.ai-review-kit" python - <<'PY'
+          import json, os, sys
+
+          import litellm
+          from ai_review_kit import common, litellm_backend
+
+          effort = os.environ["EFFORT"]
+          diff = common.git("diff", "6e818cdff4eb2f6fa99323778f8a9e55187ca2f9...1918cf0dba7b0e79dddf2b0ea9264cd4c99cf4b7")
+          messages = [
+              {"role": "system", "content": common.instructions()},
+              {"role": "user", "content": f"Review this pull request diff.\n\n```diff\n{diff}\n```"},
+          ]
+          for step in range(1, 13):
+              kwargs = {
+                  "model": os.environ["LLM_MODEL"],
+                  "messages": messages,
+                  "tools": litellm_backend.TOOLS,
+                  "tool_choice": "auto",
+                  "timeout": 120,
+                  "api_key": os.environ["LLM_API_KEY"],
+              }
+              if effort != "default":
+                  kwargs["reasoning_effort"] = effort
+              try:
+                  response = litellm.completion(**kwargs)
+              except Exception as exc:
+                  print(f"[{effort}] step {step} ERROR {exc!r}", flush=True)
+                  break
+              choice = response.choices[0]
+              message = choice.message
+              tool_calls = getattr(message, "tool_calls", None) or []
+              reasoning = getattr(message, "reasoning_content", None)
+              print(
+                  f"[{effort}] step {step} finish={choice.finish_reason} "
+                  f"content={str(getattr(message, 'content', None))[:120]!r} "
+                  f"reasoning_len={len(reasoning) if reasoning else 0} "
+                  f"tools={[(c.function.name, c.function.arguments[:160]) for c in tool_calls]}",
+                  flush=True,
+              )
+              if not tool_calls:
+                  break
+              messages.append(litellm_backend._assistant_message(message, tool_calls))
+              submitted = False
+              for call in tool_calls:
+                  name = call.function.name
+                  try:
+                      arguments = json.loads(call.function.arguments or "{}")
+                  except json.JSONDecodeError:
+                      arguments = None
+                  if name == "submit_review":
+                      print(f"[{effort}] SUBMIT_REVIEW len={len(call.function.arguments or '')}", flush=True)
+                      submitted = True
+                      break
+                  if not isinstance(arguments, dict):
+                      output = "Error: invalid JSON"
+                  else:
+                      output, stop = litellm_backend._execute_tool(name, arguments)
+                      if stop:
+                          print(f"[{effort}] STOP {stop}", flush=True)
+                          submitted = True
+                          break
+                  print(
+                      f"[{effort}]   tool {name} args={arguments} result_len={len(output)} "
+                      f"result_head={output[:120]!r}",
+                      flush=True,
+                  )
+                  messages.append(
+                      {
+                          "role": "tool",
+                          "tool_call_id": call.id,
+                          "name": name,
+                          "content": output,
+                      }
+                  )
+              if submitted:
+                  break
+          else:
+              print(f"[{effort}] EXHAUSTED 12 steps", flush=True)
+          PY
