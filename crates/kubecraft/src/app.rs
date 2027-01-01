@@ -1892,7 +1892,8 @@ fn action_target(title_key: &'static str, row: &ResourceRow) -> Option<ObjectRef
     })
 }
 
-/// Replaces the row of the same object, unless it already shows a later generation.
+/// Replaces the row of the same object, unless the watch already brought this generation:
+/// that row has the change too, and its status may be newer.
 fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
     let identity = |row: &ResourceRow| {
         let metadata = row.raw.get("metadata");
@@ -1905,7 +1906,7 @@ fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
     let (uid, generation) = identity(&row);
     if let Some(old) = rows.iter_mut().find(|old| {
         let (old_uid, old_generation) = identity(old);
-        old_uid == uid && old_generation <= generation
+        old_uid == uid && old_generation < generation
     }) {
         *old = row;
     }
@@ -14565,6 +14566,10 @@ mod tests {
         assert_eq!(rows[1].raw["spec"]["paused"], true);
         replace_row(&mut rows, row("b", 2, false));
         assert_eq!(rows[1].raw["metadata"]["generation"], 3);
+        let mut same_generation = row("b", 3, true);
+        same_generation.raw["status"] = serde_json::json!({"readyReplicas": 0});
+        replace_row(&mut rows, same_generation);
+        assert!(rows[1].raw.get("status").is_none());
     }
 
     #[test]

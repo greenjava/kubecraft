@@ -494,11 +494,13 @@ fn rollback_patch(
             "revision {number} has no pod template"
         )));
     };
-    let Some(template) = merge_diff(&from, &to) else {
+    if from == to {
         return Err(CoreError::Invalid(format!(
             "the Deployment already uses the pod template of revision {number}"
         )));
-    };
+    }
+    // Compared with the stored template, so that a hash label left in it is removed.
+    let template = merge_diff(&deployment["spec"]["template"], &to);
     let mut metadata = Map::new();
     if let Some(version) = deployment.pointer("/metadata/resourceVersion") {
         metadata.insert("resourceVersion".to_owned(), version.clone());
@@ -759,6 +761,20 @@ mod tests {
         assert_eq!(
             rolled_back["spec"]["selector"],
             deployment()["spec"]["selector"]
+        );
+    }
+
+    #[test]
+    fn a_rollback_removes_a_hash_label_left_in_the_deployment() {
+        let mut stale = deployment();
+        stale["spec"]["template"]["metadata"]["labels"][TEMPLATE_HASH] = "def".into();
+        let error = rollback_patch(&stale, &sets(), Some(3)).expect_err("refused");
+        assert!(error.to_string().contains("already uses"), "{error}");
+        let patch = rollback_patch(&stale, &sets(), Some(1)).expect("patch");
+        merge(&mut stale, &patch);
+        assert_eq!(
+            stale["spec"]["template"]["metadata"]["labels"],
+            json!({"app": "web"})
         );
     }
 
