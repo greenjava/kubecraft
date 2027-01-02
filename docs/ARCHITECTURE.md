@@ -291,18 +291,23 @@ configuration directory.
 ## YAML review and saving
 
 `kubecraft-core::edit` turns edited YAML into a replacement, for built-in and custom kinds alike
-(`EditTarget` holds a `ResourceKind`). It refuses invalid YAML, duplicate keys and a changed API
-version, kind, name or namespace, then sends the object with the UID and resourceVersion the edit
-started from, so the API server rejects a stale write instead of overwriting someone else's. The
-same request is first sent as a dry run (30-second deadline; 60 seconds for the write). A refusal
-by validation or admission blocks the save. When the check itself is denied by RBAC, unsupported
-by a webhook or fails, the message says so and the user decides.
+(`EditTarget` holds a `ResourceKind`). It refuses invalid YAML, a text over 4 MiB or that
+expands too far through aliases, duplicate and merge keys, and a changed API version, kind, name or
+namespace, then sends the object with the UID and resourceVersion the edit started from, so the
+API server rejects a stale write instead of overwriting someone else's. The same request is
+first sent as a dry run (30-second deadline; 60 seconds for the write). A refusal by validation
+or admission blocks the save, and so does an explicit denial by a webhook whatever its HTTP
+code. When the check itself is denied by RBAC, unsupported by a webhook or fails, the message
+says so and the user decides.
 
 On a conflict the current object is read. If it already holds the edits, as after a write whose
 answer got lost, the editor says so and goes on from it. Otherwise the user can go back to the
-edits, reload, or reapply the edits on the current version. Reapplying merges maps key by key and
-takes lists whole; fields changed on both sides keep the edit, are listed, and go through the
-review again. Edits are not reapplied to an object that was deleted and created again.
+edits, reload, or reapply the edits on the current version. Reapplying merges maps key by key
+and takes lists whole; fields changed on both sides keep the edit, are listed, and go through
+the review again. The `stringData` of a Secret is compared as the `data` it is stored as. If a
+custom kind is read in another version while its review is open, the review closes and the text
+has to be checked again. Edits are not reapplied to an object that was deleted and created
+again.
 
 `kubecraft-core::diff` compares two objects as YAML lines with the `similar` crate. Comments
 and key order are not part of an object, so they neither show nor get saved. In a Secret, every
@@ -345,7 +350,8 @@ these refusals are tried again for up to 30 seconds.
 `crates/kubecraft/src/create.rs` holds the dialog and its own channel. The target is fixed when
 the dialog opens, and answers to an older request are dropped. Secret values are hidden in the
 review, and types that hold objects have no `Debug` output. Closing asks first when the text is
-the user's own or a creation is running.
+the user's own, and says so when a creation is running: leaving stops it. Files are read on the
+Tokio runtime. Objects that the check refused are never sent, whatever the dialog asks for.
 
 ## Port forwarding
 

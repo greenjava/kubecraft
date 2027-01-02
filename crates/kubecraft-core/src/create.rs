@@ -15,7 +15,7 @@ use kube::discovery::{ApiGroup, Scope, pinned_group, verbs};
 use serde_json::Value;
 
 use crate::actions::strip_create_fields;
-use crate::edit::{describe, is_rbac_denial, lacks_dry_run};
+use crate::edit::{denied_by_webhook, describe, is_rbac_denial, lacks_dry_run};
 use crate::error::CoreError;
 use crate::manifest::{Limits, parse_documents};
 use crate::session::connect_without_retry;
@@ -152,13 +152,19 @@ impl Item {
     /// The outcome known before anything is sent.
     pub fn initial_outcome(&self) -> Outcome {
         match &self.check {
-            Check::Failed(Failure::Exists) => Outcome::Failed(Failure::Exists),
+            Check::Failed(failure) if self.check.blocks() || *failure == Failure::Exists => {
+                Outcome::Failed(failure.clone())
+            }
             _ => Outcome::NotTried(None),
         }
     }
 
-    /// Whether sending the object again is useful and cannot create it twice.
+    /// Whether sending the object again is useful and cannot create it twice. What its check
+    /// refused is never sent.
     pub fn can_try(&self, outcome: &Outcome) -> bool {
+        if self.check.blocks() {
+            return false;
+        }
         match outcome {
             Outcome::NotTried(_) => true,
             Outcome::Created(_) | Outcome::Failed(Failure::Exists) => false,
@@ -581,6 +587,7 @@ fn classify(error: &kube::Error, item: &Item) -> Failure {
         return Failure::Unavailable(message);
     };
     match (status.code, &item.namespace) {
+        _ if denied_by_webhook(status) => Failure::Refused(message),
         _ if lacks_dry_run(status) => Failure::Unavailable(message),
         (403, _) if is_rbac_denial(status) => Failure::Forbidden(message),
         (404, Some(namespace)) if missing_namespace(status, item) => {
@@ -674,7 +681,7 @@ async fn create_one(client: &Client, item: &Item, settle: Duration) -> (Outcome,
         };
         match &error {
             // The server can fail after it stored the object.
-            kube::Error::Api(status) if status.code >= 500 => {
+            kube::Error::Api(status) if status.code >= 500 && !denied_by_webhook(status) => {
                 return (Outcome::Unknown(describe(&error)), false);
             }
             kube::Error::Api(_) => {}
@@ -1122,6 +1129,79 @@ spec:
     }
 
     #[tokio::test]
+    async fn a_refused_object_is_never_sent() {
+        let (client, seen) = server(|_, body| (201, body.clone())).await;
+        let unknown = CONFIG.replace("ConfigMap", "Nope");
+        let plan = plan(client, &join(&[CONFIG, CONFIG, &unknown])).await;
+        seen.lock().expect("lock").clear();
+        // The dialog does not get this far; the objects must be safe without it.
+        let refused = [Failure::Duplicate, Failure::UnknownKind].map(Outcome::Failed);
+        for outcomes in [initial(&plan), vec![Outcome::NotTried(None); 3]] {
+            let outcomes = run(&plan, outcomes).await;
+            assert_eq!(outcomes[0], created("cfg"));
+        }
+        assert_eq!(initial(&plan)[1..], refused);
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 2, "one per run");
+        assert!(seen.iter().all(|(path, _)| path.contains("/configmaps?")));
+    }
+
+    #[tokio::test]
+    async fn a_retry_uses_the_namespace_of_the_first_run() {
+        let namespace_refused = Arc::new(Mutex::new(true));
+        let config_refused = Arc::new(Mutex::new(true));
+        let (no_namespace, no_config) = (namespace_refused.clone(), config_refused.clone());
+        let (client, seen) = server(move |path, body| {
+            let refused = if body["kind"] == "Namespace" {
+                &no_namespace
+            } else {
+                &no_config
+            };
+            if !path.contains("dryRun") && *refused.lock().expect("lock") {
+                status(403, "Forbidden", "exceeded quota")
+            } else {
+                (201, body.clone())
+            }
+        })
+        .await;
+        let in_shop = format!("{CONFIG}  namespace: shop\n");
+        let plan = plan(client, &join(&[NAMESPACE, &in_shop])).await;
+        let need = Need::Namespace("shop".to_owned());
+        let outcomes = run(&plan, initial(&plan)).await;
+        assert_eq!(outcomes[1], Outcome::NotTried(Some(need)));
+
+        *namespace_refused.lock().expect("lock") = false;
+        let outcomes = run(&plan, outcomes).await;
+        assert_eq!(outcomes[0], created("shop"));
+        assert!(matches!(outcomes[1], Outcome::Failed(Failure::Refused(_))));
+
+        *config_refused.lock().expect("lock") = false;
+        seen.lock().expect("lock").clear();
+        let outcomes = run(&plan, outcomes).await;
+        assert_eq!(outcomes, [created("shop"), created("cfg")]);
+        assert_eq!(seen.lock().expect("lock").len(), 1, "only what was left");
+    }
+
+    #[tokio::test]
+    async fn a_webhook_denial_is_final_whatever_its_code() {
+        let (client, _) = server(|path, body| {
+            if path.contains("dryRun") {
+                (201, body.clone())
+            } else {
+                let message = "admission webhook \"a.test\" denied the request: no";
+                status(500, "InternalError", message)
+            }
+        })
+        .await;
+        let plan = plan(client, CONFIG).await;
+        let outcomes = run(&plan, initial(&plan)).await;
+        assert!(
+            matches!(outcomes[0], Outcome::Failed(Failure::Refused(_))),
+            "nothing was stored: {outcomes:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn nothing_is_sent_to_a_namespace_that_was_not_created() {
         let (client, _) = server(|path, body| {
             if path.contains("/namespaces/shop/") {
@@ -1230,6 +1310,10 @@ spec:
         assert_eq!(
             classify(404, "NotFound", "404 page not found"),
             Failure::UnknownKind
+        );
+        assert_eq!(
+            classify(409, "AlreadyExists", "configmaps \"cfg\" already exists"),
+            Failure::Exists
         );
         for (code, reason, message) in [
             (400, "BadRequest", "webhook does not support dry run"),

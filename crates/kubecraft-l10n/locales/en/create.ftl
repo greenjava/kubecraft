@@ -14,6 +14,7 @@ create-too-large = The text is larger than { $size } KiB. Split it into smaller 
 create-file-error = The file could not be read: { $error }
 create-file-irregular = Choose a regular file.
 create-review = Check and review
+create-reading = Reading the file…
 create-checking = Checking with the API server…
 create-review-title = Review new resources
 create-result-title = Result
@@ -68,3 +69,7 @@ create-retry = { $count ->
     [one] Retry the remaining object
    *[other] Retry the { $count } remaining objects
 }
+create-leave-title = Creation in progress
+create-leave-prompt = Objects are still being created. Leaving stops after the one being sent, which may still be created, and you will not see the results. What was created stays.
+create-leave-stop = Stop and leave
+create-leave-stay = Wait

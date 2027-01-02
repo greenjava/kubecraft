@@ -1956,6 +1956,18 @@ fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
     }
 }
 
+/// Replaces the row of an edited object by what was saved. An edit of labels or data leaves the
+/// generation as it is, so only the resource version tells whether the watch is ahead.
+fn replace_saved_row(rows: &mut [ResourceRow], row: ResourceRow) {
+    use kubecraft_core::edit::{is_newer, uid};
+    if let Some(old) = rows
+        .iter_mut()
+        .find(|old| uid(&old.raw) == uid(&row.raw) && is_newer(&row.raw, &old.raw))
+    {
+        *old = row;
+    }
+}
+
 fn context_source_path(source: &ContextSource) -> Option<PathBuf> {
     match source {
         ContextSource::Default => None,
@@ -3948,7 +3960,7 @@ impl KubecraftApp {
                             stored.and_then(|object| self.custom.kind(title_key)?.row(&object))
                         && let ResourceLoad::Ready(list) = &mut self.resource_load
                     {
-                        replace_row(&mut list.rows, row);
+                        replace_saved_row(&mut list.rows, row);
                         self.tables.list_changed();
                     }
                 }
@@ -5972,7 +5984,7 @@ impl KubecraftApp {
         }
         // The save may have finished meanwhile, and a review without changes has nothing to lose.
         let choice = if self.yaml.dirty() || self.create.dirty() {
-            yaml_edit::leave_dialog(ctx, p)
+            self.create.leave_dialog(ctx, p)
         } else {
             Some(true)
         };
@@ -15712,6 +15724,26 @@ mod tests {
             let mut rows = vec![row(shown, false)];
             replace_row(&mut rows, row(answer, true));
             assert_eq!(rows[0].raw["spec"]["unschedulable"], replaced, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_saved_edit_replaces_its_row_even_in_the_same_generation() {
+        let row = |uid: &str, version: &str, label: &str| ResourceRow {
+            raw: serde_json::json!({"metadata": {
+                "uid": uid, "generation": 2, "resourceVersion": version, "labels": {"a": label}
+            }}),
+            ..resource_row("web", Some("shop"), "")
+        };
+        for (uid, shown, replaced) in [("a", "9", true), ("a", "11", false), ("b", "9", false)] {
+            let mut rows = vec![row(uid, shown, "old")];
+            replace_saved_row(&mut rows, row("a", "10", "new"));
+            let expected = if replaced { "new" } else { "old" };
+            assert_eq!(rows[0].raw["metadata"]["labels"]["a"], expected, "{shown}");
+            // An action result of the same generation keeps the row of the watch.
+            let mut rows = vec![row(uid, shown, "old")];
+            replace_row(&mut rows, row("a", "10", "new"));
+            assert_eq!(rows[0].raw["metadata"]["labels"]["a"], "old");
         }
     }
 

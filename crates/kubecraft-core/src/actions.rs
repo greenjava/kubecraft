@@ -390,7 +390,7 @@ mod tests {
     use super::*;
 
     #[test]
-    pub(crate) fn strip_create_fields_removes_server_metadata_and_status() {
+    fn strip_create_fields_removes_server_metadata_and_status() {
         let mut create = serde_json::json!({
             "metadata": {
                 "name": "api",

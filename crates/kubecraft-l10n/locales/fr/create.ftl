@@ -14,6 +14,7 @@ create-too-large = Le texte dépasse { $size } Kio. Découpez-le en plusieurs pa
 create-file-error = Impossible de lire le fichier : { $error }
 create-file-irregular = Choisissez un fichier ordinaire.
 create-review = Vérifier et relire
+create-reading = Lecture du fichier…
 create-checking = Vérification par le serveur d'API…
 create-review-title = Relire les nouvelles ressources
 create-result-title = Résultat
@@ -68,3 +69,7 @@ create-retry = { $count ->
     [one] Réessayer l'objet restant
    *[other] Réessayer les { $count } objets restants
 }
+create-leave-title = Création en cours
+create-leave-prompt = Des objets sont encore en cours de création. Quitter arrête après celui en cours d'envoi, qui peut encore être créé, et vous ne verrez pas les résultats. Ce qui a été créé reste.
+create-leave-stop = Arrêter et quitter
+create-leave-stay = Attendre

@@ -4,9 +4,11 @@
 //! Every write carries the UID and resourceVersion of the object the edit started from, so
 //! the API server refuses to overwrite a change made by someone else in the meantime.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
+use k8s_openapi::ByteString;
 use kube::Client;
 use kube::api::{DynamicObject, PostParams, TypeMeta};
 use kube::core::Status;
@@ -14,6 +16,16 @@ use serde_json::Value;
 
 use crate::custom::{ResourceKind, client};
 use crate::error::CoreError;
+use crate::manifest::{self, Limits};
+
+/// Largest edited text. The API server accepts requests of about 3 MiB.
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const LIMITS: Limits = Limits {
+    depth: 100,
+    nodes: 500_000,
+    string_bytes: 2 * MAX_TEXT_BYTES,
+    strict_keys: true,
+};
 
 const DRY_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -106,12 +118,16 @@ pub fn editable_object(kind: &ResourceKind, raw: &Value) -> Value {
     object
 }
 
-/// Parses one YAML document holding a Kubernetes object.
+/// Parses one YAML document holding a Kubernetes object. Duplicate and merge keys are refused,
+/// and so is a text that is or expands to more than an object can be.
 pub fn parse_manifest(yaml: &str) -> Result<Value, CoreError> {
-    // Going through a YAML value refuses duplicate keys, which JSON maps would merge.
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml)
-        .map_err(|error| CoreError::Invalid(format!("invalid YAML: {error}")))?;
-    let value: Value = serde_yaml::from_value(value)
+    if yaml.len() > MAX_TEXT_BYTES {
+        return Err(CoreError::Invalid(format!(
+            "the text is larger than {} MiB",
+            MAX_TEXT_BYTES / 1024 / 1024
+        )));
+    }
+    let value = manifest::parse(yaml, &LIMITS)
         .map_err(|error| CoreError::Invalid(format!("invalid YAML: {error}")))?;
     if value.is_object() {
         Ok(value)
@@ -177,11 +193,50 @@ pub fn prepare_replacement(
 /// Applies the changes made from `base` to `edited` on top of `live`.
 ///
 /// Lists are taken whole. Where both sides changed the same field, the edit wins and the path
-/// of the field is returned so that the user can be told.
+/// of the field is returned so that the user can be told. In a Secret, `stringData` is taken as
+/// the `data` it is stored as.
 pub fn reapply_edits(base: &Value, edited: &Value, live: &Value) -> (Value, Vec<String>) {
     let mut overlaps = Vec::new();
-    let merged = merge(Some(base), Some(edited), Some(live), "", &mut overlaps);
+    let [base, edited, live] = [base, edited, live].map(as_stored);
+    let merged = merge(Some(&base), Some(&edited), Some(&live), "", &mut overlaps);
     (merged.unwrap_or(Value::Null), overlaps)
+}
+
+/// Moves the `stringData` of a Secret into `data`, as the API server does. Entries that are not
+/// texts stay, for the server to refuse.
+fn as_stored(object: &Value) -> Cow<'_, Value> {
+    let is_secret = api_version(object) == "v1" && object["kind"] == "Secret";
+    let texts = object.get("stringData").and_then(Value::as_object);
+    let (true, Some(texts)) = (is_secret, texts) else {
+        return Cow::Borrowed(object);
+    };
+    let mut data = match object.get("data") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(data)) => data.clone(),
+        Some(_) => return Cow::Borrowed(object),
+    };
+    let mut left = serde_json::Map::new();
+    for (key, value) in texts {
+        let encoded = value
+            .as_str()
+            .and_then(|text| serde_json::to_value(ByteString(text.into())).ok());
+        match encoded {
+            Some(encoded) => data.insert(key.clone(), encoded),
+            None => left.insert(key.clone(), value.clone()),
+        };
+    }
+    let mut stored = object.clone();
+    if let Some(fields) = stored.as_object_mut() {
+        if left.is_empty() {
+            fields.remove("stringData");
+        } else {
+            fields.insert("stringData".to_owned(), left.into());
+        }
+        if !data.is_empty() {
+            fields.insert("data".to_owned(), data.into());
+        }
+    }
+    Cow::Owned(stored)
 }
 
 fn merge(
@@ -388,14 +443,25 @@ pub(crate) fn lacks_dry_run(status: &Status) -> bool {
     status.message.contains("does not support dry run")
 }
 
+/// Whether an admission webhook answered that it refuses the object, with any HTTP code. A
+/// webhook that could not be asked is reported in other words.
+pub(crate) fn denied_by_webhook(status: &Status) -> bool {
+    status
+        .message
+        .strip_prefix("admission webhook \"")
+        .and_then(|rest| rest.split_once('"'))
+        .is_some_and(|(_, rest)| rest.starts_with(" denied the request"))
+}
+
 /// Tells an object the server refuses from a check it could not do.
 fn classify_dry_run_error(error: kube::Error) -> DryRunOutcome {
     let refused = match &error {
         kube::Error::Api(status) => {
             // A 409 that is left here is a race or a busy quota, which another try may pass.
-            matches!(status.code, 400 | 403 | 413 | 422)
-                && !is_rbac_denial(status)
-                && !lacks_dry_run(status)
+            denied_by_webhook(status)
+                || matches!(status.code, 400 | 403 | 413 | 422)
+                    && !is_rbac_denial(status)
+                    && !lacks_dry_run(status)
         }
         _ => false,
     };
@@ -449,6 +515,121 @@ mod tests {
         let message = describe(&kube::Error::Api(Box::new(status)));
         assert!(message.ends_with("data is invalid"), "{message}");
         assert!(!message.contains("Status {"), "{message}");
+    }
+
+    #[test]
+    fn edited_text_cannot_expand_without_limit() {
+        let mut bomb = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_owned();
+        for level in 1..8 {
+            let last = format!("*a{}", level - 1);
+            let list = vec![last; 10].join(", ");
+            bomb.push_str(&format!("a{level}: &a{level} [{list}]\n"));
+        }
+        let deep = format!("a: {}{}\n", "[".repeat(110), "]".repeat(110));
+        for text in [
+            bomb,
+            deep,
+            "x".repeat(MAX_TEXT_BYTES + 1),
+            "a: 1\na: 2\n".to_owned(),
+            "a: &a {b: 1}\nc: {<<: *a}\n".to_owned(),
+            "a: 1\n---\nb: 1\n".to_owned(),
+        ] {
+            assert!(parse_manifest(&text).is_err(), "{}", &text[..20]);
+        }
+        let large = format!("data: {{a: {}}}\n", "x".repeat(3 * 1024 * 1024));
+        assert!(parse_manifest(&large).is_ok());
+    }
+
+    #[test]
+    fn an_explicit_webhook_denial_refuses_whatever_its_code() {
+        let classify = |code, message: &str| {
+            let status = serde_json::from_value(failure(code, "", message).1).expect("status");
+            classify_dry_run_error(kube::Error::Api(Box::new(status)))
+        };
+        for (code, message) in [
+            (500, "admission webhook \"a.test\" denied the request: no"),
+            (
+                403,
+                "admission webhook \"a.test\" denied the request: User \"x\" cannot do this",
+            ),
+            (
+                404,
+                "admission webhook \"a.test\" denied the request without explanation",
+            ),
+        ] {
+            let outcome = classify(code, message);
+            assert!(matches!(outcome, DryRunOutcome::Rejected(_)), "{outcome:?}");
+        }
+        for (code, message) in [
+            (
+                500,
+                "Internal error occurred: failed calling webhook \"a.test\": no endpoints",
+            ),
+            (400, "admission webhook \"a.test\" does not support dry run"),
+        ] {
+            let outcome = classify(code, message);
+            assert!(
+                matches!(outcome, DryRunOutcome::Unavailable(_)),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_data_of_a_secret_is_compared_as_data() {
+        let secret = |value: &str| {
+            json!({
+                "apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "s"}, "data": {"key": value, "other": "eA=="}
+            })
+        };
+        let mut edited = secret("b2xk");
+        edited["stringData"] = json!({"key": "mine"});
+        // Someone else changed the same value.
+        let (merged, overlaps) = reapply_edits(&secret("b2xk"), &edited, &secret("dGhlaXJz"));
+        assert_eq!(overlaps, ["data.key"]);
+        assert_eq!(merged, secret("bWluZQ=="));
+        // The edit was stored, but its answer was lost.
+        let live = secret("bWluZQ==");
+        assert_eq!(
+            reapply_edits(&secret("b2xk"), &edited, &live),
+            (live, vec![])
+        );
+
+        // Only core Secrets have this rule, and what is not a text is left to the server.
+        edited["stringData"] = json!({"key": 1});
+        assert_eq!(*as_stored(&edited), edited);
+        edited["stringData"] = json!({"key": "mine"});
+        edited["apiVersion"] = "example.test/v1".into();
+        assert_eq!(*as_stored(&edited), edited);
+    }
+
+    #[test]
+    fn a_field_only_removed_by_others_stays_removed() {
+        let (base, live) = (
+            json!({"a": 1, "b": 1, "c": {"d": 1}}),
+            json!({"b": 1, "c": {}}),
+        );
+        let edited = json!({"a": 1, "b": 2, "c": {"d": 1}});
+        assert_eq!(
+            reapply_edits(&base, &edited, &live),
+            (json!({"b": 2, "c": {}}), vec![])
+        );
+    }
+
+    #[test]
+    fn metadata_cannot_move_a_cluster_scoped_object() {
+        let target = EditTarget {
+            kind: "nav-namespaces".into(),
+            namespace: None,
+            name: "shop".to_owned(),
+        };
+        let base = json!({"metadata": {"name": "shop", "uid": "u", "resourceVersion": "1"}});
+        let text = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: shop\n";
+        assert!(prepare_replacement(&target, &base, text).is_ok());
+        let moved = format!("{text}  namespace: other\n");
+        let error = prepare_replacement(&target, &base, &moved).expect_err("moved");
+        assert!(error.to_string().contains("metadata.namespace"), "{error}");
     }
 
     /// Answers one request per response, in order, and returns the request lines and bodies.

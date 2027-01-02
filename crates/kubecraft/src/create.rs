@@ -54,6 +54,8 @@ pub struct Target {
 }
 
 enum Event {
+    /// The content of the file to open.
+    Read(Result<String, String>),
     Prepared(Result<Plan, String>),
     Progress(usize, Outcome),
     Finished(Vec<Outcome>),
@@ -117,6 +119,8 @@ impl Objects {
 enum Stage {
     #[default]
     Editing,
+    /// A file is being read.
+    Reading,
     Checking,
     Objects(Objects),
 }
@@ -180,9 +184,12 @@ fn read_manifest(path: &Path) -> Result<String, String> {
         return Err(t("create-file-irregular"));
     }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .map_err(failed)?
-        .take(MAX_TEXT_BYTES as u64 + 1)
+    let file = std::fs::File::open(path).map_err(failed)?;
+    // It may have been replaced in between.
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(t("create-file-irregular"));
+    }
+    file.take(MAX_TEXT_BYTES as u64 + 1)
         .read_to_string(&mut text)
         .map_err(failed)?;
     if text.len() > MAX_TEXT_BYTES {
@@ -193,6 +200,7 @@ fn read_manifest(path: &Path) -> Result<String, String> {
 
 /// What the user asked for in this frame.
 enum Click {
+    Open(PathBuf),
     Review,
     Create,
     Back,
@@ -261,6 +269,22 @@ impl Creator {
         self.session.as_mut().expect("open").text.push_str(text);
     }
 
+    /// Asks before losing the text or interrupting a creation, like
+    /// [`yaml_edit::leave_dialog`].
+    pub fn leave_dialog(&self, ctx: &egui::Context, p: &Palette) -> Option<bool> {
+        if self.session.as_ref().is_some_and(Session::creating) {
+            let texts = [
+                "create-leave-title",
+                "create-leave-prompt",
+                "create-leave-stop",
+                "create-leave-stay",
+            ];
+            yaml_edit::question_dialog(ctx, p, texts.map(t))
+        } else {
+            yaml_edit::leave_dialog(ctx, p)
+        }
+    }
+
     /// Drops the question asked before closing, because the app is about to ask its own.
     pub fn stop_asking(&mut self) {
         if let Some(session) = &mut self.session {
@@ -283,6 +307,13 @@ impl Creator {
             return;
         };
         match (event, &mut session.stage) {
+            (Event::Read(content), Stage::Reading) => {
+                session.stage = Stage::Editing;
+                match content {
+                    Ok(text) => session.insert(&text),
+                    Err(error) => session.error = Some(error),
+                }
+            }
             (Event::Prepared(Ok(plan)), Stage::Checking) => {
                 session.stage = Stage::Objects(Objects::new(plan));
             }
@@ -310,6 +341,20 @@ impl Creator {
             }
             _ => {}
         }
+    }
+
+    fn start_reading(&mut self, ctx: &egui::Context, runtime: &Runtime, path: PathBuf) {
+        self.cancel();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.stage = Stage::Reading;
+        let (tx, request, repaint) = (self.tx.clone(), self.request, ctx.clone());
+        let task = runtime.spawn_blocking(move || {
+            let _ = tx.send((request, Event::Read(read_manifest(&path))));
+            repaint.request_repaint();
+        });
+        self.task = Some(task.abort_handle());
     }
 
     fn start_review(&mut self, ctx: &egui::Context, runtime: &Runtime) {
@@ -349,7 +394,6 @@ impl Creator {
     }
 
     fn start_creation(&mut self, ctx: &egui::Context, runtime: &Runtime) {
-        self.cancel();
         let Some(Stage::Objects(objects)) = self.session.as_mut().map(|session| &mut session.stage)
         else {
             return;
@@ -364,6 +408,8 @@ impl Creator {
         }
         objects.phase = Phase::Creating;
         let (plan, outcomes) = (objects.plan.clone(), objects.outcomes.clone());
+        // A running creation was ruled out above, so this never interrupts one.
+        self.cancel();
         let (tx, request, repaint) = (self.tx.clone(), self.request, ctx.clone());
         let task = runtime.spawn(async move {
             let outcomes = create::create(&plan, outcomes, |index, outcome| {
@@ -393,10 +439,13 @@ impl Creator {
             return;
         };
         let click = match &mut session.stage {
-            Stage::Editing | Stage::Checking => editor_ui(ctx, p, session, font_pt, line_numbers),
+            Stage::Editing | Stage::Reading | Stage::Checking => {
+                editor_ui(ctx, p, session, font_pt, line_numbers)
+            }
             Stage::Objects(objects) => objects_ui(ctx, p, &session.target, objects),
         };
         match (click, runtime) {
+            (Some(Click::Open(path)), Some(runtime)) => self.start_reading(ctx, runtime, path),
             (Some(Click::Review), Some(runtime)) => self.start_review(ctx, runtime),
             (Some(Click::Create), Some(runtime)) => self.start_creation(ctx, runtime),
             (Some(Click::Back), _) => {
@@ -421,7 +470,7 @@ impl Creator {
             .as_ref()
             .is_some_and(|session| session.asks_to_close)
         {
-            match yaml_edit::leave_dialog(ctx, p) {
+            match self.leave_dialog(ctx, p) {
                 Some(true) => self.close(),
                 Some(false) => self.stop_asking(),
                 None => {}
@@ -445,7 +494,11 @@ fn editor_ui(
     font_pt: f32,
     line_numbers: bool,
 ) -> Option<Click> {
-    let checking = matches!(session.stage, Stage::Checking);
+    let waiting = match session.stage {
+        Stage::Reading => Some("create-reading"),
+        Stage::Checking => Some("create-checking"),
+        _ => None,
+    };
     let mut click = None;
     let mut inserted = None;
     let escape = widgets::dialog(
@@ -458,7 +511,7 @@ fn editor_ui(
         |ui| {
             target_ui(ui, p, &session.target);
             ui.add_space(6.0);
-            ui.add_enabled_ui(!checking, |ui| {
+            ui.add_enabled_ui(waiting.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let label =
                         ui.label(RichText::new(t("create-namespace")).color(p.text_primary));
@@ -486,7 +539,7 @@ fn editor_ui(
                         |ui| {
                             for (kind, template) in TEMPLATES {
                                 if widgets::menu_choice(ui, kind, false) {
-                                    inserted = Some(Ok((*template).to_owned()));
+                                    inserted = Some(*template);
                                 }
                             }
                         },
@@ -498,7 +551,7 @@ fn editor_ui(
                             .add_filter("YAML / JSON", &["yaml", "yml", "json"])
                             .pick_file()
                     {
-                        inserted = Some(read_manifest(&path));
+                        click = Some(Click::Open(path));
                     }
                 });
                 ui.add_space(6.0);
@@ -514,8 +567,8 @@ fn editor_ui(
                     Some(&hint),
                 );
             });
-            if checking {
-                widgets::loading(ui, p, &t("create-checking"));
+            if let Some(key) = waiting {
+                widgets::loading(ui, p, &t(key));
             } else if let Some(error) = &session.error {
                 widgets::message(ui, p, Level::Error, error);
             } else if session.added {
@@ -524,13 +577,13 @@ fn editor_ui(
                 widgets::note(ui, p, &t("create-note"));
             }
             buttons(ui, |ui| {
-                let ready = !checking && !session.text.trim().is_empty();
+                let ready = waiting.is_none() && !session.text.trim().is_empty();
                 let label = t("create-review");
                 let review = widgets::button(p, ButtonKind::Primary, emoji::SEARCH, &label);
                 if ui.add_enabled(ready, review).clicked() {
                     click = Some(Click::Review);
                 }
-                let (label, leave) = if checking {
+                let (label, leave) = if waiting.is_some() {
                     ("review-back", Click::Back)
                 } else {
                     ("cancel", Click::Close)
@@ -541,13 +594,15 @@ fn editor_ui(
             });
         },
     );
-    match inserted {
-        Some(Ok(text)) => session.insert(&text),
-        Some(Err(error)) => session.error = Some(error),
-        None => {}
+    if let Some(template) = inserted {
+        session.insert(template);
     }
     if escape && click.is_none() {
-        click = Some(if checking { Click::Back } else { Click::Close });
+        click = Some(if waiting.is_some() {
+            Click::Back
+        } else {
+            Click::Close
+        });
     }
     click
 }
@@ -918,6 +973,59 @@ mod tests {
         creator.handle(creator.request, Event::Prepared(Err("now".to_owned())));
         assert_eq!(session(&mut creator).error.as_deref(), Some("now"));
         assert!(matches!(session(&mut creator).stage, Stage::Editing));
+    }
+
+    #[test]
+    fn a_file_is_read_in_the_background() {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = egui::Context::default();
+        let file = tempfile();
+        std::fs::write(&file, CONFIG).expect("write");
+        let mut creator = opened();
+        creator.start_reading(&ctx, &runtime, file.clone());
+        assert!(matches!(session(&mut creator).stage, Stage::Reading));
+        let (request, event) = creator.rx.recv().expect("answer");
+        creator.handle(request, event);
+        assert_eq!(session(&mut creator).text, CONFIG);
+        assert!(matches!(session(&mut creator).stage, Stage::Editing));
+
+        // A file that arrives after the user gave up is dropped.
+        creator.start_reading(&ctx, &runtime, file.clone());
+        let (request, event) = creator.rx.recv().expect("answer");
+        creator.open(creator.session.as_ref().expect("open").target.clone());
+        creator.handle(request, event);
+        assert_eq!(session(&mut creator).text, "");
+        std::fs::remove_file(&file).expect("clean up");
+    }
+
+    #[test]
+    fn a_running_creation_is_neither_restarted_nor_interrupted() {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = egui::Context::default();
+        let kubeconfig = tempfile();
+        let text = "apiVersion: v1\nkind: Config\nclusters:\n- {name: t, cluster: {server: 'http://127.0.0.1:1'}}\nusers:\n- {name: t, user: {}}\ncontexts:\n- {name: t, context: {cluster: t, user: t}}\n";
+        std::fs::write(&kubeconfig, text).expect("write");
+        let items = create::parse_objects(CONFIG).expect("objects");
+        let plan = runtime.block_on(create::prepare(Some(&kubeconfig), "t", items, "app"));
+        let mut plan = plan.unwrap_or_else(|error| panic!("{error}"));
+        plan.items[0].check = Check::Accepted;
+        let mut creator = opened();
+        let mut objects = Objects::new(plan);
+        objects.phase = Phase::Creating;
+        session(&mut creator).stage = Stage::Objects(objects);
+        let request = creator.request;
+        creator.start_creation(&ctx, &runtime);
+        assert_eq!(creator.request, request, "its answers are still awaited");
+        assert!(creator.task.is_none());
+        assert_eq!(creator.unsaved(), Some((String::new(), true)));
+        std::fs::remove_file(&kubeconfig).expect("clean up");
+    }
+
+    fn tempfile() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("kubecraft-create-{}-{number}", std::process::id()))
     }
 
     #[test]
