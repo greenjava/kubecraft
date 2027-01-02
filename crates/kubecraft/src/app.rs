@@ -52,7 +52,7 @@ use crate::charts::{
     ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
     donut_chart, legend_row, time_series_chart,
 };
-use crate::custom::{self, CustomResources, LoadedYaml, PageState};
+use crate::custom::{self, CustomResources, PageState};
 use crate::details;
 use crate::drain::CloseChoice;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
@@ -66,6 +66,7 @@ use crate::table::{self, Column, Row, Table, Tables};
 use crate::theme::{self, Palette, radius, text};
 use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
+use crate::yaml_edit::{self, Live, YamlEditor};
 use crate::yaml_syntax;
 
 fn t(key: &str) -> String {
@@ -888,6 +889,10 @@ enum WorkerEvent {
         request: u64,
         namespaces: Result<Vec<String>, kubecraft_core::CoreError>,
     },
+    YamlAnswer {
+        request: u64,
+        answer: yaml_edit::Answer,
+    },
     ResourcesLoaded {
         context: ActiveContext,
         title_key: &'static str,
@@ -1647,6 +1652,21 @@ enum ResourceLoad {
 
 type ResourceKey = (Option<String>, String);
 
+/// A move away from the YAML editor, kept while the user decides about unsaved edits.
+#[derive(Clone, Debug)]
+enum Leave {
+    Page(Page),
+    Back,
+    Forward,
+    Select(ResourceKey),
+    CloseDetails,
+    /// With whether its kind cannot be listed in all namespaces.
+    Object(ResourceLink, bool),
+    Context(ActiveContext),
+    ReloadContexts,
+    CloseWindow,
+}
+
 /// How often the events and related resources of the open drawer are read again.
 const DRAWER_REFRESH: Duration = Duration::from_secs(10);
 
@@ -2105,9 +2125,12 @@ pub struct KubecraftApp {
     port_forward_delete: Option<PortForwardDeleteTarget>,
     port_forward_start_queue: VecDeque<u64>,
     show_yaml: bool,
-    yaml_buffer: String,
-    yaml_key: Option<ResourceKey>,
-    yaml_loaded: LoadedYaml,
+    yaml: YamlEditor,
+    /// Navigation waiting for the user to drop unsaved YAML edits.
+    pending_leave: Option<Leave>,
+    /// The text the user agreed to lose by closing the window. Closing may still be held up by
+    /// other questions, so it is kept until then.
+    close_discards: Option<String>,
     terminals: HashMap<u64, TerminalSession>,
     terminal_output: Arc<Mutex<TerminalOutputQueue>>,
     watch_stop: Option<tokio::sync::watch::Sender<bool>>,
@@ -2844,9 +2867,9 @@ impl KubecraftApp {
             port_forward_delete: None,
             port_forward_start_queue: VecDeque::new(),
             show_yaml: false,
-            yaml_buffer: String::new(),
-            yaml_key: None,
-            yaml_loaded: LoadedYaml::default(),
+            yaml: YamlEditor::default(),
+            pending_leave: None,
+            close_discards: None,
             terminals: HashMap::new(),
             terminal_output: Arc::new(Mutex::new(TerminalOutputQueue::default())),
             watch_stop: None,
@@ -3066,7 +3089,7 @@ impl KubecraftApp {
             true
         } else {
             self.settings_open = true;
-            updates::set_restart(&self.restart, None);
+            self.close_cancelled();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             false
         }
@@ -3258,6 +3281,9 @@ impl KubecraftApp {
 
     /// Re-reads the kubeconfigs and refreshes the connection when the active context changed.
     fn reload_contexts(&mut self, ctx: &egui::Context) {
+        if self.hold_unsaved(|| Leave::ReloadContexts) {
+            return;
+        }
         let previous = self.selected.clone();
         self.reload_inventory();
         if self.selected != previous {
@@ -3276,8 +3302,7 @@ impl KubecraftApp {
             self.selected_pod = None;
             self.selected_resource = None;
             self.pending_selection = None;
-            // The key has no kind or context, so a namesake would show this YAML.
-            self.yaml_key = None;
+            self.yaml.reset();
             self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
@@ -3327,7 +3352,8 @@ impl KubecraftApp {
         if let Some(warning) = kubecraft_core::session::take_runtime_warning(context.as_deref()) {
             self.runtime_warning = Some(warning);
         }
-        if self.watch_fingerprint() != self.config_fingerprint {
+        // Reloading can close the edited context, so it waits for unsaved edits.
+        if !self.yaml.busy() && self.watch_fingerprint() != self.config_fingerprint {
             self.reload_contexts(ctx);
         }
         // Keep the poll chain alive even after a successful poll during idle periods.
@@ -3679,6 +3705,9 @@ impl KubecraftApp {
 
     fn open_context(&mut self, ctx: &egui::Context, active: ActiveContext) {
         self.cluster_menu_open = false;
+        if self.hold_unsaved(|| Leave::Context(active.clone())) {
+            return;
+        }
         let already_ready = self.selected.as_ref() == Some(&active)
             && matches!(self.connection, LoadState::Ready(_));
         if already_ready {
@@ -3702,8 +3731,7 @@ impl KubecraftApp {
         self.selected_pod = None;
         self.selected_resource = None;
         self.pending_selection = None;
-        // The key has no kind or context, so a namesake would show this YAML.
-        self.yaml_key = None;
+        self.yaml.reset();
         self.cancel_resource_load();
         self.resource_key = None;
         self.resource_load = ResourceLoad::Idle;
@@ -3892,6 +3920,25 @@ impl KubecraftApp {
                         self.selected_pod = None;
                     }
                 }
+                WorkerEvent::YamlAnswer { request, answer } => {
+                    let stored = match &answer {
+                        yaml_edit::Answer::Saved(kubecraft_core::edit::ReplaceOutcome::Saved(
+                            object,
+                        )) => Some(object.clone()),
+                        _ => None,
+                    };
+                    // The watch brings the change as well, unless RBAC denies watching.
+                    if self.yaml.answer(request, answer)
+                        && let Page::Resource(title_key) = self.page
+                        && self.resource_key == Some(title_key)
+                        && let Some(row) =
+                            stored.and_then(|object| self.custom.kind(title_key)?.row(&object))
+                        && let ResourceLoad::Ready(list) = &mut self.resource_load
+                    {
+                        replace_row(&mut list.rows, row);
+                        self.tables.list_changed();
+                    }
+                }
                 WorkerEvent::ResourcesLoaded {
                     context,
                     title_key,
@@ -3910,7 +3957,9 @@ impl KubecraftApp {
                         if let Some(pending) = self.pending_selection.take() {
                             self.selected_resource = Some(pending);
                         }
-                        if let Some((namespace, name)) = &self.selected_resource
+                        // Unsaved YAML edits outlive the object they were made on.
+                        if !self.yaml.busy()
+                            && let Some((namespace, name)) = &self.selected_resource
                             && !list
                                 .rows
                                 .iter()
@@ -3937,7 +3986,9 @@ impl KubecraftApp {
                         self.resource_load_cancel = None;
                         self.namespaces.resources.finished(scope, fell_back);
                         self.resource_load = ResourceLoad::Failed(message);
-                        self.selected_resource = None;
+                        if !self.yaml.busy() {
+                            self.selected_resource = None;
+                        }
                     }
                 }
                 WorkerEvent::ActionFinished { refresh, result } => match result {
@@ -4086,7 +4137,9 @@ impl KubecraftApp {
                         && self.resource_key == Some(title_key)
                         && self.page == Page::Resource(title_key)
                     {
-                        if let Some((namespace, name)) = &self.selected_resource
+                        // Unsaved YAML edits outlive the object they were made on.
+                        if !self.yaml.busy()
+                            && let Some((namespace, name)) = &self.selected_resource
                             && !list
                                 .rows
                                 .iter()
@@ -5485,6 +5538,17 @@ impl KubecraftApp {
 
     /// Opens an object of a kind that `denied` says cannot be listed in all namespaces.
     fn open_object(&mut self, link: ResourceLink, denied: bool) {
+        let object = (link.namespace.clone(), link.name.clone());
+        if self.yaml.busy()
+            && self.page == Page::Resource(link.title_key)
+            && self.selected_resource.as_ref() == Some(&object)
+        {
+            // It is the one being edited.
+            return;
+        }
+        if self.hold_unsaved(|| Leave::Object(link.clone(), denied)) {
+            return;
+        }
         let page = Page::Resource(link.title_key);
         // Filters could hide the row of the object that was just asked for.
         self.namespace_filter = namespace_for_link(
@@ -5765,47 +5829,44 @@ impl KubecraftApp {
         });
     }
 
-    fn spawn_replace(
-        &mut self,
-        ctx: &egui::Context,
-        title_key: &'static str,
-        namespace: Option<String>,
-        name: String,
-        yaml: String,
-    ) {
-        let Some(active) = self.selected.clone() else {
-            return;
-        };
-        let Some(runtime) = self.runtime.as_ref() else {
+    /// Checks or saves an edited YAML in the background.
+    fn run_yaml_command(&mut self, ctx: &egui::Context, command: yaml_edit::Command) {
+        let (Some(active), Some(runtime)) = (self.selected.clone(), self.runtime.as_ref()) else {
             return;
         };
         let tx = self.tx.clone();
         let repaint = ctx.clone();
-        let kind = self.requested_kind(title_key);
         runtime.spawn(async move {
-            let refresh = if title_key == "nav-pods" {
-                ActionRefresh::Pods
-            } else {
-                ActionRefresh::Resource(title_key)
-            };
-            let result = match kind {
-                Ok(kind) => {
-                    let kubeconfig = context_source_path(&active.source);
-                    kind.replace(
-                        kubeconfig.as_deref(),
+            let kubeconfig = context_source_path(&active.source);
+            let kubeconfig = kubeconfig.as_deref();
+            let yaml_edit::Command {
+                request,
+                target,
+                object,
+                save,
+            } = command;
+            let answer = if save {
+                yaml_edit::Answer::Saved(
+                    kubecraft_core::edit::replace_edited(
+                        kubeconfig,
                         &active.name,
-                        namespace.as_deref(),
-                        &name,
-                        &yaml,
+                        &target,
+                        &object,
                     )
-                    .await
-                }
-                Err(error) => Err(error),
+                    .await,
+                )
+            } else {
+                yaml_edit::Answer::Checked(
+                    kubecraft_core::edit::dry_run_replace(
+                        kubeconfig,
+                        &active.name,
+                        &target,
+                        &object,
+                    )
+                    .await,
+                )
             };
-            let _ = tx.send(WorkerEvent::ActionFinished {
-                refresh,
-                result: result.map_err(|error| error.to_string()),
-            });
+            let _ = tx.send(WorkerEvent::YamlAnswer { request, answer });
             repaint.request_repaint();
         });
     }
@@ -5829,6 +5890,87 @@ impl KubecraftApp {
                 Err(message) => self.action_error = Some(message),
             }
         }
+    }
+
+    /// Whether YAML edits hold back a navigation, which then waits for the user or for the
+    /// result of a running save.
+    fn hold_unsaved(&mut self, leave: impl FnOnce() -> Leave) -> bool {
+        if !self.yaml.busy() {
+            return false;
+        }
+        let leave = leave();
+        if matches!(leave, Leave::CloseWindow)
+            && !self.yaml.saving()
+            && self.close_discards.as_ref() == Some(&self.yaml.buffer)
+        {
+            return false;
+        }
+        self.pending_leave = Some(leave);
+        true
+    }
+
+    /// The window stays open after all: nothing agreed to for closing it holds any longer.
+    fn close_cancelled(&mut self) {
+        updates::set_restart(&self.restart, None);
+        self.close_discards = None;
+    }
+
+    fn yaml_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
+        if let Some(command) = self.yaml.dialogs(ctx, p) {
+            self.run_yaml_command(ctx, command);
+        }
+        // What is being saved can no longer be dropped; its result decides what to ask.
+        if self.pending_leave.is_none() || self.yaml.saving() {
+            return;
+        }
+        // The save may have finished meanwhile, and a review without changes has nothing to lose.
+        let choice = if self.yaml.dirty() {
+            yaml_edit::leave_dialog(ctx, p)
+        } else {
+            Some(true)
+        };
+        if let Some(discard) = choice {
+            self.finish_leave(ctx, discard);
+        }
+    }
+
+    /// Goes on with the navigation that waited for the user, or drops it.
+    fn finish_leave(&mut self, ctx: &egui::Context, discard: bool) {
+        let Some(leave) = self.pending_leave.take() else {
+            return;
+        };
+        if matches!(leave, Leave::CloseWindow) {
+            if discard {
+                // A drain may still keep the window open, and the edits with it.
+                self.close_discards = Some(self.yaml.buffer.clone());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // Closing again later must not restart into an update.
+                self.close_cancelled();
+            }
+            return;
+        }
+        if !discard {
+            return;
+        }
+        self.yaml.reset();
+        match leave {
+            Leave::Page(page) => self.open_page(page),
+            Leave::Back => self.go_back(),
+            Leave::Forward => self.go_forward(),
+            Leave::Select(key) => self.selected_resource = Some(key),
+            Leave::CloseDetails => self.close_resource_details(),
+            Leave::Object(link, denied) => self.open_object(link, denied),
+            Leave::Context(active) => self.open_context(ctx, active),
+            Leave::ReloadContexts => self.reload_contexts(ctx),
+            Leave::CloseWindow => {}
+        }
+    }
+
+    fn close_resource_details(&mut self) {
+        self.selected_resource = None;
+        self.show_yaml = false;
+        self.yaml.reset();
     }
 
     fn action_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -6048,6 +6190,7 @@ impl KubecraftApp {
         {
             self.namespace_filter = Some(namespace);
         }
+        self.yaml_dialogs(ctx, p);
 
         if let Some(message) = &self.action_error {
             let mut close = false;
@@ -6095,7 +6238,9 @@ impl KubecraftApp {
         self.resource_key = Some(title_key);
         self.custom.loading(&kind);
         self.resource_load = ResourceLoad::Loading;
-        self.selected_resource = None;
+        if !self.yaml.busy() {
+            self.selected_resource = None;
+        }
         let scope_request = self.scope_request(!self.page_is_namespaced(Page::Resource(title_key)));
         self.namespaces.resources = ListStatus::started(scope_request.clone());
         if matches!(title_key, "nav-releases" | "nav-charts") {
@@ -6156,9 +6301,14 @@ impl KubecraftApp {
                     return;
                 }
                 // Another version or other columns: read the list again, keep the selection.
-                PageState::Stale if self.resource_key == Some(title_key) => {
+                // Edits keep theirs, even if the list cannot be read.
+                PageState::Stale if self.resource_key == Some(title_key) && !self.yaml.busy() => {
                     let selected = self.selected_resource.take();
                     self.pending_selection = selected.or(self.pending_selection.take());
+                    self.start_resource_load(ctx, title_key);
+                    return;
+                }
+                PageState::Stale if self.resource_key == Some(title_key) => {
                     self.start_resource_load(ctx, title_key);
                     return;
                 }
@@ -6174,13 +6324,16 @@ impl KubecraftApp {
         }
     }
 
-    /// Drops the list of a page whose kind is gone, with everything opened from it.
+    /// Drops the list of a page whose kind is gone, with everything opened from it except
+    /// unsaved edits.
     fn clear_resource_list(&mut self) {
         if self.resource_key.take().is_some() {
             self.cancel_resource_load();
             self.resource_load = ResourceLoad::Idle;
-            self.selected_resource = None;
-            self.yaml_key = None;
+            if !self.yaml.busy() {
+                self.selected_resource = None;
+                self.yaml.reset();
+            }
         }
     }
 
@@ -6233,8 +6386,7 @@ impl KubecraftApp {
             self.selected_pod = None;
             self.selected_resource = None;
             self.pending_selection = None;
-            // The key has no kind or context, so a namesake would show this YAML.
-            self.yaml_key = None;
+            self.yaml.reset();
             self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
@@ -6248,6 +6400,9 @@ impl KubecraftApp {
     }
 
     fn open_page(&mut self, page: Page) {
+        if self.page != page && self.hold_unsaved(|| Leave::Page(page)) {
+            return;
+        }
         if self.page != page {
             self.back_stack.push(self.page);
             self.forward_stack.clear();
@@ -6256,6 +6411,9 @@ impl KubecraftApp {
     }
 
     fn go_back(&mut self) {
+        if self.hold_unsaved(|| Leave::Back) {
+            return;
+        }
         if let Some(previous) = self.back_stack.pop() {
             self.forward_stack.push(self.page);
             self.set_page(previous);
@@ -6263,6 +6421,9 @@ impl KubecraftApp {
     }
 
     fn go_forward(&mut self) {
+        if self.hold_unsaved(|| Leave::Forward) {
+            return;
+        }
         if let Some(next) = self.forward_stack.pop() {
             self.back_stack.push(self.page);
             self.set_page(next);
@@ -10405,8 +10566,11 @@ impl KubecraftApp {
                             self.selected_resource.as_ref(),
                         )
                     };
-                    if clicked.is_some() {
-                        self.selected_resource = clicked;
+                    if let Some(key) = clicked
+                        && self.selected_resource.as_ref() != Some(&key)
+                        && !self.hold_unsaved(|| Leave::Select(key.clone()))
+                    {
+                        self.selected_resource = Some(key);
                     }
                 }
             });
@@ -10423,32 +10587,54 @@ impl KubecraftApp {
         let Some(selected) = self.selected_resource.clone() else {
             return;
         };
-        let (row, columns) = match &self.resource_load {
+        let (row, columns, loaded) = match &self.resource_load {
             ResourceLoad::Ready(list) => (
                 list.rows
                     .iter()
                     .find(|row| row.namespace == selected.0 && row.name == selected.1)
                     .cloned(),
                 list.columns.clone(),
+                true,
             ),
+            // The editor stays open while the list behind it is read again or is gone.
+            _ if self
+                .yaml
+                .shows(title_key, selected.0.as_deref(), &selected.1) =>
+            {
+                (None, Vec::new(), false)
+            }
             _ => return,
         };
-        if self.yaml_key.as_ref() != Some(&selected) {
-            self.yaml_key = Some(selected.clone());
-            let raw = row.as_ref().map(|row| &row.raw);
-            self.yaml_loaded = LoadedYaml::load(raw, &mut self.yaml_buffer);
+        // Another namespace may be listed now, which says nothing about the object.
+        let listed = match (self.namespaces.resources.scope().namespace(), &selected.0) {
+            (Some(listed), Some(namespace)) => listed == namespace,
+            _ => true,
+        };
+        let live = match &row {
+            Some(row) => Live::Present(&row.raw),
+            None if loaded && listed => Live::Missing,
+            None => Live::Unknown,
+        };
+        // Without its kind, which the cluster may have lost, the editor stays as it is.
+        if let Some(kind) = self.custom.kind(title_key)
+            && self.yaml.sync(
+                kubecraft_core::edit::EditTarget {
+                    kind,
+                    namespace: selected.0.clone(),
+                    name: selected.1.clone(),
+                },
+                live,
+            )
+        {
             self.show_yaml = false;
         }
-        let outdated_edit = row
-            .as_ref()
-            .filter(|row| self.yaml_loaded.follow(&row.raw, &mut self.yaml_buffer));
         let mut close = false;
         let mut ask_delete = false;
         let mut ask_scale = false;
         let mut open_link = None;
         let mut open_instances = None;
         let mut ports_action: Option<PortForwardPortsAction> = None;
-        let mut save_yaml = false;
+        let mut review_yaml = false;
         let forward_target = PortForwardTarget::Service {
             name: selected.1.clone(),
         };
@@ -10549,9 +10735,14 @@ impl KubecraftApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            let yaml_label = if self.yaml.dirty() {
+                                "yaml-tab-unsaved"
+                            } else {
+                                "yaml-tab"
+                            };
                             for (mark, label, yaml) in [
                                 (emoji::DETAILS, t("pod-details"), false),
-                                (emoji::EDIT, t("yaml-tab"), true),
+                                (emoji::EDIT, t(yaml_label), true),
                             ] {
                                 let active = self.show_yaml == yaml;
                                 if widgets::segment(ui, p, mark, &label, active) {
@@ -10565,34 +10756,21 @@ impl KubecraftApp {
                     let editor_line_numbers = self.preferences.editor_line_numbers;
                     Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
                         ui.set_min_size(vec2(ui.available_width(), 300.0));
-                        if let Some(row) = outdated_edit
-                            && self.yaml_loaded.version_notice(ui, p, &row.raw)
-                        {
-                            self.yaml_loaded =
-                                LoadedYaml::load(Some(&row.raw), &mut self.yaml_buffer);
+                        if let Some(row) = &row {
+                            self.yaml.version_ui(ui, p, &row.raw);
                         }
                         code_editor_ui(
                             ui,
                             p,
                             "yaml-editor",
-                            &mut self.yaml_buffer,
+                            &mut self.yaml.buffer,
                             18,
                             editor_font_pt,
                             editor_line_numbers,
                             None,
                         );
                         ui.add_space(8.0);
-                        if ui
-                            .add(widgets::button(
-                                p,
-                                ButtonKind::Primary,
-                                emoji::SAVE,
-                                &t("save-yaml"),
-                            ))
-                            .clicked()
-                        {
-                            save_yaml = true;
-                        }
+                        review_yaml = self.yaml.footer_ui(ui, p);
                     });
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -10668,9 +10846,8 @@ impl KubecraftApp {
                     });
                 }
             });
-        if close {
-            self.selected_resource = None;
-            self.show_yaml = false;
+        if close && !self.hold_unsaved(|| Leave::CloseDetails) {
+            self.close_resource_details();
         }
         if let Some(action) = ports_action
             && let Some(namespace) = selected.0.clone()
@@ -10719,14 +10896,8 @@ impl KubecraftApp {
                 });
             }
         }
-        if save_yaml {
-            self.spawn_replace(
-                ui.ctx(),
-                title_key,
-                selected.0.clone(),
-                selected.1.clone(),
-                self.yaml_buffer.clone(),
-            );
+        if review_yaml && let Some(command) = self.yaml.start_review() {
+            self.run_yaml_command(ui.ctx(), command);
         }
         if let Some(link) = open_link {
             self.open_link(link);
@@ -12199,7 +12370,8 @@ impl eframe::App for KubecraftApp {
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
-            if self.object_actions.hold_close() {
+            // One question at a time: the drain only asks once the edits are settled.
+            if self.hold_unsaved(|| Leave::CloseWindow) || self.object_actions.hold_close() {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.mcp_save_blocking() {
@@ -12237,7 +12409,7 @@ impl eframe::App for KubecraftApp {
             {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
-                updates::set_restart(&self.restart, None);
+                self.close_cancelled();
             }
             // On failure keep the window open so the user sees the error and can
             // retry or reset the pending policy changes.
@@ -12300,7 +12472,7 @@ impl eframe::App for KubecraftApp {
         self.updates.notice(ui, &p);
         match self.object_actions.drain_ui(ui, &p, self.runtime.as_ref()) {
             Some(CloseChoice::Close) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-            Some(CloseChoice::Stay) => updates::set_restart(&self.restart, None),
+            Some(CloseChoice::Stay) => self.close_cancelled(),
             None => {}
         }
         self.search_dialog(ui.ctx(), &p);
@@ -15105,6 +15277,160 @@ mod tests {
         listed(&app, app.resource_request, both, "dev");
         app.drain_events(&ctx);
         assert_eq!(app.selected_resource, key("dev", "new"));
+    }
+
+    /// An application with unsaved edits on the Config Map `shop/cfg`.
+    #[cfg(unix)]
+    fn editing_app(ctx: &egui::Context) -> KubecraftApp {
+        const KEY: &str = "nav-configmaps";
+        let mut app = offline_app(ctx, KEY);
+        app.namespace_filter = None;
+        app.resource_key = Some(KEY);
+        app.selected_resource = Some((Some("shop".to_owned()), "cfg".to_owned()));
+        let raw = serde_json::json!({
+            "metadata": {
+                "name": "cfg", "namespace": "shop", "uid": "uid-1", "resourceVersion": "7"
+            },
+            "data": {"key": "old"}
+        });
+        app.yaml.sync(
+            kubecraft_core::edit::EditTarget {
+                kind: KEY.into(),
+                namespace: Some("shop".to_owned()),
+                name: "cfg".to_owned(),
+            },
+            Live::Present(&raw),
+        );
+        app.yaml.buffer = app.yaml.buffer.replace("old", "mine");
+        assert!(app.yaml.busy());
+        app
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsaved_edits_hold_every_way_out() {
+        if !isolated("unsaved_edits_hold_every_way_out") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let other = || ActiveContext {
+            name: "other".to_owned(),
+            source: ContextSource::File(PathBuf::from("/nonexistent/other")),
+        };
+        type Exit<'a> = (&'a str, Box<dyn Fn(&mut KubecraftApp) + 'a>);
+        let exits: Vec<Exit<'_>> = vec![
+            (
+                "search or link",
+                Box::new(|app| app.open_object(link_to("nav-secrets", "dev", "x"), true)),
+            ),
+            (
+                "link on the same page",
+                Box::new(|app| app.open_link(link_to("nav-configmaps", "dev", "x"))),
+            ),
+            ("page", Box::new(|app| app.open_page(Page::Overview))),
+            ("back", Box::new(|app| app.go_back())),
+            ("forward", Box::new(|app| app.go_forward())),
+            ("context", Box::new(|app| app.open_context(&ctx, other()))),
+            ("reload", Box::new(|app| app.reload_contexts(&ctx))),
+        ];
+        for (name, exit) in &exits {
+            let mut app = editing_app(&ctx);
+            app.back_stack.push(Page::Overview);
+            app.forward_stack.push(Page::Overview);
+            let (request, page) = (app.resource_request, app.page);
+            exit(&mut app);
+            assert!(app.pending_leave.is_some(), "{name}");
+            assert!(app.yaml.buffer.contains("mine"), "{name}");
+            assert!(app.selected_resource.is_some(), "{name}");
+            assert!(app.page == page && app.namespace_filter.is_none(), "{name}");
+            assert_eq!(app.resource_request, request, "{name}");
+
+            app.finish_leave(&ctx, false);
+            assert!(app.pending_leave.is_none() && app.yaml.busy(), "{name}");
+
+            exit(&mut app);
+            app.finish_leave(&ctx, true);
+            assert!(app.pending_leave.is_none(), "{name}: asked twice");
+            assert!(!app.yaml.busy(), "{name}");
+            let edited = Some((Some("shop".to_owned()), "cfg".to_owned()));
+            assert!(app.selected_resource != edited, "{name}: did not leave");
+        }
+
+        // Opening the edited object is no way out.
+        let mut app = editing_app(&ctx);
+        app.open_object(link_to("nav-configmaps", "shop", "cfg"), true);
+        assert!(app.pending_leave.is_none() && app.yaml.busy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_survive_a_deletion_and_lists_without_the_object() {
+        if !isolated("edits_survive_a_deletion_and_lists_without_the_object") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = editing_app(&ctx);
+        let selected = app.selected_resource.clone();
+        // What a bulk deletion does in the end: the list is read again without the object.
+        app.start_resource_load(&ctx, "nav-configmaps");
+        assert_eq!(app.selected_resource, selected);
+        let empty = || ResourceList {
+            columns: Vec::new(),
+            namespaced: true,
+            has_age: true,
+            rows: Vec::new(),
+        };
+        let loaded = WorkerEvent::ResourcesLoaded {
+            context: app.selected.clone().expect("a context"),
+            title_key: "nav-configmaps",
+            request: app.resource_request,
+            list: Scoped {
+                value: empty(),
+                scope: ListScope::Cluster,
+                fell_back: false,
+            },
+        };
+        app.tx.send(loaded).expect("open");
+        let watched = WorkerEvent::ResourceWatched {
+            generation: app.watch_generation,
+            title_key: "nav-configmaps",
+            list: empty(),
+        };
+        app.tx.send(watched).expect("open");
+        app.drain_events(&ctx);
+        assert!(matches!(app.resource_load, ResourceLoad::Ready(_)));
+        assert_eq!(app.selected_resource, selected);
+        assert!(app.yaml.buffer.contains("mine"));
+
+        // The kind itself may go as well.
+        app.clear_resource_list();
+        assert_eq!(app.selected_resource, selected);
+        assert!(app.yaml.buffer.contains("mine"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_are_only_lost_when_the_window_really_closes() {
+        if !isolated("edits_are_only_lost_when_the_window_really_closes") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = editing_app(&ctx);
+        assert!(app.hold_unsaved(|| Leave::CloseWindow));
+        app.finish_leave(&ctx, true);
+        // The next close request passes on to the other questions, which may keep the window.
+        assert!(!app.hold_unsaved(|| Leave::CloseWindow));
+        assert!(app.yaml.buffer.contains("mine"));
+        assert!(
+            app.hold_unsaved(|| Leave::Back),
+            "only closing was agreed to"
+        );
+        app.finish_leave(&ctx, false);
+        app.close_cancelled();
+        assert!(app.hold_unsaved(|| Leave::CloseWindow));
+        app.finish_leave(&ctx, true);
+        app.yaml.buffer.push_str("# more\n");
+        assert!(app.hold_unsaved(|| Leave::CloseWindow), "newer edits");
     }
 
     fn row(name: &str, namespace: &str, phase: &str) -> PodRow {

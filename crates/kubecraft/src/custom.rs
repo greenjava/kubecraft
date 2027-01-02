@@ -486,70 +486,6 @@ fn kind_row(
     }
 }
 
-/// The YAML an editor was filled with, to notice that the kind is read in another version since.
-#[derive(Default)]
-pub struct LoadedYaml {
-    api_version: String,
-    text: String,
-}
-
-impl LoadedYaml {
-    /// Fills `buffer` with the YAML of an object.
-    pub fn load(raw: Option<&serde_json::Value>, buffer: &mut String) -> Self {
-        *buffer = raw.map(kubecraft_core::yaml_for_raw).unwrap_or_default();
-        Self {
-            api_version: raw.map(api_version).unwrap_or_default().to_owned(),
-            text: buffer.clone(),
-        }
-    }
-
-    /// Follows the version of the object as long as `buffer` has no edits. Otherwise returns
-    /// whether they were made for another version.
-    pub fn follow(&mut self, raw: &serde_json::Value, buffer: &mut String) -> bool {
-        if self.api_version == api_version(raw) {
-            return false;
-        }
-        let edited = *buffer != self.text;
-        if !edited {
-            *self = Self::load(Some(raw), buffer);
-        }
-        edited
-    }
-
-    /// Says that the edits were made for another version. Returns whether to drop them.
-    pub fn version_notice(&self, ui: &mut egui::Ui, p: &Palette, raw: &serde_json::Value) -> bool {
-        let args = [
-            ("edited", self.api_version.clone()),
-            ("current", api_version(raw).to_owned()),
-        ];
-        let reload = widgets::banner(
-            ui,
-            p,
-            Level::Warning,
-            &text_with_args("custom-version-title", &args),
-            &text_with_args("custom-version-body", &args),
-            |ui| {
-                ui.add_space(8.0);
-                ui.add(widgets::button(
-                    p,
-                    ButtonKind::Default,
-                    emoji::REFRESH,
-                    &t("custom-version-reload"),
-                ))
-                .clicked()
-            },
-        );
-        ui.add_space(8.0);
-        reload
-    }
-}
-
-fn api_version(raw: &serde_json::Value) -> &str {
-    raw.get("apiVersion")
-        .and_then(|version| version.as_str())
-        .unwrap_or_default()
-}
-
 fn padded_note(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
     Frame::new()
         .inner_margin(egui::Margin {
@@ -758,29 +694,6 @@ mod tests {
         custom.page_changed();
         custom.page_changed();
         assert!(draw(&mut custom, page));
-    }
-
-    #[test]
-    fn the_editor_follows_the_version_but_keeps_edits() {
-        let object = |version: &str, column: &str| {
-            json!({ "apiVersion": format!("a.test/{version}"), "kind": "Widget",
-                    "metadata": { "name": "web" }, "spec": { "a": column } })
-        };
-        let mut buffer = String::new();
-        let mut loaded = LoadedYaml::load(Some(&object("v1", "x")), &mut buffer);
-        // The object changes all the time; only its version matters.
-        assert!(!loaded.follow(&object("v1", "y"), &mut buffer));
-        assert!(buffer.contains("a.test/v1") && buffer.contains("a: x"));
-        assert!(!loaded.follow(&object("v2", "y"), &mut buffer));
-        assert!(buffer.contains("a.test/v2") && buffer.contains("a: y"));
-
-        buffer.push_str("# mine\n");
-        assert!(!loaded.follow(&object("v2", "z"), &mut buffer));
-        assert!(loaded.follow(&object("v3", "z"), &mut buffer));
-        assert!(buffer.contains("a.test/v2") && buffer.contains("# mine"));
-        loaded = LoadedYaml::load(Some(&object("v3", "z")), &mut buffer);
-        assert!(!loaded.follow(&object("v3", "z"), &mut buffer));
-        assert!(buffer.contains("a.test/v3") && !buffer.contains("# mine"));
     }
 
     #[test]

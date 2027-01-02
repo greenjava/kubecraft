@@ -15,11 +15,13 @@ mod nav;
 mod object_actions;
 mod pod_logs;
 mod releases;
+mod review;
 mod search;
 mod table;
 mod theme;
 mod updates;
 mod widgets;
+mod yaml_edit;
 mod yaml_syntax;
 
 use std::path::PathBuf;

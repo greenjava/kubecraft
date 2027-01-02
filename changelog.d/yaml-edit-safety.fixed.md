@@ -1,0 +1,1 @@
+YAML edits are no longer lost when the resource changes on the server, the list reloads or you navigate away: conflicts show what changed and let you reapply your edits or reload, and leaving with unsaved edits asks first.

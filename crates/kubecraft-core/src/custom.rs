@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use k8s_openapi::ClusterResourceScope;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Client;
-use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, PostParams, TypeMeta};
+use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, TypeMeta};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,7 +23,9 @@ use crate::details::{DetailLabel, DetailSnapshot};
 use crate::error::CoreError;
 use crate::pods::format_age_secs;
 use crate::printer::{self, PrinterColumn};
-use crate::resources::{ResourceList, ResourceRow, resource_def, text_at};
+use crate::resources::{
+    ResourceDef, ResourceList, ResourceRow, resource_def, row_from_object, text_at,
+};
 use crate::scope::{ListScope, ScopeRequest, Scoped, ScopedError, namespaced_api, with_fallback};
 use crate::watch::{WatchUpdate, connect, list_pages, watch_objects};
 
@@ -213,47 +215,6 @@ impl CustomKind {
             .await
             .map_err(CoreError::from_kube)?;
         Ok(self.row(object).raw)
-    }
-
-    /// Turns edited YAML into the object to send. It has to stay the same object.
-    fn edited_object(
-        &self,
-        namespace: Option<&str>,
-        name: &str,
-        yaml: &str,
-    ) -> Result<DynamicObject, CoreError> {
-        let object: DynamicObject = serde_yaml::from_str(yaml)
-            .map_err(|error| CoreError::Invalid(format!("invalid YAML: {error}")))?;
-        let api_version = self.api_version();
-        let types = object.types.as_ref();
-        let namespace = namespace.filter(|_| self.namespaced);
-        for (field, found, expected) in [
-            (
-                "apiVersion",
-                types.map(|types| types.api_version.as_str()),
-                Some(api_version.as_str()),
-            ),
-            (
-                "kind",
-                types.map(|types| types.kind.as_str()),
-                Some(self.kind.as_str()),
-            ),
-            ("metadata.name", object.metadata.name.as_deref(), Some(name)),
-            (
-                "metadata.namespace",
-                object.metadata.namespace.as_deref(),
-                namespace,
-            ),
-        ] {
-            if found != expected {
-                return Err(CoreError::Invalid(format!(
-                    "`{field}` must stay `{}`, found `{}`",
-                    expected.unwrap_or_default(),
-                    found.unwrap_or_default()
-                )));
-            }
-        }
-        Ok(object)
     }
 }
 
@@ -703,6 +664,56 @@ impl ResourceKind {
         }
     }
 
+    /// The page that lists the kind, which stays the same when its version changes.
+    pub fn page(&self) -> &'static str {
+        match self {
+            Self::BuiltIn(title_key) => title_key,
+            Self::Custom(kind) => kind.page,
+        }
+    }
+
+    /// The `apiVersion` and `kind` of the objects.
+    pub fn type_meta(&self) -> Result<TypeMeta, CoreError> {
+        Ok(match self {
+            Self::BuiltIn(title_key) => {
+                let def = built_in(title_key)?;
+                TypeMeta {
+                    api_version: def.api_version.to_owned(),
+                    kind: def.kind.to_owned(),
+                }
+            }
+            Self::Custom(kind) => TypeMeta {
+                api_version: kind.api_version(),
+                kind: kind.kind.clone(),
+            },
+        })
+    }
+
+    /// The handle of one object.
+    pub(crate) fn object_api(
+        &self,
+        client: Client,
+        namespace: Option<&str>,
+    ) -> Result<Api<DynamicObject>, CoreError> {
+        match self {
+            Self::BuiltIn(title_key) => {
+                crate::actions::dynamic_api(client, built_in(title_key)?, namespace)
+            }
+            Self::Custom(kind) => kind.object_api(client, namespace),
+        }
+    }
+
+    /// The table row of an object that the API server returned.
+    pub fn row(&self, object: &Value) -> Option<ResourceRow> {
+        let object = DynamicObject::deserialize(object).ok()?;
+        match self {
+            Self::BuiltIn(title_key) => {
+                resource_def(title_key).map(|def| row_from_object(&def, object))
+            }
+            Self::Custom(kind) => Some(kind.row(object)),
+        }
+    }
+
     /// The kind as `kubectl` and RBAC rules name it.
     pub fn rbac_resource(&self) -> String {
         match self {
@@ -828,36 +839,11 @@ impl ResourceKind {
                 .map_err(CoreError::from_kube),
         }
     }
+}
 
-    /// Replaces one object by its edited YAML.
-    pub async fn replace(
-        &self,
-        kubeconfig: Option<&Path>,
-        context: &str,
-        namespace: Option<&str>,
-        name: &str,
-        yaml: &str,
-    ) -> Result<(), CoreError> {
-        match (self, kubeconfig) {
-            (Self::BuiltIn(title_key), None) => {
-                crate::actions::replace_resource(context, title_key, namespace, name, yaml).await
-            }
-            (Self::BuiltIn(title_key), Some(path)) => {
-                crate::actions::replace_resource_from(
-                    path, context, title_key, namespace, name, yaml,
-                )
-                .await
-            }
-            (Self::Custom(kind), _) => {
-                let object = kind.edited_object(namespace, name, yaml)?;
-                kind.object_api(client(kubeconfig, context).await?, namespace)?
-                    .replace(name, &PostParams::default(), &object)
-                    .await
-                    .map(|_| ())
-                    .map_err(CoreError::from_kube)
-            }
-        }
-    }
+fn built_in(title_key: &'static str) -> Result<ResourceDef, CoreError> {
+    resource_def(title_key)
+        .ok_or_else(|| CoreError::Invalid(format!("resource `{title_key}` is not supported")))
 }
 
 /// Connects to `context` of `kubeconfig`, or of the default one.
@@ -1028,52 +1014,6 @@ mod tests {
         assert_eq!(row.cells[1].text, "stored");
         assert_eq!(row.raw["apiVersion"], "a.test/v1");
         assert_eq!(row.raw["kind"], "Certificate");
-    }
-
-    #[test]
-    fn edited_yaml_has_to_stay_the_same_object() {
-        let kind = certificates();
-        let yaml = "apiVersion: cert-manager.io/v1\nkind: Certificate\n\
-                    metadata:\n  name: web\n  namespace: shop\nspec:\n  a: 1\n";
-        let object = kind
-            .edited_object(Some("shop"), "web", yaml)
-            .expect("unchanged identity");
-        assert_eq!(object.data["spec"]["a"], 1);
-        for (from, to) in [
-            ("cert-manager.io/v1", "cert-manager.io/v2"),
-            ("kind: Certificate", "kind: Issuer"),
-            ("name: web", "name: other"),
-            ("namespace: shop", "namespace: other"),
-            ("kind: Certificate\n", ""),
-            ("spec:", "spec: ["),
-        ] {
-            let edited = yaml.replacen(from, to, 1);
-            assert!(
-                matches!(
-                    kind.edited_object(Some("shop"), "web", &edited),
-                    Err(CoreError::Invalid(_))
-                ),
-                "{to}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_removed_namespace_is_refused_with_the_one_to_keep() {
-        let yaml = "apiVersion: cert-manager.io/v1\nkind: Certificate\n\
-                    metadata:\n  name: web\n";
-        let error = certificates()
-            .edited_object(Some("shop"), "web", yaml)
-            .expect_err("no namespace");
-        assert_eq!(
-            error.to_string(),
-            "`metadata.namespace` must stay `shop`, found ``"
-        );
-        let cluster_wide = CustomKind {
-            namespaced: false,
-            ..certificates()
-        };
-        assert!(cluster_wide.edited_object(None, "web", yaml).is_ok());
     }
 
     #[test]

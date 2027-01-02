@@ -25,6 +25,7 @@ semver = "1"
 ring = "0.17"
 minisign-verify = "0.3"
 tempfile = "3"
+similar = { version = "3", default-features = false, features = ["std", "text"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
