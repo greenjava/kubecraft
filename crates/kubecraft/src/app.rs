@@ -1,6 +1,7 @@
 //! Kubecraft's main window, reproducing the Freelens workspace layout: top navigation
 //! bar, cluster sidebar, resource pages, details drawer, bottom dock and status bar.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -15,12 +16,12 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb};
 
-use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, Pos2, Rect, ResizeDirection,
     RichText, Sense, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
+use kubecraft_core::helm::release::ReleaseTarget;
 use kubecraft_core::mcp::{
     BlockedClientsChange, ContextPolicy, McpMode, McpPolicy, McpProfile, now_unix,
 };
@@ -35,24 +36,34 @@ use kubecraft_core::preferences::{Preferences, ThemeMode};
 use kubecraft_core::prometheus::{
     HistoryMetric, HistoryTarget, PrometheusEndpoint, PrometheusSetting, SeriesKind,
 };
+use kubecraft_core::sort::{SortColumn, SortValue};
 use kubecraft_core::terminal::{TerminalEvent, TerminalInput, TerminalRequest};
+use kubecraft_core::watch::WatchUpdate;
 use kubecraft_core::{
-    ContextInfo, DetailSection, DetailSnapshot, KubeconfigStore, MetricSample, MetricsSnapshot,
-    NodeMetricSample, PodPort, PodRow, ResourceLink, ResourceList, ResourceRow, Tone, resource_def,
+    ContextInfo, DetailLabel, DetailSection, DetailSnapshot, KubeconfigStore, ListScope,
+    MetricSample, MetricsSnapshot, NodeMetricSample, PodPort, PodRow, ResourceCell, ResourceKind,
+    ResourceLink, ResourceList, ResourceRow, ScopeRequest, Scoped, ScopedError, Tone, resource_def,
 };
 use kubecraft_ext::{ExtensionHost, HostAccess, HostRequest, RenderOutput, UiNode};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
-use crate::ansi::ansi_log_job;
+use crate::bulk::{self, Bulk};
 use crate::charts::{
     ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
     donut_chart, legend_row, time_series_chart,
 };
 use crate::create::{self, Creator};
+use crate::custom::{self, CustomResources, PageState};
 use crate::details;
+use crate::drain::CloseChoice;
 use crate::history::{self, Histories, HistoryChart, HistoryKey, SeriesPoints, TimeRange};
+use crate::namespaces::{self, ListStatus, Namespaces};
 use crate::nav::{NavSection, Page, section_for_page, sections};
 use crate::object_actions::{Cluster, ObjectActions};
+use crate::pod_logs::{self, LogTarget, PodLogs};
+use crate::releases::{self, Releases};
+use crate::search::{self, GlobalSearch};
+use crate::table::{self, Column, Row, Table, Tables};
 use crate::theme::{self, Palette, radius, text};
 use crate::updates::{self, OpenSessions, RestartSlot, UpdateAction, Updates};
 use crate::widgets::{self, ButtonKind, Level, emoji, icon_button};
@@ -865,13 +876,19 @@ impl McpPendingSave {
 
 enum WorkerEvent {
     Loaded {
-        context: ActiveContext,
-        pods: Vec<PodRow>,
+        request: u64,
+        pods: Scoped<Vec<PodRow>>,
     },
     Failed {
-        context: ActiveContext,
+        request: u64,
         message: String,
         api_error: bool,
+        scope: ListScope,
+        fell_back: bool,
+    },
+    NamespacesListed {
+        request: u64,
+        namespaces: Result<Vec<String>, kubecraft_core::CoreError>,
     },
     YamlAnswer {
         request: u64,
@@ -881,21 +898,15 @@ enum WorkerEvent {
         context: ActiveContext,
         title_key: &'static str,
         request: u64,
-        list: ResourceList,
+        list: Scoped<ResourceList>,
     },
     ResourcesFailed {
         context: ActiveContext,
         title_key: &'static str,
         request: u64,
         message: String,
-    },
-    LogsLoaded {
-        key: PodKey,
-        text: String,
-    },
-    LogsFailed {
-        key: PodKey,
-        message: String,
+        scope: ListScope,
+        fell_back: bool,
     },
     ActionFinished {
         refresh: ActionRefresh,
@@ -937,8 +948,13 @@ enum WorkerEvent {
         error: Option<String>,
     },
     PodsWatched {
-        context: ActiveContext,
+        generation: u64,
         pods: Vec<PodRow>,
+    },
+    WatchHealth {
+        generation: u64,
+        /// Why live updates stopped; `None` once they work again.
+        error: Option<String>,
     },
     McpPolicySaved {
         generation: u64,
@@ -975,7 +991,7 @@ enum WorkerEvent {
         host: ExtensionHost,
     },
     ResourceWatched {
-        context: ActiveContext,
+        generation: u64,
         title_key: &'static str,
         list: ResourceList,
     },
@@ -1169,7 +1185,7 @@ fn complete_pod_limit_sum<'a>(
     pods: impl IntoIterator<Item = &'a kubecraft_core::PodResources>,
     pick: fn(&kubecraft_core::PodResources) -> Option<f64>,
 ) -> Option<f64> {
-    if !snapshot.pod_resources_available() {
+    if !snapshot.covers_all_pods() {
         return None;
     }
     let mut total = PodLimitSum::Unset;
@@ -1241,7 +1257,7 @@ struct ClusterTotals {
 fn cluster_totals(snapshot: &MetricsSnapshot, fallback_pods: Option<usize>) -> ClusterTotals {
     let usage = cluster_usage(snapshot);
     let sum_pods = |pick: fn(&kubecraft_core::PodResources) -> f64| -> Option<f64> {
-        snapshot.pod_resources_available().then_some(
+        snapshot.covers_all_pods().then_some(
             snapshot
                 .pod_resources
                 .iter()
@@ -1250,7 +1266,7 @@ fn cluster_totals(snapshot: &MetricsSnapshot, fallback_pods: Option<usize>) -> C
                 .sum(),
         )
     };
-    let pods_usage = if snapshot.pod_resources_available() {
+    let pods_usage = if snapshot.covers_all_pods() {
         Some(
             snapshot
                 .pod_resources
@@ -1637,6 +1653,13 @@ enum ResourceLoad {
 
 type ResourceKey = (Option<String>, String);
 
+/// Text and work that closing the window would lose.
+#[derive(PartialEq)]
+struct Unsaved {
+    edits: String,
+    creation: Option<(String, bool)>,
+}
+
 /// A move away from the YAML editor, kept while the user decides about unsaved edits.
 #[derive(Clone, Debug)]
 enum Leave {
@@ -1645,7 +1668,8 @@ enum Leave {
     Forward,
     Select(ResourceKey),
     CloseDetails,
-    Link(ResourceLink),
+    /// With whether its kind cannot be listed in all namespaces.
+    Object(ResourceLink, bool),
     Context(ActiveContext),
     ReloadContexts,
     CloseWindow,
@@ -1721,13 +1745,6 @@ impl DrawerState {
             .as_ref()
             .map_or(&[], |(_, sections)| sections.as_slice())
     }
-}
-
-enum TextLoad {
-    Idle,
-    Loading,
-    Ready(String),
-    Failed(String),
 }
 
 #[derive(Clone)]
@@ -1913,20 +1930,27 @@ fn action_target(title_key: &'static str, row: &ResourceRow) -> Option<ObjectRef
 }
 
 /// Replaces the row of the same object, unless the watch already brought this generation:
-/// that row has the change too, and its status may be newer.
+/// that row has the change too, and its status may be newer. Nodes have no generation; their
+/// resource version, which only grows, tells which row is newer.
 fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
     let identity = |row: &ResourceRow| {
         let metadata = row.raw.get("metadata");
         let field = |key: &str| metadata.and_then(|metadata| metadata.get(key)).cloned();
+        let version = field("resourceVersion")
+            .and_then(|version| version.as_str()?.parse::<u64>().ok())
+            .filter(|_| field("generation").is_none());
         (
             field("uid"),
             field("generation").and_then(|value| value.as_i64()),
+            version,
         )
     };
-    let (uid, generation) = identity(&row);
+    let (uid, generation, version) = identity(&row);
     if let Some(old) = rows.iter_mut().find(|old| {
-        let (old_uid, old_generation) = identity(old);
-        old_uid == uid && old_generation < generation
+        let (old_uid, old_generation, old_version) = identity(old);
+        let newer = old_generation < generation
+            || matches!((old_version, version), (Some(old), Some(new)) if old < new);
+        old_uid == uid && newer
     }) {
         *old = row;
     }
@@ -2048,7 +2072,11 @@ pub struct KubecraftApp {
     expanded: HashSet<String>,
     sidebar_filter: String,
     pod_filter: String,
+    /// The namespace picked by the user; namespaced lists, watches and metrics only cover it.
     namespace_filter: Option<String>,
+    namespaces: Namespaces,
+    /// Identifies the pod load whose result is still wanted.
+    load_request: u64,
     selected_pod: Option<PodKey>,
     dark: bool,
     theme_override: Option<ThemeMode>,
@@ -2087,10 +2115,7 @@ pub struct KubecraftApp {
     pending_selection: Option<ResourceKey>,
     drawer: DrawerState,
     favorites: Vec<String>,
-    logs_key: Option<PodKey>,
-    logs_load: TextLoad,
-    logs_layout: Option<LayoutJob>,
-    logs_layout_theme: bool,
+    logs: PodLogs,
     delete_target: Option<DeleteTarget>,
     scale_target: Option<ScaleTarget>,
     scale_value: i32,
@@ -2112,14 +2137,20 @@ pub struct KubecraftApp {
     create: Creator,
     /// Navigation waiting for the user to drop unsaved YAML edits.
     pending_leave: Option<Leave>,
+    /// What the user agreed to lose by closing the window. Closing may still be held up by
+    /// other questions, so it is kept until then.
+    close_discards: Option<Unsaved>,
     terminals: HashMap<u64, TerminalSession>,
     terminal_output: Arc<Mutex<TerminalOutputQueue>>,
     watch_stop: Option<tokio::sync::watch::Sender<bool>>,
-    watch_target: Option<(ActiveContext, WatchTarget)>,
+    watch_target: Option<(ActiveContext, WatchTarget, ListScope)>,
+    /// Identifies the running watch, so updates of a stopped one are ignored.
+    watch_generation: u64,
     connection_reachable: bool,
     metrics: MetricsState,
     metrics_refresh_error: Option<String>,
     metrics_generation: u64,
+    metrics_scope: ListScope,
     metrics_request: u64,
     metrics_in_flight: bool,
     metrics_view_cache: Option<MetricsViewCache>,
@@ -2192,6 +2223,11 @@ pub struct KubecraftApp {
     last_config_check: Instant,
     config_fingerprint: ConfigFingerprint,
     updates: Updates,
+    releases: Releases,
+    tables: Tables,
+    bulk: Bulk,
+    custom: CustomResources,
+    search: GlobalSearch,
     restart: RestartSlot,
 }
 
@@ -2785,6 +2821,8 @@ impl KubecraftApp {
             sidebar_filter: String::new(),
             pod_filter: String::new(),
             namespace_filter: None,
+            namespaces: Namespaces::default(),
+            load_request: 0,
             selected_pod: None,
             dark: initial_dark,
             theme_override: options.theme_override,
@@ -2820,10 +2858,7 @@ impl KubecraftApp {
             pending_selection: None,
             drawer: DrawerState::default(),
             favorites: kubecraft_core::favorites::load_favorites(),
-            logs_key: None,
-            logs_load: TextLoad::Idle,
-            logs_layout: None,
-            logs_layout_theme: false,
+            logs: PodLogs::default(),
             delete_target: None,
             scale_target: None,
             scale_value: 1,
@@ -2844,14 +2879,17 @@ impl KubecraftApp {
             yaml: YamlEditor::default(),
             create: Creator::default(),
             pending_leave: None,
+            close_discards: None,
             terminals: HashMap::new(),
             terminal_output: Arc::new(Mutex::new(TerminalOutputQueue::default())),
             watch_stop: None,
+            watch_generation: 0,
             watch_target: None,
             connection_reachable: false,
             metrics: MetricsState::Idle,
             metrics_refresh_error: None,
             metrics_generation: 0,
+            metrics_scope: ListScope::Cluster,
             metrics_request: 0,
             metrics_in_flight: false,
             metrics_view_cache: None,
@@ -2921,6 +2959,11 @@ impl KubecraftApp {
             last_config_check: Instant::now(),
             config_fingerprint: Vec::new(),
             updates: Updates::default(),
+            releases: Releases::default(),
+            tables: Tables::default(),
+            bulk: Bulk::default(),
+            custom: CustomResources::default(),
+            search: GlobalSearch::default(),
             restart: options.restart,
         };
         if let Some(error) = app.port_forward_store_error.clone() {
@@ -2940,6 +2983,7 @@ impl KubecraftApp {
             _ => Page::Welcome,
         };
         if app.selected.is_some() {
+            app.open_namespaces();
             app.start_load(&cc.egui_ctx);
             app.start_context_port_forwards(&cc.egui_ctx);
         }
@@ -3055,7 +3099,7 @@ impl KubecraftApp {
             true
         } else {
             self.settings_open = true;
-            updates::set_restart(&self.restart, None);
+            self.close_cancelled();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             false
         }
@@ -3072,6 +3116,8 @@ impl KubecraftApp {
             if !kubecraft_l10n::set_language(effective_language) {
                 let _ = kubecraft_l10n::set_language("en");
             }
+            // Filters and sorts can read translated cells.
+            self.tables.list_changed();
         }
         if previous.theme != self.preferences.theme {
             let effective_theme = self.theme_override.unwrap_or(self.preferences.theme);
@@ -3254,6 +3300,7 @@ impl KubecraftApp {
             self.invalidate_extension_run();
             self.stop_watch();
             self.close_all_terminals();
+            self.close_logs();
             self.stop_all_port_forward_tasks();
             self.reset_port_forward_context_state();
             self.reset_metrics();
@@ -3269,7 +3316,9 @@ impl KubecraftApp {
             self.cancel_resource_load();
             self.resource_key = None;
             self.resource_load = ResourceLoad::Idle;
-            self.namespace_filter = None;
+            self.custom.reset();
+            self.search.reset();
+            self.open_namespaces();
             if self.selected.is_some() {
                 self.start_load(ctx);
                 self.start_context_port_forwards(ctx);
@@ -3314,7 +3363,7 @@ impl KubecraftApp {
             self.runtime_warning = Some(warning);
         }
         // Reloading can close the edited context, so it waits for unsaved edits.
-        if !self.yaml.dirty()
+        if !self.yaml.busy()
             && !self.create.is_open()
             && self.watch_fingerprint() != self.config_fingerprint
         {
@@ -3683,6 +3732,7 @@ impl KubecraftApp {
         self.invalidate_extension_run();
         self.stop_watch();
         self.close_all_terminals();
+        self.close_logs();
         self.stop_all_port_forward_tasks();
         self.reset_port_forward_context_state();
         self.reset_metrics();
@@ -3698,7 +3748,9 @@ impl KubecraftApp {
         self.cancel_resource_load();
         self.resource_key = None;
         self.resource_load = ResourceLoad::Idle;
-        self.namespace_filter = None;
+        self.custom.reset();
+        self.search.reset();
+        self.open_namespaces();
         self.pod_filter.clear();
         self.page = Page::Overview;
         self.start_load(ctx);
@@ -3714,32 +3766,124 @@ impl KubecraftApp {
         };
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let scope_request = self
+            .pods_scope_request()
+            .unwrap_or_else(|| self.scope_request(true));
+        self.namespaces.pods = ListStatus::started(scope_request.clone());
+        self.load_request = self.load_request.wrapping_add(1);
+        let request = self.load_request;
         self.connection = LoadState::Loading;
         self.connection_reachable = false;
         runtime.spawn(async move {
-            let result = match &active.source {
-                ContextSource::Default => kubecraft_core::fetch_pods(&active.name).await,
-                ContextSource::File(path) => {
-                    kubecraft_core::fetch_pods_from(path, &active.name).await
-                }
-            };
+            let kubeconfig = context_source_path(&active.source);
+            let result =
+                kubecraft_core::fetch_pods(kubeconfig.as_deref(), &active.name, &scope_request)
+                    .await;
             let event = match result {
-                Ok(pods) => WorkerEvent::Loaded {
-                    context: active,
-                    pods,
+                Ok(pods) => WorkerEvent::Loaded { request, pods },
+                Err(failure) => WorkerEvent::Failed {
+                    request,
+                    message: namespaces::load_error_text(&failure, "nav-pods"),
+                    api_error: matches!(
+                        failure.error,
+                        kubecraft_core::CoreError::Api(_) | kubecraft_core::CoreError::Forbidden(_)
+                    ),
+                    scope: failure.scope,
+                    fell_back: failure.fell_back,
                 },
-                Err(error) => {
-                    let api_error = matches!(error, kubecraft_core::CoreError::Api(_));
-                    WorkerEvent::Failed {
-                        context: active,
-                        message: error.to_string(),
-                        api_error,
-                    }
-                }
             };
             let _ = tx.send(event);
             repaint.request_repaint();
         });
+    }
+
+    /// Forgets the namespaces of the previous context.
+    fn open_namespaces(&mut self) {
+        self.namespace_filter = None;
+        // A load of the previous context may still answer.
+        self.load_request = self.load_request.wrapping_add(1);
+        match &self.selected {
+            Some(active) => self
+                .namespaces
+                .open_context(&active.name, context_source_path(&active.source).as_deref()),
+            None => self.namespaces = Namespaces::default(),
+        }
+    }
+
+    /// What a list has to cover. Cluster-wide pages prefer the picked namespace to that of the
+    /// kubeconfig when they cannot show everything.
+    fn scope_request(&self, cluster_wide: bool) -> ScopeRequest {
+        let context_namespace = self
+            .selected_context()
+            .and_then(|context| context.namespace.as_deref());
+        if cluster_wide {
+            ScopeRequest::new(None, self.namespace_filter.as_deref().or(context_namespace))
+        } else {
+            ScopeRequest::new(self.namespace_filter.clone(), context_namespace)
+        }
+    }
+
+    /// The pods the current page needs; `None` when it does not use them.
+    fn pods_scope_request(&self) -> Option<ScopeRequest> {
+        pods_page_is_cluster_wide(self.page).map(|cluster_wide| self.scope_request(cluster_wide))
+    }
+
+    /// Loads the pods again when the page or the picked namespace needs others.
+    fn ensure_pods_scope(&mut self, ctx: &egui::Context) {
+        if self
+            .pods_scope_request()
+            .is_some_and(|wanted| self.namespaces.pods.is_stale(&wanted))
+        {
+            self.start_load(ctx);
+        }
+    }
+
+    /// Lists the namespaces of the context once it answered.
+    fn ensure_namespaces(&mut self, ctx: &egui::Context) {
+        if !self.connection_reachable {
+            return;
+        }
+        let (Some(active), Some(runtime)) = (self.selected.clone(), self.runtime.as_ref()) else {
+            return;
+        };
+        let Some(request) = self.namespaces.begin_list(Instant::now()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        runtime.spawn(async move {
+            let kubeconfig = context_source_path(&active.source);
+            let result = kubecraft_core::fetch_scoped_resources(
+                kubeconfig.as_deref(),
+                &active.name,
+                "nav-namespaces",
+                &ScopeRequest::new(None, None),
+            )
+            .await;
+            let namespaces = result
+                .map(|list| list.value.rows.into_iter().map(|row| row.name).collect())
+                .map_err(|failure| failure.error);
+            let _ = tx.send(WorkerEvent::NamespacesListed {
+                request,
+                namespaces,
+            });
+            repaint.request_repaint();
+        });
+    }
+
+    /// Reads the metrics again when they have to cover other pods.
+    fn set_metrics_scope(&mut self, scope: &ListScope) {
+        if self.metrics_scope == *scope {
+            return;
+        }
+        self.metrics_scope = scope.clone();
+        self.metrics = MetricsState::Idle;
+        self.metrics_view_cache = None;
+        self.metrics_refresh_error = None;
+        // Drops the answer of a request for the previous scope.
+        self.metrics_request = self.metrics_request.wrapping_add(1);
+        self.metrics_in_flight = false;
+        self.last_metrics_refresh = Instant::now() - Duration::from_secs(10);
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -3760,25 +3904,53 @@ impl KubecraftApp {
             }
             drained += 1;
             match event {
-                WorkerEvent::Loaded { context, pods } => {
-                    if self.selected.as_ref() == Some(&context) {
+                WorkerEvent::Loaded { request, pods } => {
+                    if self.load_request == request {
                         self.connection_reachable = true;
-                        self.apply_pods(pods);
+                        self.set_metrics_scope(&pods.scope);
+                        self.namespaces.pods.finished(pods.scope, pods.fell_back);
+                        self.apply_pods(pods.value);
                     }
                 }
+                WorkerEvent::NamespacesListed {
+                    request,
+                    namespaces,
+                } => self
+                    .namespaces
+                    .finish_list(request, namespaces, Instant::now()),
                 WorkerEvent::Failed {
-                    context,
+                    request,
                     message,
                     api_error,
+                    scope,
+                    fell_back,
                 } => {
-                    if self.selected.as_ref() == Some(&context) {
+                    if self.load_request == request {
+                        self.set_metrics_scope(&scope);
+                        self.namespaces.pods.finished(scope, fell_back);
                         self.connection_reachable = api_error;
                         self.connection = LoadState::Failed(message);
                         self.selected_pod = None;
                     }
                 }
                 WorkerEvent::YamlAnswer { request, answer } => {
-                    self.yaml.answer(request, answer);
+                    let stored = match &answer {
+                        yaml_edit::Answer::Saved(kubecraft_core::edit::ReplaceOutcome::Saved(
+                            object,
+                        )) => Some(object.clone()),
+                        _ => None,
+                    };
+                    // The watch brings the change as well, unless RBAC denies watching.
+                    if self.yaml.answer(request, answer)
+                        && let Page::Resource(title_key) = self.page
+                        && self.resource_key == Some(title_key)
+                        && let Some(row) =
+                            stored.and_then(|object| self.custom.kind(title_key)?.row(&object))
+                        && let ResourceLoad::Ready(list) = &mut self.resource_load
+                    {
+                        replace_row(&mut list.rows, row);
+                        self.tables.list_changed();
+                    }
                 }
                 WorkerEvent::ResourcesLoaded {
                     context,
@@ -3791,11 +3963,15 @@ impl KubecraftApp {
                         && self.resource_key == Some(title_key)
                     {
                         self.resource_load_cancel = None;
+                        self.namespaces
+                            .resources
+                            .finished(list.scope, list.fell_back);
+                        let list = list.value;
                         if let Some(pending) = self.pending_selection.take() {
                             self.selected_resource = Some(pending);
                         }
                         // Unsaved YAML edits outlive the object they were made on.
-                        if !self.yaml.dirty()
+                        if !self.yaml.busy()
                             && let Some((namespace, name)) = &self.selected_resource
                             && !list
                                 .rows
@@ -3805,6 +3981,7 @@ impl KubecraftApp {
                             self.selected_resource = None;
                         }
                         self.resource_load = ResourceLoad::Ready(list);
+                        self.tables.list_changed();
                     }
                 }
                 WorkerEvent::ResourcesFailed {
@@ -3812,28 +3989,19 @@ impl KubecraftApp {
                     title_key,
                     request,
                     message,
+                    scope,
+                    fell_back,
                 } => {
                     if self.resource_request == request
                         && self.selected.as_ref() == Some(&context)
                         && self.resource_key == Some(title_key)
                     {
                         self.resource_load_cancel = None;
+                        self.namespaces.resources.finished(scope, fell_back);
                         self.resource_load = ResourceLoad::Failed(message);
-                        if !self.yaml.dirty() {
+                        if !self.yaml.busy() {
                             self.selected_resource = None;
                         }
-                    }
-                }
-                WorkerEvent::LogsLoaded { key, text } => {
-                    if self.logs_key.as_ref() == Some(&key) {
-                        self.logs_load = TextLoad::Ready(text);
-                        self.logs_layout = None;
-                    }
-                }
-                WorkerEvent::LogsFailed { key, message } => {
-                    if self.logs_key.as_ref() == Some(&key) {
-                        self.logs_load = TextLoad::Failed(message);
-                        self.logs_layout = None;
                     }
                 }
                 WorkerEvent::ActionFinished { refresh, result } => match result {
@@ -3961,24 +4129,29 @@ impl KubecraftApp {
                         had_focus,
                     );
                 }
-                WorkerEvent::PodsWatched { context, pods } => {
-                    if self.selected.as_ref() == Some(&context)
+                WorkerEvent::PodsWatched { generation, pods } => {
+                    if self.watch_generation == generation
                         && matches!(self.page, Page::Overview | Page::Resource("nav-pods"))
                     {
                         self.apply_pods(pods);
                     }
                 }
+                WorkerEvent::WatchHealth { generation, error } => {
+                    if self.watch_generation == generation {
+                        self.namespaces.watch_error = error;
+                    }
+                }
                 WorkerEvent::ResourceWatched {
-                    context,
+                    generation,
                     title_key,
                     list,
                 } => {
-                    if self.selected.as_ref() == Some(&context)
+                    if self.watch_generation == generation
                         && self.resource_key == Some(title_key)
                         && self.page == Page::Resource(title_key)
                     {
                         // Unsaved YAML edits outlive the object they were made on.
-                        if !self.yaml.dirty()
+                        if !self.yaml.busy()
                             && let Some((namespace, name)) = &self.selected_resource
                             && !list
                                 .rows
@@ -3988,6 +4161,7 @@ impl KubecraftApp {
                             self.selected_resource = None;
                         }
                         self.resource_load = ResourceLoad::Ready(list);
+                        self.tables.list_changed();
                     }
                 }
                 WorkerEvent::DetailsLoaded { request, result } => {
@@ -4438,12 +4612,8 @@ impl KubecraftApp {
         {
             self.selected_pod = None;
         }
-        if let Some(namespace) = &self.namespace_filter
-            && !pods.iter().any(|pod| &pod.namespace == namespace)
-        {
-            self.namespace_filter = None;
-        }
         self.connection = LoadState::Ready(pods);
+        self.tables.list_changed();
     }
 
     fn stop_watch(&mut self) {
@@ -4451,6 +4621,8 @@ impl KubecraftApp {
             let _ = stop.send(true);
         }
         self.watch_target = None;
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.namespaces.watch_error = None;
     }
 
     fn close_terminal_session(&mut self, id: u64) {
@@ -5010,26 +5182,35 @@ impl KubecraftApp {
     }
 
     fn ensure_watch(&mut self, ctx: &egui::Context) {
-        let desired: Option<(ActiveContext, WatchTarget)> = match (&self.selected, self.page) {
-            (Some(active), Page::Overview | Page::Resource("nav-pods"))
-                if matches!(self.connection, LoadState::Ready(_)) =>
-            {
-                Some((active.clone(), WatchTarget::Pods))
-            }
-            (Some(active), Page::Resource(key))
-                if key != "nav-pods"
-                    && kubecraft_core::resource_supported(key)
-                    && matches!(self.resource_load, ResourceLoad::Ready(_)) =>
-            {
-                Some((active.clone(), WatchTarget::Resource(key)))
-            }
-            _ => None,
-        };
+        let desired: Option<(ActiveContext, WatchTarget, ListScope)> =
+            match (&self.selected, self.page) {
+                (Some(active), Page::Overview | Page::Resource("nav-pods"))
+                    if matches!(self.connection, LoadState::Ready(_)) =>
+                {
+                    Some((
+                        active.clone(),
+                        WatchTarget::Pods,
+                        self.namespaces.pods.scope().clone(),
+                    ))
+                }
+                (Some(active), Page::Resource(key))
+                    if key != "nav-pods"
+                        && page_has_objects(key)
+                        && matches!(self.resource_load, ResourceLoad::Ready(_)) =>
+                {
+                    Some((
+                        active.clone(),
+                        WatchTarget::Resource(key),
+                        self.namespaces.resources.scope().clone(),
+                    ))
+                }
+                _ => None,
+            };
         if self.watch_target == desired {
             return;
         }
         self.stop_watch();
-        let Some((active, target)) = desired else {
+        let Some((active, target, scope)) = desired else {
             return;
         };
         let Some(runtime) = self.runtime.as_ref() else {
@@ -5043,18 +5224,24 @@ impl KubecraftApp {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let generation = self.watch_generation;
+        let watched = scope.clone();
         match target {
             WatchTarget::Pods => {
-                let context = active.clone();
                 runtime.spawn(async move {
                     kubecraft_core::watch::watch_pods(
                         kubeconfig,
                         context_name,
+                        watched.clone(),
                         stop_rx,
-                        move |pods| {
-                            let _ = tx.send(WorkerEvent::PodsWatched {
-                                context: context.clone(),
-                                pods,
+                        move |update| {
+                            let _ = tx.send(match update {
+                                WatchUpdate::Snapshot(pods) => {
+                                    WorkerEvent::PodsWatched { generation, pods }
+                                }
+                                other => {
+                                    watch_health_event(generation, other, "nav-pods", &watched)
+                                }
                             });
                             repaint.request_repaint();
                         },
@@ -5063,18 +5250,29 @@ impl KubecraftApp {
                 });
             }
             WatchTarget::Resource(title_key) => {
-                let context = active.clone();
+                let Some(kind) = self.custom.kind(title_key) else {
+                    return;
+                };
                 runtime.spawn(async move {
-                    kubecraft_core::watch::watch_resource(
-                        title_key,
+                    let watched_kind = kind.clone();
+                    kind.watch(
                         kubeconfig,
                         context_name,
+                        watched.clone(),
                         stop_rx,
-                        move |list| {
-                            let _ = tx.send(WorkerEvent::ResourceWatched {
-                                context: context.clone(),
-                                title_key,
-                                list,
+                        move |update| {
+                            let _ = tx.send(match update {
+                                WatchUpdate::Snapshot(list) => WorkerEvent::ResourceWatched {
+                                    generation,
+                                    title_key,
+                                    list,
+                                },
+                                other => watch_health_event(
+                                    generation,
+                                    other,
+                                    watched_kind.clone(),
+                                    &watched,
+                                ),
                             });
                             repaint.request_repaint();
                         },
@@ -5084,7 +5282,7 @@ impl KubecraftApp {
             }
         }
         self.watch_stop = Some(stop_tx);
-        self.watch_target = Some((active, target));
+        self.watch_target = Some((active, target, scope));
     }
 
     fn reset_metrics(&mut self) {
@@ -5108,7 +5306,7 @@ impl KubecraftApp {
 
     fn record_metrics_snapshot(&mut self, now: f64, snapshot: &MetricsSnapshot) {
         let cluster_usage = cluster_usage(snapshot);
-        let cluster_pods = snapshot.pod_resources_available().then_some(
+        let cluster_pods = snapshot.covers_all_pods().then_some(
             snapshot
                 .pod_resources
                 .iter()
@@ -5137,7 +5335,7 @@ impl KubecraftApp {
         });
 
         let mut node_pod_summaries: HashMap<String, NodePodSummary> = HashMap::new();
-        if snapshot.pod_resources_available() {
+        if snapshot.covers_all_pods() {
             for pod in snapshot.pod_resources.iter().filter(|pod| pod.is_active()) {
                 if let Some(node) = &pod.node {
                     node_pod_summaries
@@ -5185,7 +5383,7 @@ impl KubecraftApp {
                 continue;
             }
             let usage = node_usage_by_name.get(name.as_str()).copied();
-            let pods = snapshot.pod_resources_available().then(|| {
+            let pods = snapshot.covers_all_pods().then(|| {
                 node_pod_summaries
                     .get(&name)
                     .map_or(0.0, |summary| summary.pods)
@@ -5247,6 +5445,30 @@ impl KubecraftApp {
         }
     }
 
+    /// The selected Helm release and the `name-version` of its chart.
+    fn release_target(&self) -> Option<(ReleaseTarget, String)> {
+        if self.page != Page::Resource("nav-releases") {
+            return None;
+        }
+        let (namespace, name) = self.selected_resource.clone()?;
+        let context = self.selected.as_ref()?;
+        let ResourceLoad::Ready(list) = &self.resource_load else {
+            return None;
+        };
+        let row = list
+            .rows
+            .iter()
+            .find(|row| row.namespace == namespace && row.name == name)?;
+        let chart = row.raw.get("chart").and_then(|chart| chart.as_str());
+        let target = ReleaseTarget {
+            kubeconfig: context_source_path(&context.source),
+            context: context.name.clone(),
+            namespace: namespace?,
+            name,
+        };
+        Some((target, chart.unwrap_or_default().to_owned()))
+    }
+
     /// The object the details drawer shows, if it is open on one.
     fn drawer_target(&self) -> Option<DrawerKey> {
         let Page::Resource(title_key) = self.page else {
@@ -5255,7 +5477,7 @@ impl KubecraftApp {
         let object = if title_key == "nav-pods" {
             let (namespace, name) = self.selected_pod.clone()?;
             (Some(namespace), name)
-        } else if kubecraft_core::resource_supported(title_key) {
+        } else if page_has_objects(title_key) {
             self.selected_resource.clone()?
         } else {
             return None;
@@ -5299,7 +5521,8 @@ impl KubecraftApp {
                 .map(|row| row.raw.clone()),
             _ => None,
         };
-        let Some(runtime) = self.runtime.as_ref() else {
+        let (Some(runtime), Some(kind)) = (self.runtime.as_ref(), self.custom.kind(title_key))
+        else {
             return;
         };
         self.drawer.last_start = Some(Instant::now());
@@ -5311,16 +5534,10 @@ impl KubecraftApp {
                 ContextSource::Default => None,
                 ContextSource::File(path) => Some(path.as_path()),
             };
-            let result = kubecraft_core::fetch_details(
-                kubeconfig,
-                &context.name,
-                title_key,
-                namespace.as_deref(),
-                &name,
-                raw,
-            )
-            .await
-            .map_err(|error| error.to_string());
+            let result = kind
+                .details(kubeconfig, &context.name, namespace.as_deref(), &name, raw)
+                .await
+                .map_err(|error| error.to_string());
             let _ = tx.send(WorkerEvent::DetailsLoaded { request, result });
             repaint.request_repaint();
         });
@@ -5329,31 +5546,69 @@ impl KubecraftApp {
 
     /// Opens the page of a linked object with its details.
     fn open_link(&mut self, link: ResourceLink) {
-        if self.hold_unsaved(|| Leave::Link(link.clone())) {
+        self.open_object(link, self.namespaces.is_limited());
+    }
+
+    /// Opens an object of a kind that `denied` says cannot be listed in all namespaces.
+    fn open_object(&mut self, link: ResourceLink, denied: bool) {
+        let object = (link.namespace.clone(), link.name.clone());
+        if self.yaml.busy()
+            && self.page == Page::Resource(link.title_key)
+            && self.selected_resource.as_ref() == Some(&object)
+        {
+            // It is the one being edited.
+            return;
+        }
+        if self.hold_unsaved(|| Leave::Object(link.clone(), denied)) {
             return;
         }
         let page = Page::Resource(link.title_key);
-        let already_loaded =
-            self.page == page && matches!(self.resource_load, ResourceLoad::Ready(_));
-        self.open_page(page);
         // Filters could hide the row of the object that was just asked for.
+        self.namespace_filter = namespace_for_link(
+            self.namespace_filter.take(),
+            link.namespace.as_deref(),
+            denied,
+        );
+        let already_loaded = self.page == page
+            && matches!(&self.resource_load, ResourceLoad::Ready(list)
+            if list.rows.iter().any(|row| {
+                row.namespace == link.namespace && row.name == link.name
+            }))
+            && !self
+                .namespaces
+                .resources
+                .is_stale(&self.scope_request(!self.page_is_namespaced(page)));
+        self.open_page(page);
         self.pod_filter.clear();
-        if let (Some(filter), Some(namespace)) = (&self.namespace_filter, &link.namespace)
-            && filter != namespace
-        {
-            self.namespace_filter = None;
-        }
         if link.title_key == "nav-pods" {
+            self.drop_stale_pods_requests();
             self.selected_pod = link.namespace.map(|namespace| (namespace, link.name));
         } else if already_loaded {
             self.selected_resource = Some((link.namespace, link.name));
         } else {
+            // A list or watch that is under way may not have the object, and would clear it.
+            self.cancel_resource_load();
+            self.stop_watch();
+            self.resource_load = ResourceLoad::Idle;
+            self.selected_resource = None;
             self.pending_selection = Some((link.namespace, link.name));
         }
     }
 
+    /// Ignores answers about other pods than the page needs. `ensure_pods_scope` loads those.
+    fn drop_stale_pods_requests(&mut self) {
+        if self
+            .pods_scope_request()
+            .is_some_and(|wanted| self.namespaces.pods.is_stale(&wanted))
+        {
+            self.load_request = self.load_request.wrapping_add(1);
+            self.stop_watch();
+        }
+    }
+
     fn metrics_needed(&self) -> bool {
-        if self.selected.is_none() {
+        // The scope of the metrics is known once the pods are loaded.
+        if self.selected.is_none() || matches!(self.connection, LoadState::Loading) {
             return false;
         }
         match self.page {
@@ -5398,16 +5653,21 @@ impl KubecraftApp {
         }
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let scope = self.metrics_scope.clone();
         const METRICS_TIMEOUT: Duration = Duration::from_secs(15);
         runtime.spawn(async move {
             let result = tokio::time::timeout(METRICS_TIMEOUT, async {
                 match &active.source {
                     ContextSource::Default => {
-                        kubecraft_core::metrics::fetch_metrics_snapshot(&active.name).await
+                        kubecraft_core::metrics::fetch_metrics_snapshot(&active.name, &scope).await
                     }
                     ContextSource::File(path) => {
-                        kubecraft_core::metrics::fetch_metrics_snapshot_from(path, &active.name)
-                            .await
+                        kubecraft_core::metrics::fetch_metrics_snapshot_from(
+                            path,
+                            &active.name,
+                            &scope,
+                        )
+                        .await
                     }
                 }
             })
@@ -5440,48 +5700,44 @@ impl KubecraftApp {
         });
     }
 
-    fn start_logs_load(&mut self, ctx: &egui::Context, namespace: String, name: String) {
+    fn open_logs(&mut self, ctx: &egui::Context, namespace: String, pod: String) {
         let Some(active) = self.selected.clone() else {
             return;
         };
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
+        self.open_dock_tab(DockKind::Logs);
+        self.set_logs_title(format!("{} · {pod}", t("dock-pod-logs")));
+        let target = LogTarget {
+            kubeconfig: match active.source {
+                ContextSource::Default => None,
+                ContextSource::File(path) => Some(path),
+            },
+            context: active.name,
+            namespace,
+            pod,
         };
-        let tx = self.tx.clone();
-        let repaint = ctx.clone();
-        let key = (namespace, name);
-        self.logs_key = Some(key.clone());
-        self.logs_load = TextLoad::Loading;
-        self.logs_layout = None;
-        runtime.spawn(async move {
-            let result = match &active.source {
-                ContextSource::Default => {
-                    kubecraft_core::logs::fetch_pod_logs(&active.name, &key.0, &key.1, None).await
-                }
-                ContextSource::File(path) => {
-                    kubecraft_core::logs::fetch_pod_logs_from(
-                        path,
-                        &active.name,
-                        &key.0,
-                        &key.1,
-                        None,
-                    )
-                    .await
-                }
-            };
-            let event = match result {
-                Ok(text) => WorkerEvent::LogsLoaded {
-                    key: key.clone(),
-                    text,
-                },
-                Err(error) => WorkerEvent::LogsFailed {
-                    key: key.clone(),
-                    message: error.to_string(),
-                },
-            };
-            let _ = tx.send(event);
-            repaint.request_repaint();
-        });
+        self.logs.open(ctx, self.runtime.as_ref(), target);
+    }
+
+    fn close_logs(&mut self) {
+        self.logs.clear();
+        self.set_logs_title(t("dock-pod-logs"));
+    }
+
+    fn set_logs_title(&mut self, title: String) {
+        let mut tabs = self.dock.tabs.iter_mut();
+        if let Some(tab) = tabs.find(|tab| tab.kind == DockKind::Logs) {
+            tab.title = title;
+        }
+    }
+
+    fn default_container(&self, namespace: &str, name: &str) -> Option<String> {
+        let LoadState::Ready(pods) = &self.connection else {
+            return None;
+        };
+        pods.iter()
+            .find(|pod| pod.namespace == namespace && pod.name == name)?
+            .default_container
+            .clone()
     }
 
     fn spawn_delete(&mut self, ctx: &egui::Context, target: DeleteTarget) {
@@ -5493,6 +5749,10 @@ impl KubecraftApp {
         };
         let tx = self.tx.clone();
         let repaint = ctx.clone();
+        let kind = match &target {
+            DeleteTarget::Pod { .. } => Ok(ResourceKind::BuiltIn("nav-pods")),
+            DeleteTarget::Resource { title_key, .. } => self.requested_kind(title_key),
+        };
         runtime.spawn(async move {
             let refresh = match &target {
                 DeleteTarget::Pod { .. } => ActionRefresh::Pods,
@@ -5508,39 +5768,22 @@ impl KubecraftApp {
                 }
                 (
                     DeleteTarget::Resource {
-                        title_key,
-                        namespace,
-                        name,
-                        ..
+                        namespace, name, ..
                     },
-                    ContextSource::Default,
-                ) => {
-                    kubecraft_core::actions::delete_resource(
-                        &active.name,
-                        title_key,
-                        namespace.as_deref(),
-                        name,
-                    )
-                    .await
-                }
-                (
-                    DeleteTarget::Resource {
-                        title_key,
-                        namespace,
-                        name,
-                        ..
-                    },
-                    ContextSource::File(path),
-                ) => {
-                    kubecraft_core::actions::delete_resource_from(
-                        path,
-                        &active.name,
-                        title_key,
-                        namespace.as_deref(),
-                        name,
-                    )
-                    .await
-                }
+                    source,
+                ) => match kind {
+                    Ok(kind) => {
+                        let kubeconfig = context_source_path(source);
+                        kind.delete(
+                            kubeconfig.as_deref(),
+                            &active.name,
+                            namespace.as_deref(),
+                            name,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                },
             };
             let _ = tx.send(WorkerEvent::ActionFinished {
                 refresh,
@@ -5653,6 +5896,7 @@ impl KubecraftApp {
                 Ok(Some(row)) if self.resource_key == Some(finished.title_key) => {
                     if let ResourceLoad::Ready(list) = &mut self.resource_load {
                         replace_row(&mut list.rows, row);
+                        self.tables.list_changed();
                     }
                 }
                 Ok(_) => {}
@@ -5661,14 +5905,36 @@ impl KubecraftApp {
         }
     }
 
-    /// Whether unsaved YAML holds back a navigation, which then waits for the user.
+    /// Whether YAML edits or a creation hold back a navigation, which then waits for the user or
+    /// for the result of a running save.
     fn hold_unsaved(&mut self, leave: impl FnOnce() -> Leave) -> bool {
-        let hold = self.yaml.dirty() || self.create.dirty();
-        if hold {
-            self.create.stop_asking();
-            self.pending_leave = Some(leave());
+        if !self.yaml.busy() && !self.create.dirty() {
+            return false;
         }
-        hold
+        let leave = leave();
+        if matches!(leave, Leave::CloseWindow)
+            && !self.yaml.saving()
+            && self.close_discards.as_ref() == Some(&self.unsaved())
+        {
+            return false;
+        }
+        self.create.stop_asking();
+        self.pending_leave = Some(leave);
+        true
+    }
+
+    /// What closing the window would lose now.
+    fn unsaved(&self) -> Unsaved {
+        Unsaved {
+            edits: self.yaml.buffer.clone(),
+            creation: self.create.unsaved(),
+        }
+    }
+
+    /// The window stays open after all: nothing agreed to for closing it holds any longer.
+    fn close_cancelled(&mut self) {
+        updates::set_restart(&self.restart, None);
+        self.close_discards = None;
     }
 
     /// Opens the create dialog on the current cluster and namespace.
@@ -5684,8 +5950,8 @@ impl KubecraftApp {
         self.create.open(create::Target {
             kubeconfig: context_source_path(&active.source),
             context: active.name,
+            known_namespaces: self.namespaces.known(std::iter::once(namespace.as_str())),
             namespace,
-            known_namespaces: self.available_namespaces(),
         });
     }
 
@@ -5700,41 +5966,52 @@ impl KubecraftApp {
             self.preferences.editor_font_pt(),
             self.preferences.editor_line_numbers,
         );
-        if self.pending_leave.is_none() {
+        // What is being saved can no longer be dropped; its result decides what to ask.
+        if self.pending_leave.is_none() || self.yaml.saving() {
             return;
         }
-        // A save may have finished while the question was open.
+        // The save may have finished meanwhile, and a review without changes has nothing to lose.
         let choice = if self.yaml.dirty() || self.create.dirty() {
             yaml_edit::leave_dialog(ctx, p)
         } else {
             Some(true)
         };
-        match choice {
-            Some(true) => {
-                self.yaml.reset();
-                self.create.close();
-                match self.pending_leave.take() {
-                    Some(Leave::Page(page)) => self.open_page(page),
-                    Some(Leave::Back) => self.go_back(),
-                    Some(Leave::Forward) => self.go_forward(),
-                    Some(Leave::Select(key)) => self.selected_resource = Some(key),
-                    Some(Leave::CloseDetails) => self.close_resource_details(),
-                    Some(Leave::Link(link)) => self.open_link(link),
-                    Some(Leave::Context(active)) => self.open_context(ctx, active),
-                    Some(Leave::ReloadContexts) => self.reload_contexts(ctx),
-                    Some(Leave::CloseWindow) => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    None => {}
-                }
+        if let Some(discard) = choice {
+            self.finish_leave(ctx, discard);
+        }
+    }
+
+    /// Goes on with the navigation that waited for the user, or drops it.
+    fn finish_leave(&mut self, ctx: &egui::Context, discard: bool) {
+        let Some(leave) = self.pending_leave.take() else {
+            return;
+        };
+        if matches!(leave, Leave::CloseWindow) {
+            if discard {
+                // A drain may still keep the window open, and the edits with it.
+                self.close_discards = Some(self.unsaved());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // Closing again later must not restart into an update.
+                self.close_cancelled();
             }
-            Some(false) => {
-                if matches!(self.pending_leave.take(), Some(Leave::CloseWindow)) {
-                    // Closing again later must not restart into an update.
-                    updates::set_restart(&self.restart, None);
-                }
-            }
-            None => {}
+            return;
+        }
+        if !discard {
+            return;
+        }
+        self.yaml.reset();
+        self.create.close();
+        match leave {
+            Leave::Page(page) => self.open_page(page),
+            Leave::Back => self.go_back(),
+            Leave::Forward => self.go_forward(),
+            Leave::Select(key) => self.selected_resource = Some(key),
+            Leave::CloseDetails => self.close_resource_details(),
+            Leave::Object(link, denied) => self.open_object(link, denied),
+            Leave::Context(active) => self.open_context(ctx, active),
+            Leave::ReloadContexts => self.reload_contexts(ctx),
+            Leave::CloseWindow => {}
         }
     }
 
@@ -5951,6 +6228,16 @@ impl KubecraftApp {
 
         self.port_forward_dialog(ctx, p);
         self.prometheus_dialog(ctx, p);
+        if let Some(active) = &self.selected
+            && let Some(namespace) = self.namespaces.dialog(
+                ctx,
+                p,
+                &active.name,
+                context_source_path(&active.source).as_deref(),
+            )
+        {
+            self.namespace_filter = Some(namespace);
+        }
         self.yaml_dialogs(ctx, p);
 
         if let Some(message) = &self.action_error {
@@ -5984,7 +6271,8 @@ impl KubecraftApp {
     }
 
     fn start_resource_load(&mut self, ctx: &egui::Context, title_key: &'static str) {
-        let Some(active) = self.selected.clone() else {
+        let (Some(active), Some(kind)) = (self.selected.clone(), self.custom.kind(title_key))
+        else {
             return;
         };
         self.cancel_resource_load();
@@ -5996,10 +6284,13 @@ impl KubecraftApp {
         let repaint = ctx.clone();
         let helm_binary = self.preferences.helm_binary().to_owned();
         self.resource_key = Some(title_key);
+        self.custom.loading(&kind);
         self.resource_load = ResourceLoad::Loading;
-        if !self.yaml.dirty() {
+        if !self.yaml.busy() {
             self.selected_resource = None;
         }
+        let scope_request = self.scope_request(!self.page_is_namespaced(Page::Resource(title_key)));
+        self.namespaces.resources = ListStatus::started(scope_request.clone());
         if matches!(title_key, "nav-releases" | "nav-charts") {
             let cancel = Arc::new(AtomicBool::new(false));
             self.resource_load_cancel = Some(Arc::clone(&cancel));
@@ -6009,58 +6300,37 @@ impl KubecraftApp {
                     ContextSource::File(path) => Some(path.clone()),
                 };
                 let result = if title_key == "nav-releases" {
-                    kubecraft_core::helm::releases_with_cancel(
+                    kubecraft_core::helm::scoped_releases_with_cancel(
                         path.as_deref(),
                         &active.name,
                         &helm_binary,
+                        &scope_request,
                         &cancel,
                     )
                 } else {
                     kubecraft_core::helm::charts_with_cancel(path.as_deref(), &helm_binary, &cancel)
+                        .map(|value| Scoped {
+                            value,
+                            scope: ListScope::Cluster,
+                            fell_back: false,
+                        })
+                        .map_err(|error| ScopedError {
+                            error,
+                            scope: ListScope::Cluster,
+                            fell_back: false,
+                        })
                 };
-                let event = match result {
-                    Ok(list) => WorkerEvent::ResourcesLoaded {
-                        context: active,
-                        title_key,
-                        request,
-                        list,
-                    },
-                    Err(error) => WorkerEvent::ResourcesFailed {
-                        context: active,
-                        title_key,
-                        request,
-                        message: error.to_string(),
-                    },
-                };
-                let _ = tx.send(event);
+                let _ = tx.send(resources_event(active, title_key, kind, request, result));
                 repaint.request_repaint();
             });
             return;
         }
         runtime.spawn(async move {
-            let result = match &active.source {
-                ContextSource::Default => {
-                    kubecraft_core::fetch_resources(&active.name, title_key).await
-                }
-                ContextSource::File(path) => {
-                    kubecraft_core::fetch_resources_from(path, &active.name, title_key).await
-                }
-            };
-            let event = match result {
-                Ok(list) => WorkerEvent::ResourcesLoaded {
-                    context: active,
-                    title_key,
-                    request,
-                    list,
-                },
-                Err(error) => WorkerEvent::ResourcesFailed {
-                    context: active,
-                    title_key,
-                    request,
-                    message: error.to_string(),
-                },
-            };
-            let _ = tx.send(event);
+            let kubeconfig = context_source_path(&active.source);
+            let result = kind
+                .list(kubeconfig.as_deref(), &active.name, &scope_request)
+                .await;
+            let _ = tx.send(resources_event(active, title_key, kind, request, result));
             repaint.request_repaint();
         });
     }
@@ -6072,14 +6342,95 @@ impl KubecraftApp {
         if title_key == "nav-pods" || !page_loadable(title_key) || self.selected.is_none() {
             return;
         }
-        if self.resource_key != Some(title_key) || matches!(self.resource_load, ResourceLoad::Idle)
+        if custom::is_page(title_key) {
+            match self.custom.page_state(title_key) {
+                PageState::Missing => {
+                    self.clear_resource_list();
+                    return;
+                }
+                // Another version or other columns: read the list again, keep the selection.
+                // Edits keep theirs, even if the list cannot be read.
+                PageState::Stale if self.resource_key == Some(title_key) && !self.yaml.busy() => {
+                    let selected = self.selected_resource.take();
+                    self.pending_selection = selected.or(self.pending_selection.take());
+                    self.start_resource_load(ctx, title_key);
+                    return;
+                }
+                PageState::Stale if self.resource_key == Some(title_key) => {
+                    self.start_resource_load(ctx, title_key);
+                    return;
+                }
+                PageState::Stale | PageState::Current => {}
+            }
+        }
+        let wanted = self.scope_request(!self.page_is_namespaced(self.page));
+        if self.resource_key != Some(title_key)
+            || matches!(self.resource_load, ResourceLoad::Idle)
+            || self.namespaces.resources.is_stale(&wanted)
         {
             self.start_resource_load(ctx, title_key);
         }
     }
 
+    /// Drops the list of a page whose kind is gone, with everything opened from it except
+    /// unsaved edits.
+    fn clear_resource_list(&mut self) {
+        if self.resource_key.take().is_some() {
+            self.cancel_resource_load();
+            self.resource_load = ResourceLoad::Idle;
+            if !self.yaml.busy() {
+                self.selected_resource = None;
+                self.yaml.reset();
+            }
+        }
+    }
+
+    /// Follows the custom kinds of the context once something shows them.
+    fn ensure_custom_kinds(&mut self, ctx: &egui::Context) {
+        let opened = matches!(self.page, Page::Resource(key) if custom::is_page(key));
+        let listed = self.connection_reachable
+            && (self.expanded.contains(custom::SECTION)
+                || !self.sidebar_filter.trim().is_empty()
+                || self.search.needs_custom_kinds()
+                || (self.page == Page::Resource("nav-favorites")
+                    && self.favorites.iter().any(|key| custom::is_page(key))));
+        if let Some(active) = &self.selected
+            && (opened || listed)
+        {
+            self.custom.ensure(
+                ctx,
+                self.runtime.as_ref(),
+                &active.name,
+                context_source_path(&active.source),
+            );
+        }
+    }
+
+    /// The kind to send a request about.
+    fn requested_kind(
+        &self,
+        title_key: &'static str,
+    ) -> Result<ResourceKind, kubecraft_core::CoreError> {
+        self.custom.kind(title_key).ok_or_else(|| {
+            kubecraft_core::CoreError::Invalid(text_with_args(
+                "custom-absent-title",
+                &[("resource", self.custom.title(title_key))],
+            ))
+        })
+    }
+
+    fn page_is_namespaced(&self, page: Page) -> bool {
+        match page {
+            Page::Resource(key) if custom::is_page(key) => {
+                self.custom.kind(key).is_some_and(|kind| kind.namespaced())
+            }
+            _ => page_is_namespaced(page),
+        }
+    }
+
     fn set_page(&mut self, page: Page) {
         if self.page != page {
+            self.custom.page_changed();
             self.selected_pod = None;
             self.selected_resource = None;
             self.pending_selection = None;
@@ -6271,6 +6622,19 @@ impl KubecraftApp {
                 {
                     open_create = true;
                 }
+                let shortcut = ui.ctx().format_shortcut(&SEARCH_SHORTCUT);
+                if icon_button(
+                    ui,
+                    p,
+                    ph::MAGNIFYING_GLASS,
+                    &text_with_args("search-tooltip", &[("shortcut", shortcut)]),
+                    self.search_available(),
+                    self.search.is_open(),
+                )
+                .clicked()
+                {
+                    self.search.open();
+                }
             });
         });
         if open_settings {
@@ -6279,7 +6643,7 @@ impl KubecraftApp {
         if open_create {
             self.open_create();
         }
-        if close_requested && !self.hold_unsaved(|| Leave::CloseWindow) {
+        if close_requested {
             if self.mcp_save_blocking() {
                 self.close_after_mcp_save = true;
             } else if self.flush_preferences_on_close(ui.ctx()) {
@@ -6581,18 +6945,53 @@ impl KubecraftApp {
         }
     }
 
-    /// Moves the keyboard focus to the sidebar search. Terminals keep Ctrl+K, which shells use
-    /// to cut a line, and dialogs keep the focus.
-    fn handle_search_shortcut(&self, ctx: &egui::Context) {
-        let blocked = self.page == Page::Welcome
-            || self.settings_open
+    /// Whether there is something to search and no window in the way.
+    fn search_available(&self) -> bool {
+        (self.page != Page::Welcome || self.selected.is_some()) && !self.settings_open
+    }
+
+    /// Opens the search. Terminals keep Ctrl+K, which shells use to cut a line, and dialogs
+    /// keep the focus.
+    fn handle_search_shortcut(&mut self, ctx: &egui::Context) {
+        let blocked = !self.search_available()
             || ctx.memory(|memory| memory.top_modal_layer().is_some())
             || self
                 .terminals
                 .values()
                 .any(|session| terminal_has_focus(ctx, session));
         if !blocked && ctx.input_mut(|input| input.consume_shortcut(&SEARCH_SHORTCUT)) {
-            ctx.memory_mut(|memory| memory.request_focus(sidebar_search_id()));
+            self.search.open();
+        }
+    }
+
+    /// Asks for what the search needs and applies what it found.
+    fn poll_search(&mut self, ctx: &egui::Context) {
+        // The picked namespace, or that of the context, comes first.
+        let scope_request = self.scope_request(true);
+        let active = self.selected.as_ref();
+        self.search.poll(ctx, || search::Scope {
+            runtime: self.runtime.as_ref(),
+            context: active
+                .map(|active| (active.name.as_str(), context_source_path(&active.source))),
+            reachable: self.connection_reachable,
+            // One more than is searched tells that some were left out.
+            namespaces: self.namespaces.candidates(
+                scope_request.fallback,
+                kubecraft_core::search::MAX_NAMESPACES + 1,
+            ),
+            custom: &self.custom,
+        });
+    }
+
+    fn search_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let reachable = self.connection_reachable;
+        match self.search.ui(ctx, p, reachable, &self.custom) {
+            Some(search::Choice::Page(page)) => self.open_page(page),
+            Some(search::Choice::Object { link, limited }) => {
+                let denied = limited || self.namespaces.is_limited();
+                self.open_object(link, denied);
+            }
+            None => {}
         }
     }
 
@@ -6700,15 +7099,14 @@ impl KubecraftApp {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            let shortcut = ui.ctx().format_shortcut(&SEARCH_SHORTCUT);
             let width = ui.available_width() - 8.0;
             widgets::search_field(
                 ui,
                 p,
                 sidebar_search_id(),
                 &mut self.sidebar_filter,
-                &t("search-placeholder"),
-                Some(&shortcut),
+                &t("sidebar-search"),
+                None,
                 width,
             );
         });
@@ -6771,7 +7169,12 @@ impl KubecraftApp {
                             .filter(|child| t(child.title_key).to_lowercase().contains(&filter))
                             .collect()
                     };
-                    if !filter.is_empty() && !title_matches && matching_children.is_empty() {
+                    let custom_kinds = section.id == custom::SECTION;
+                    if !filter.is_empty()
+                        && !title_matches
+                        && matching_children.is_empty()
+                        && !(custom_kinds && self.custom.matches(&filter))
+                    {
                         continue;
                     }
                     let expanded = if filter.is_empty() {
@@ -6821,6 +7224,15 @@ impl KubecraftApp {
                                 toggled_favorite = Some(item.title_key.to_owned());
                             } else if response.clicked() {
                                 clicked_page = Some(item.page);
+                            }
+                        }
+                        if custom_kinds {
+                            let wanted = if title_matches { "" } else { filter.as_str() };
+                            let click =
+                                self.custom.sidebar_ui(ui, p, wanted, self.page, &favorites);
+                            clicked_page = clicked_page.or(click.page);
+                            if click.favorite.is_some() {
+                                toggled_favorite = click.favorite;
                             }
                         }
                     }
@@ -6957,6 +7369,13 @@ impl KubecraftApp {
             Page::Resource("nav-workloads-overview") => self.workloads_overview_ui(ui, p),
             Page::Resource("nav-favorites") => self.favorites_ui(ui, p),
             Page::Resource("nav-extensions") => self.extensions_ui(ui, p),
+            Page::Resource(title_key)
+                if custom::is_page(title_key) && self.custom.kind(title_key).is_none() =>
+            {
+                if self.custom.missing_ui(ui, p, title_key) {
+                    self.custom.reset();
+                }
+            }
             Page::Resource(title_key) if page_loadable(title_key) => {
                 self.resource_page_ui(ui, p, title_key)
             }
@@ -7137,6 +7556,7 @@ impl KubecraftApp {
                         LoadState::Failed(message) => Some(message.clone()),
                         _ => None,
                     };
+                    self.overview_notices(ui, p);
                     if let Some(message) = failure {
                         start = error_banner(ui, p, &t("error-title"), &message);
                         if self.connection_reachable
@@ -7178,6 +7598,57 @@ impl KubecraftApp {
         if start {
             self.start_load(ui.ctx());
         }
+    }
+
+    /// Says what the pods of a page without toolbar cover and whether they are still live, with
+    /// the menu that picks another namespace.
+    fn overview_notices(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if let Some(namespace) = self.namespaces.pods.fallback().map(str::to_owned) {
+            let mut menu = |ui: &mut egui::Ui| {
+                self.namespaces.menu(
+                    ui,
+                    &mut self.namespace_filter,
+                    Some(&namespace),
+                    std::iter::empty(),
+                );
+            };
+            if matches!(self.connection, LoadState::Failed(_)) {
+                // Nothing is shown; the error below says what is missing.
+                menu(ui);
+            } else {
+                namespaces::fallback_notice(ui, p, &namespace, "nav-pods", |ui| {
+                    ui.add_space(8.0);
+                    menu(ui);
+                });
+            }
+            ui.add_space(12.0);
+        }
+        if let Some(message) = &self.namespaces.watch_error {
+            namespaces::watch_notice(ui, p, message);
+            ui.add_space(12.0);
+        }
+    }
+
+    /// Says above the table of a page what it covers and whether it is still live.
+    fn list_notices(&self, ui: &mut egui::Ui, p: &Palette, title_key: &'static str) {
+        let status = if title_key == "nav-pods" {
+            &self.namespaces.pods
+        } else {
+            &self.namespaces.resources
+        };
+        let fallback = status.fallback().zip(self.custom.kind(title_key));
+        let watch_error = self.namespaces.watch_error.as_deref();
+        if fallback.is_none() && watch_error.is_none() {
+            return;
+        }
+        Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+            if let Some((namespace, kind)) = fallback {
+                namespaces::fallback_notice(ui, p, namespace, kind, |_| {});
+            }
+            if let Some(message) = watch_error {
+                namespaces::watch_notice(ui, p, message);
+            }
+        });
     }
 
     fn overview_cards(&self, ui: &mut egui::Ui, p: &Palette) -> bool {
@@ -7356,7 +7827,7 @@ impl KubecraftApp {
         };
         let snapshot = snapshot.clone();
         let fallback_pods = match &self.connection {
-            LoadState::Ready(pods) => Some(
+            LoadState::Ready(pods) if *self.namespaces.pods.scope() == ListScope::Cluster => Some(
                 pods.iter()
                     .filter(|pod| pod.phase != "Succeeded" && pod.phase != "Failed")
                     .count(),
@@ -7533,7 +8004,7 @@ impl KubecraftApp {
         } else {
             None
         };
-        let summary = snapshot.pod_resources_available().then(|| {
+        let summary = snapshot.covers_all_pods().then(|| {
             self.node_pod_summaries
                 .get(node_name)
                 .copied()
@@ -8060,13 +8531,14 @@ impl KubecraftApp {
                         }
                     });
                 } else {
+                    self.list_notices(ui, p, "nav-pods");
+                    self.refresh_table();
+                    self.selection_bar(ui, p, "nav-pods");
                     let clicked = {
                         let LoadState::Ready(pods) = &self.connection else {
                             return;
                         };
-                        let filtered =
-                            filtered_pods(pods, self.namespace_filter.as_deref(), &self.pod_filter);
-                        pods_table(ui, p, &filtered, self.selected_pod.as_ref())
+                        pods_table(ui, p, pods, &mut self.tables, self.selected_pod.as_ref())
                     };
                     if clicked.is_some() {
                         self.selected_pod = clicked;
@@ -8074,33 +8546,109 @@ impl KubecraftApp {
                 }
             });
         });
+        if refresh {
+            self.namespaces.refresh_list();
+        }
         if start || refresh {
             self.start_load(ui.ctx());
         }
     }
 
+    /// Filters and sorts the table of the page if something changed, and follows what is open.
+    fn refresh_table(&mut self) {
+        let Page::Resource(page) = self.page else {
+            return;
+        };
+        self.sync_tables();
+        let query = &self.pod_filter;
+        match (page, &self.connection, &self.resource_load) {
+            ("nav-pods", LoadState::Ready(pods), _) => {
+                let namespace = self.namespace_filter.as_deref();
+                self.tables.refresh(
+                    page,
+                    pods,
+                    (namespace, query),
+                    || filtered_pods(pods, namespace, query),
+                    |column| kubecraft_core::sort::pod_values(pods, column),
+                );
+            }
+            (_, _, ResourceLoad::Ready(list)) if page != "nav-pods" => {
+                let namespace = self.namespace_filter.as_deref().filter(|_| list.namespaced);
+                let kind = self.custom.loaded_kind();
+                self.tables.refresh(
+                    page,
+                    &list.rows,
+                    (namespace, query),
+                    || filtered_resources(list, namespace, query),
+                    |column| sort_values(kind, list, column),
+                );
+            }
+            _ => self.tables.no_list(),
+        }
+    }
+
+    /// Clears the selection when something else is open, and stops the action on another
+    /// context.
+    fn sync_tables(&mut self) {
+        let context_changed = self.tables.sync(table::Scope {
+            context: self
+                .selected
+                .as_ref()
+                .map(|active| (active.name.clone(), context_source_path(&active.source))),
+            page: self.page,
+            namespace: self.namespace_filter.clone(),
+        });
+        if context_changed {
+            self.bulk.reset();
+        }
+    }
+
+    /// Offers the actions on the selected rows, and asks to confirm the one that is picked.
+    fn selection_bar(&mut self, ui: &mut egui::Ui, p: &Palette, page: &'static str) {
+        let (Some(kind), Some(active)) = (self.custom.kind(page), self.selected.clone()) else {
+            return;
+        };
+        let Some(action) = bulk::bar(ui, p, &mut self.tables, &kind) else {
+            return;
+        };
+        let items = match (page, &self.connection, &self.resource_load) {
+            ("nav-pods", LoadState::Ready(pods), _) => bulk::items(&self.tables, pods, |_| None),
+            (_, _, ResourceLoad::Ready(list)) => {
+                bulk::items(&self.tables, &list.rows, bulk::replicas)
+            }
+            _ => return,
+        };
+        self.bulk.open(
+            action,
+            bulk::Target {
+                kind,
+                page,
+                title: self.custom.full_title(page),
+                context: active.name,
+                kubeconfig: context_source_path(&active.source),
+                items,
+            },
+        );
+    }
+
+    /// Takes the results of the action on several rows, and reads the list again at its end.
+    fn poll_bulk(&mut self) {
+        self.sync_tables();
+        if let Some(finished) = self.bulk.poll() {
+            self.tables.deselect(&finished.done);
+            if !finished.done.is_empty() {
+                self.action_refresh = Some(match finished.page {
+                    "nav-pods" => ActionRefresh::Pods,
+                    page => ActionRefresh::Resource(page),
+                });
+            }
+        }
+    }
+
     fn resource_toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
-        let namespaces = self.available_namespaces();
-        let namespaced = page_is_namespaced(self.page);
-        let namespace_filter = if namespaced {
-            self.namespace_filter.as_deref()
-        } else {
-            None
-        };
-        let count = match self.page {
-            Page::Resource("nav-pods") => match &self.connection {
-                LoadState::Ready(pods) => {
-                    filtered_pods(pods, namespace_filter, &self.pod_filter).len()
-                }
-                _ => 0,
-            },
-            _ => match &self.resource_load {
-                ResourceLoad::Ready(list) => {
-                    filtered_resources(&list.rows, namespace_filter, &self.pod_filter).len()
-                }
-                _ => 0,
-            },
-        };
+        let namespaced = self.page_is_namespaced(self.page);
+        self.refresh_table();
+        let count = self.tables.shown();
         let loading = match self.page {
             Page::Resource("nav-pods") => matches!(self.connection, LoadState::Loading),
             _ => matches!(self.resource_load, ResourceLoad::Loading),
@@ -8114,7 +8662,7 @@ impl KubecraftApp {
             ui,
             p,
             crate::nav::emoji(title_key),
-            &t(title_key),
+            &self.custom.title(title_key),
             &format!("{count} {}", t("items-label")),
             |ui| {
                 toolbar_search(ui, p, "resource-search", &mut self.pod_filter);
@@ -8131,47 +8679,35 @@ impl KubecraftApp {
                     refresh = true;
                 }
                 if namespaced {
-                    let current = self
-                        .namespace_filter
-                        .clone()
-                        .unwrap_or_else(|| t("all-namespaces"));
-                    let caption = widgets::with_emoji(
-                        crate::nav::emoji("nav-namespaces"),
-                        &format!("{}  {}", shorten_name(&current, 24), ph::CARET_DOWN),
+                    let status = match self.page {
+                        Page::Resource("nav-pods") => &self.namespaces.pods,
+                        _ => &self.namespaces.resources,
+                    };
+                    let fallback = status.fallback().map(str::to_owned);
+                    let pods: &[PodRow] = match &self.connection {
+                        LoadState::Ready(pods) => pods,
+                        _ => &[],
+                    };
+                    self.namespaces.menu(
+                        ui,
+                        &mut self.namespace_filter,
+                        fallback.as_deref(),
+                        pods.iter().map(|pod| pod.namespace.as_str()),
                     );
-                    ui.menu_button(caption, |ui| {
-                        ui.set_min_width(200.0);
-                        let all = self.namespace_filter.is_none();
-                        if widgets::menu_choice(ui, &t("all-namespaces"), all) {
-                            self.namespace_filter = None;
-                        }
-                        for namespace in &namespaces {
-                            let picked = self.namespace_filter.as_ref() == Some(namespace);
-                            if widgets::menu_choice(ui, namespace, picked) {
-                                self.namespace_filter = Some(namespace.clone());
-                            }
-                        }
-                    });
                 }
             },
         );
         refresh
     }
 
-    fn available_namespaces(&self) -> Vec<String> {
-        let LoadState::Ready(pods) = &self.connection else {
-            return Vec::new();
-        };
-        let mut namespaces: Vec<String> = pods.iter().map(|pod| pod.namespace.clone()).collect();
-        namespaces.sort();
-        namespaces.dedup();
-        namespaces
-    }
-
     fn favorites_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let sections = sections();
         let mut entries: Vec<(&'static str, &'static str, Page)> = Vec::new();
         for key in &self.favorites {
+            if let Some(page) = custom::favorite_page(key) {
+                entries.push((page, crate::nav::emoji(page), Page::Resource(page)));
+                continue;
+            }
             for section in &sections {
                 if nav_leaf_key(section) == Some(key.as_str())
                     && let Some(page) = section.page
@@ -8212,7 +8748,7 @@ impl KubecraftApp {
                     return;
                 }
                 for (title_key, mark, page) in &entries {
-                    let label = t(title_key);
+                    let label = self.custom.full_title(title_key);
                     let pin_label = pin_label(&label, true);
                     let (response, unpin) = widgets::nav_row(
                         ui,
@@ -10079,24 +10615,19 @@ impl KubecraftApp {
                 } else if matches!(self.resource_load, ResourceLoad::Idle) {
                     widgets::empty_state(ui, p, emoji::STOPPED, &t("status-idle"));
                 } else {
+                    self.list_notices(ui, p, title_key);
+                    self.refresh_table();
+                    self.selection_bar(ui, p, title_key);
                     let clicked = {
                         let ResourceLoad::Ready(list) = &self.resource_load else {
                             return;
                         };
-                        let namespace_filter = if list.namespaced {
-                            self.namespace_filter.as_deref()
-                        } else {
-                            None
-                        };
-                        let filtered =
-                            filtered_resources(&list.rows, namespace_filter, &self.pod_filter);
                         resources_table(
                             ui,
                             p,
-                            &list.columns,
-                            list.namespaced,
-                            list.has_age,
-                            &filtered,
+                            title_key,
+                            list,
+                            &mut self.tables,
                             self.selected_resource.as_ref(),
                         )
                     };
@@ -10109,6 +10640,9 @@ impl KubecraftApp {
                 }
             });
         });
+        if refresh {
+            self.namespaces.refresh_list();
+        }
         if refresh || retry {
             self.start_resource_load(ui.ctx(), title_key);
         }
@@ -10127,27 +10661,43 @@ impl KubecraftApp {
                 list.columns.clone(),
                 true,
             ),
-            // The editor stays open while the list behind it is read again.
-            _ if self.yaml.dirty() => (None, Vec::new(), false),
+            // The editor stays open while the list behind it is read again or is gone.
+            _ if self
+                .yaml
+                .shows(title_key, selected.0.as_deref(), &selected.1) =>
+            {
+                (None, Vec::new(), false)
+            }
             _ => return,
         };
-        let edit_target = kubecraft_core::edit::EditTarget {
-            title_key,
-            namespace: selected.0.clone(),
-            name: selected.1.clone(),
+        // Another namespace may be listed now, which says nothing about the object.
+        let listed = match (self.namespaces.resources.scope().namespace(), &selected.0) {
+            (Some(listed), Some(namespace)) => listed == namespace,
+            _ => true,
         };
         let live = match &row {
             Some(row) => Live::Present(&row.raw),
-            None if loaded => Live::Missing,
+            None if loaded && listed => Live::Missing,
             None => Live::Unknown,
         };
-        if self.yaml.sync(&edit_target, live) {
+        // Without its kind, which the cluster may have lost, the editor stays as it is.
+        if let Some(kind) = self.custom.kind(title_key)
+            && self.yaml.sync(
+                kubecraft_core::edit::EditTarget {
+                    kind,
+                    namespace: selected.0.clone(),
+                    name: selected.1.clone(),
+                },
+                live,
+            )
+        {
             self.show_yaml = false;
         }
         let mut close = false;
         let mut ask_delete = false;
         let mut ask_scale = false;
         let mut open_link = None;
+        let mut open_instances = None;
         let mut ports_action: Option<PortForwardPortsAction> = None;
         let mut review_yaml = false;
         let forward_target = PortForwardTarget::Service {
@@ -10194,7 +10744,7 @@ impl KubecraftApp {
                                         .truncate(),
                                     )
                                     .on_hover_text(selected.1.as_str());
-                                    widgets::note(ui, p, &t(title_key));
+                                    widgets::note(ui, p, &self.custom.full_title(title_key));
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -10271,6 +10821,9 @@ impl KubecraftApp {
                     let editor_line_numbers = self.preferences.editor_line_numbers;
                     Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
                         ui.set_min_size(vec2(ui.available_width(), 300.0));
+                        if let Some(row) = &row {
+                            self.yaml.version_ui(ui, p, &row.raw);
+                        }
                         code_editor_ui(
                             ui,
                             p,
@@ -10305,15 +10858,20 @@ impl KubecraftApp {
                                 });
                                 ui.add_space(16.0);
                             }
+                            if title_key == "nav-crd-definitions" {
+                                open_instances = custom::instances_button(ui, p, &row.raw);
+                            }
                             let hide_service_ports = title_key == "nav-services";
                             let filtered: Vec<(String, String, Option<Color32>)> = columns
                                 .iter()
                                 .zip(&row.cells)
-                                .filter(|(key, _)| !(hide_service_ports && **key == "col-ports"))
+                                .filter(|(key, _)| {
+                                    !(hide_service_ports && **key == DetailLabel::Key("col-ports"))
+                                })
                                 .map(|(key, cell)| {
                                     (
-                                        t(key),
-                                        tone_text(&cell.text, cell.tone),
+                                        details::label_text(key),
+                                        tone_text(&cell_text(key, cell), cell.tone),
                                         Some(tone_color(p, cell.tone)),
                                     )
                                 })
@@ -10377,7 +10935,7 @@ impl KubecraftApp {
         if ask_delete {
             self.delete_target = Some(DeleteTarget::Resource {
                 title_key,
-                label: t(title_key),
+                label: self.custom.title(title_key),
                 namespace: selected.0.clone(),
                 name: selected.1.clone(),
             });
@@ -10408,6 +10966,8 @@ impl KubecraftApp {
         }
         if let Some(link) = open_link {
             self.open_link(link);
+        } else if let Some(page) = open_instances {
+            self.open_page(page);
         }
     }
 
@@ -11315,7 +11875,7 @@ impl KubecraftApp {
         };
         let mut close = false;
         let mut open_logs = false;
-        let mut open_terminal = false;
+        let mut open_terminal: Option<Option<String>> = None;
         let mut open_link = None;
         let mut ports_action: Option<PortForwardPortsAction> = None;
         let mut ask_delete = false;
@@ -11368,17 +11928,28 @@ impl KubecraftApp {
                                 {
                                     close = true;
                                 }
-                                if icon_button(
+                                let terminal = icon_button(
                                     ui,
                                     p,
                                     ph::TERMINAL_WINDOW,
                                     &t("terminal-action"),
                                     true,
                                     false,
-                                )
-                                .clicked()
-                                {
-                                    open_terminal = true;
+                                );
+                                let pod = pod.as_ref();
+                                match pod.filter(|pod| pod.containers.len() > 1) {
+                                    Some(pod) => {
+                                        if let Some(name) =
+                                            pod_logs::terminal_menu(&terminal, &pod.containers)
+                                        {
+                                            open_terminal = Some(Some(name));
+                                        }
+                                    }
+                                    None if terminal.clicked() => {
+                                        open_terminal =
+                                            Some(pod.and_then(|pod| pod.default_container.clone()));
+                                    }
+                                    None => {}
                                 }
                                 if icon_button(ui, p, ph::LIST, &t("logs-action"), true, false)
                                     .clicked()
@@ -11438,20 +12009,10 @@ impl KubecraftApp {
             self.selected_pod = None;
         }
         if open_logs {
-            self.open_dock_tab(DockKind::Logs);
-            let title = format!("{} · {}", t("dock-pod-logs"), selected.1);
-            if let Some(tab) = self
-                .dock
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.kind == DockKind::Logs)
-            {
-                tab.title = title;
-            }
-            self.start_logs_load(ui.ctx(), selected.0.clone(), selected.1.clone());
+            self.open_logs(ui.ctx(), selected.0.clone(), selected.1.clone());
         }
-        if open_terminal {
-            self.open_terminal_for_pod(ui.ctx(), selected.0.clone(), selected.1.clone(), None);
+        if let Some(container) = open_terminal {
+            self.open_terminal_for_pod(ui.ctx(), selected.0.clone(), selected.1.clone(), container);
         }
         if let Some(action) = ports_action {
             let port_options = pod
@@ -11754,7 +12315,8 @@ impl KubecraftApp {
             match kind {
                 DockKind::Terminal => {
                     if let Some((namespace, name)) = self.selected_pod.clone() {
-                        self.open_terminal_for_pod(ui.ctx(), namespace, name, None);
+                        let container = self.default_container(&namespace, &name);
+                        self.open_terminal_for_pod(ui.ctx(), namespace, name, container);
                     } else {
                         self.open_dock_tab(DockKind::Terminal);
                     }
@@ -11776,7 +12338,6 @@ impl KubecraftApp {
             self.dock.expanded = !self.dock.expanded;
         }
 
-        let mut reload_logs = false;
         if self.dock.expanded
             && let Some((tab_id, kind)) = self.dock.active.and_then(|id| {
                 self.dock
@@ -11807,73 +12368,10 @@ impl KubecraftApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_min_size(vec2(ui.available_width(), 150.0));
-                            if matches!(self.logs_load, TextLoad::Ready(_))
-                                && (self.logs_layout.is_none()
-                                    || self.logs_layout_theme != self.dark)
-                            {
-                                let layout = match &self.logs_load {
-                                    TextLoad::Ready(text) => {
-                                        Some(ansi_log_job(text, p.text_accent, p.dock_info_bg))
-                                    }
-                                    _ => None,
-                                };
-                                self.logs_layout = layout;
-                                self.logs_layout_theme = self.dark;
-                            }
-                            match &self.logs_load {
-                                TextLoad::Loading => {
-                                    widgets::loading(ui, p, &t("loading-logs"));
-                                }
-                                TextLoad::Failed(message) => {
-                                    if error_banner(ui, p, &t("error-logs-title"), message) {
-                                        reload_logs = true;
-                                    }
-                                }
-                                TextLoad::Ready(_) => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(t("dock-pod-logs"))
-                                                .size(text::SMALL)
-                                                .color(p.text_primary),
-                                        );
-                                        if icon_button(
-                                            ui,
-                                            p,
-                                            ph::ARROW_CLOCKWISE,
-                                            &t("refresh-logs"),
-                                            true,
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            reload_logs = true;
-                                        }
-                                    });
-                                    egui::ScrollArea::both().auto_shrink([false, false]).show(
-                                        ui,
-                                        |ui| {
-                                            let job = match &self.logs_layout {
-                                                Some(job) => job.clone(),
-                                                None => LayoutJob::default(),
-                                            };
-                                            ui.add(
-                                                egui::Label::new(job)
-                                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                                    .selectable(true),
-                                            );
-                                        },
-                                    );
-                                }
-                                TextLoad::Idle => {
-                                    widgets::empty_state(ui, p, emoji::LOGS, &t("logs-hint"));
-                                }
-                            }
+                            self.logs.ui(ui, p, self.runtime.as_ref());
                         });
                 }
             }
-        }
-        if reload_logs && let Some((namespace, name)) = self.logs_key.clone() {
-            self.start_logs_load(ui.ctx(), namespace, name);
         }
     }
 
@@ -11907,8 +12405,9 @@ impl KubecraftApp {
         let Some((kind, active_closed)) = self.dock.remove_tab(id) else {
             return;
         };
-        if kind == DockKind::Terminal {
-            self.close_terminal_session(id);
+        match kind {
+            DockKind::Terminal => self.close_terminal_session(id),
+            DockKind::Logs => self.logs.clear(),
         }
         if active_closed {
             settle_terminal_after_active_close(&mut self.terminals, &mut self.dock, had_focus);
@@ -11936,7 +12435,8 @@ impl eframe::App for KubecraftApp {
         self.refresh_clock(false);
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         if ui.ctx().input(|input| input.viewport().close_requested()) {
-            if self.hold_unsaved(|| Leave::CloseWindow) {
+            // One question at a time: the drain only asks once the edits are settled.
+            if self.hold_unsaved(|| Leave::CloseWindow) || self.object_actions.hold_close() {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.mcp_save_blocking() {
@@ -11955,6 +12455,11 @@ impl eframe::App for KubecraftApp {
         let automatic_update_check = !cfg!(debug_assertions)
             && !self.preferences_load_failed
             && self.preferences_saved.check_updates;
+        if self.releases.poll() && self.page == Page::Resource("nav-releases") {
+            let selected = self.selected_resource.take();
+            self.start_resource_load(ui.ctx(), "nav-releases");
+            self.pending_selection = selected;
+        }
         self.updates.poll(
             ui.ctx(),
             self.runtime.as_ref(),
@@ -11969,7 +12474,7 @@ impl eframe::App for KubecraftApp {
             {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
-                updates::set_restart(&self.restart, None);
+                self.close_cancelled();
             }
             // On failure keep the window open so the user sees the error and can
             // retry or reset the pending policy changes.
@@ -11978,6 +12483,7 @@ impl eframe::App for KubecraftApp {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         self.poll_object_actions();
+        self.poll_bulk();
         if let Some(refresh) = self.action_refresh.take() {
             match refresh {
                 ActionRefresh::Pods => self.start_load(ui.ctx()),
@@ -11988,6 +12494,11 @@ impl eframe::App for KubecraftApp {
                 }
             }
         }
+        self.ensure_pods_scope(ui.ctx());
+        self.ensure_namespaces(ui.ctx());
+        self.custom.poll();
+        self.ensure_custom_kinds(ui.ctx());
+        self.poll_search(ui.ctx());
         self.ensure_resource_load(ui.ctx());
         self.ensure_watch(ui.ctx());
         self.ensure_metrics(ui.ctx());
@@ -12024,6 +12535,12 @@ impl eframe::App for KubecraftApp {
             .frame(Frame::new().fill(p.layout_bg).inner_margin(top_bar_margin))
             .show(ui, |ui| self.top_bar(ui, &p));
         self.updates.notice(ui, &p);
+        match self.object_actions.drain_ui(ui, &p, self.runtime.as_ref()) {
+            Some(CloseChoice::Close) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(CloseChoice::Stay) => self.close_cancelled(),
+            None => {}
+        }
+        self.search_dialog(ui.ctx(), &p);
 
         egui::Panel::bottom("status-bar")
             .frame(
@@ -12094,11 +12611,10 @@ impl eframe::App for KubecraftApp {
                     .inner_margin(right_edge_margin),
             )
             .show(ui, |ui| self.dock_ui(ui, &p));
+        self.logs.end_frame();
 
         let generic_key = match self.page {
-            Page::Resource(key) if key != "nav-pods" && kubecraft_core::resource_supported(key) => {
-                Some(key)
-            }
+            Page::Resource(key) if key != "nav-pods" && page_has_objects(key) => Some(key),
             _ => None,
         };
         let pods_details = self.page == Page::Resource("nav-pods") && self.selected_pod.is_some();
@@ -12113,7 +12629,11 @@ impl eframe::App for KubecraftApp {
                             .is_some_and(|active| port_forward_spec_matches(&entry.spec, active))
                 })
             });
-        if pods_details || generic_details || port_forward_details {
+        let release_details = self.release_target();
+        if release_details.is_none() {
+            self.releases.close();
+        }
+        if pods_details || generic_details || port_forward_details || release_details.is_some() {
             egui::Panel::right("details")
                 .resizable(true)
                 .default_size(460.0)
@@ -12131,6 +12651,11 @@ impl eframe::App for KubecraftApp {
                         self.resource_details(ui, &p, key);
                     } else if port_forward_details {
                         self.port_forward_details_ui(ui, &p);
+                    } else if let Some((target, chart)) = &release_details {
+                        let setup = release_setup(self.runtime.as_ref(), &self.preferences);
+                        if self.releases.details_ui(ui, &p, &setup, target, chart) {
+                            self.selected_resource = None;
+                        }
                     }
                 });
         }
@@ -12141,6 +12666,9 @@ impl eframe::App for KubecraftApp {
         self.ensure_history(ui.ctx());
         window_resize_interactions(ui, self.integrated_titlebar, window_maximized);
         self.action_dialogs(ui.ctx(), &p);
+        let setup = release_setup(self.runtime.as_ref(), &self.preferences);
+        self.releases.dialog_ui(ui.ctx(), &p, &setup);
+        self.bulk.show(ui.ctx(), &p, self.runtime.as_ref());
         self.settings_dialog(ui.ctx(), &p);
         self.update_dialog(ui.ctx(), &p);
     }
@@ -12151,6 +12679,8 @@ impl Drop for KubecraftApp {
         if let Some(cancel) = self.resource_load_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        // Stops Helm, which the runtime would otherwise wait for.
+        self.releases = Releases::default();
         for entry in &mut self.port_forwards {
             if let Some(stop) = entry.stop.take() {
                 let _ = stop.send(true);
@@ -12855,7 +13385,7 @@ fn sidebar_search_id() -> egui::Id {
     egui::Id::unique("sidebar-search")
 }
 
-fn pin_label(name: &str, pinned: bool) -> String {
+pub(crate) fn pin_label(name: &str, pinned: bool) -> String {
     let key = if pinned {
         "favorite-remove"
     } else {
@@ -12903,7 +13433,7 @@ fn toolbar_search(ui: &mut egui::Ui, p: &Palette, id: &'static str, query: &mut 
 }
 
 /// A failed load with its Retry button; returns whether that was clicked.
-fn error_banner(ui: &mut egui::Ui, p: &Palette, title: &str, message: &str) -> bool {
+pub(crate) fn error_banner(ui: &mut egui::Ui, p: &Palette, title: &str, message: &str) -> bool {
     widgets::banner(ui, p, Level::Error, title, message, |ui| {
         ui.add_space(8.0);
         ui.add(widgets::button(
@@ -13401,9 +13931,92 @@ fn pods_donut_card(
     });
 }
 
+fn release_setup<'a>(
+    runtime: Option<&'a tokio::runtime::Runtime>,
+    preferences: &'a Preferences,
+) -> releases::Setup<'a> {
+    releases::Setup {
+        runtime,
+        binary: preferences.helm_binary(),
+        timezone: &preferences.timezone,
+        editor_font: preferences.editor_font_pt(),
+        line_numbers: preferences.editor_line_numbers,
+    }
+}
+
+/// Whether a page lists objects of the API server, built-in or custom.
+fn page_has_objects(title_key: &'static str) -> bool {
+    kubecraft_core::resource_supported(title_key) || custom::is_page(title_key)
+}
+
 fn page_loadable(title_key: &'static str) -> bool {
-    kubecraft_core::resource_supported(title_key)
-        || matches!(title_key, "nav-releases" | "nav-charts")
+    page_has_objects(title_key) || matches!(title_key, "nav-releases" | "nav-charts")
+}
+
+/// Whether a page that uses the pod list needs the pods of all namespaces; `None` when it
+/// does not use them.
+fn pods_page_is_cluster_wide(page: Page) -> Option<bool> {
+    match page {
+        Page::Overview | Page::Resource("nav-nodes" | "nav-workloads-overview") => Some(true),
+        Page::Resource("nav-pods") => Some(false),
+        _ => None,
+    }
+}
+
+/// The namespace to pick so that a linked object shows up. Without access to all namespaces
+/// (`denied`), only its own one will do.
+fn namespace_for_link(
+    picked: Option<String>,
+    linked: Option<&str>,
+    denied: bool,
+) -> Option<String> {
+    let Some(linked) = linked else {
+        return picked;
+    };
+    if denied {
+        return Some(linked.to_owned());
+    }
+    picked.filter(|picked| picked == linked)
+}
+
+fn resources_event(
+    context: ActiveContext,
+    title_key: &'static str,
+    kind: ResourceKind,
+    request: u64,
+    result: Result<Scoped<ResourceList>, ScopedError>,
+) -> WorkerEvent {
+    match result {
+        Ok(list) => WorkerEvent::ResourcesLoaded {
+            context,
+            title_key,
+            request,
+            list,
+        },
+        Err(failure) => WorkerEvent::ResourcesFailed {
+            context,
+            title_key,
+            request,
+            message: namespaces::load_error_text(&failure, kind),
+            scope: failure.scope,
+            fell_back: failure.fell_back,
+        },
+    }
+}
+
+fn watch_health_event<T>(
+    generation: u64,
+    update: WatchUpdate<T>,
+    kind: impl Into<ResourceKind>,
+    scope: &ListScope,
+) -> WorkerEvent {
+    WorkerEvent::WatchHealth {
+        generation,
+        error: match update {
+            WatchUpdate::Failed(error) => Some(namespaces::watch_error_text(&error, kind, scope)),
+            WatchUpdate::Snapshot(_) | WatchUpdate::Recovered => None,
+        },
+    }
 }
 
 fn page_is_namespaced(page: Page) -> bool {
@@ -13533,7 +14146,7 @@ fn format_memory(bytes: f64) -> String {
     MetricUnit::Memory.format(bytes)
 }
 
-fn shorten_name(name: &str, max_chars: usize) -> String {
+pub(crate) fn shorten_name(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         name.to_owned()
     } else {
@@ -14176,15 +14789,55 @@ pub(crate) fn tone_color(p: &Palette, tone: Tone) -> Color32 {
     }
 }
 
-fn filtered_resources<'a>(
-    rows: &'a [ResourceRow],
-    namespace: Option<&str>,
-    filter: &str,
-) -> Vec<&'a ResourceRow> {
+/// The message for a cell that holds a word of Kubecraft rather than a value of the cluster.
+fn cell_message(column: &DetailLabel, cell: &ResourceCell) -> Option<&'static str> {
+    match (column, cell.text.as_str()) {
+        (DetailLabel::Key("col-scheduling"), "Enabled") => Some("scheduling-enabled"),
+        (DetailLabel::Key("col-scheduling"), "Disabled") => Some("scheduling-disabled"),
+        _ => None,
+    }
+}
+
+/// A cell as it is shown, in the language of the interface.
+fn cell_text<'a>(column: &DetailLabel, cell: &'a ResourceCell) -> Cow<'a, str> {
+    match cell_message(column, cell) {
+        Some(key) => Cow::Owned(t(key)),
+        None => Cow::Borrowed(&cell.text),
+    }
+}
+
+/// What a column of the page is sorted by: the words on screen where they are Kubecraft's own.
+fn sort_values(
+    kind: Option<&kubecraft_core::custom::CustomKind>,
+    list: &ResourceList,
+    column: &SortColumn,
+) -> Option<Vec<SortValue>> {
+    if let SortColumn::Kind(label) = column {
+        let index = list.columns.iter().position(|column| column == label)?;
+        let cells = || list.rows.iter().map(|row| row.cells.get(index));
+        if cells()
+            .flatten()
+            .any(|cell| cell_message(label, cell).is_some())
+        {
+            let value = |cell: Option<&ResourceCell>| {
+                cell.map_or(SortValue::Missing, |cell| {
+                    SortValue::text(&cell_text(label, cell))
+                })
+            };
+            return Some(cells().map(value).collect());
+        }
+    }
+    kubecraft_core::sort::resource_values(kind, list, column)
+}
+
+/// The positions of the rows that pass the filters.
+fn filtered_resources(list: &ResourceList, namespace: Option<&str>, filter: &str) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
-    rows.iter()
-        .filter(|row| namespace.is_none_or(|wanted| row.namespace.as_deref() == Some(wanted)))
-        .filter(|row| {
+    list.rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| namespace.is_none_or(|wanted| row.namespace.as_deref() == Some(wanted)))
+        .filter(|(_, row)| {
             query.is_empty()
                 || row.name.to_lowercase().contains(&query)
                 || row
@@ -14192,11 +14845,13 @@ fn filtered_resources<'a>(
                     .as_ref()
                     .is_some_and(|namespace| namespace.to_lowercase().contains(&query))
                 || row.age.to_lowercase().contains(&query)
-                || row
-                    .cells
+                || list
+                    .columns
                     .iter()
-                    .any(|cell| cell.text.to_lowercase().contains(&query))
+                    .zip(&row.cells)
+                    .any(|(key, cell)| cell_text(key, cell).to_lowercase().contains(&query))
         })
+        .map(|(index, _)| index)
         .collect()
 }
 
@@ -14216,209 +14871,128 @@ fn column_width(key: &str) -> f32 {
 fn resources_table(
     ui: &mut egui::Ui,
     p: &Palette,
-    columns: &[&'static str],
-    namespaced: bool,
-    has_age: bool,
-    rows: &[&ResourceRow],
+    page: &'static str,
+    list: &ResourceList,
+    tables: &mut Tables,
     selected: Option<&ResourceKey>,
 ) -> Option<ResourceKey> {
-    const PAD: f32 = 16.0;
-    let mut other: Vec<(&'static str, f32)> = Vec::new();
-    if namespaced {
-        other.push(("col-namespace", 150.0));
+    let mut columns = vec![Column::new(SortColumn::Name, t("col-name"), 180.0)];
+    if list.namespaced {
+        columns.push(Column::new(
+            SortColumn::Namespace,
+            t("col-namespace"),
+            150.0,
+        ));
     }
-    for key in columns {
-        other.push((*key, column_width(key)));
+    for (index, label) in list.columns.iter().enumerate() {
+        let width = match label {
+            DetailLabel::Key(key) => column_width(key),
+            DetailLabel::Name(name) => custom::column_width(name, index, &list.rows),
+        };
+        let key = SortColumn::Kind(label.clone());
+        columns.push(Column::new(key, details::label_text(label), width));
     }
-    if has_age {
-        other.push(("col-age", 70.0));
+    if list.has_age {
+        columns.push(Column::new(SortColumn::Age, t("col-age"), 70.0));
     }
-    let fixed: f32 = other.iter().map(|(_, width)| *width).sum();
-    let table_width = ui.available_width().max(PAD * 2.0 + 180.0 + fixed);
-    let name_width = (table_width - PAD * 2.0 - fixed).max(180.0);
-
-    let mut clicked = None;
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(table_width);
-            ui.set_max_width(table_width);
-
-            let headings: Vec<String> = std::iter::once(t("col-name"))
-                .chain(other.iter().map(|(key, _)| t(key)))
-                .collect();
-            let widths: Vec<f32> = std::iter::once(name_width)
-                .chain(other.iter().map(|(_, width)| *width))
-                .collect();
-            let header_rect = widgets::table_header(ui, p, table_width);
-            {
-                let mut x = header_rect.left() + PAD;
-                for (heading, width) in headings.iter().zip(&widths) {
-                    let cell = Rect::from_min_size(
-                        pos2(x, header_rect.top()),
-                        vec2(*width, header_rect.height()),
-                    );
-                    widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
-                    x += width;
-                }
-            }
-
-            if rows.is_empty() {
-                widgets::empty_state(ui, p, emoji::SEARCH, &t("no-resources"));
-                return;
-            }
-
-            for (index, row) in rows.iter().enumerate() {
-                let is_selected = selected.is_some_and(|(namespace, name)| {
-                    namespace == &row.namespace && name == &row.name
-                });
-                let (rect, response) =
-                    widgets::table_row(ui, p, table_width, index, is_selected, &row.name);
-                let name_color = p.text_accent;
-                let mut x = rect.left() + PAD;
-                let mut column = 0;
-                let mut draw = |text: &str, color: Color32, width: f32| {
-                    let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
-                    widgets::cell(ui, rect, cell, text, color);
-                    x += width;
-                };
-                draw(&row.name, name_color, widths[column]);
-                column += 1;
-                if namespaced {
-                    draw(
-                        row.namespace.as_deref().unwrap_or("—"),
-                        p.text_primary,
-                        widths[column],
-                    );
-                    column += 1;
-                }
-                for (cell_index, _) in columns.iter().enumerate() {
-                    if let Some(cell) = row.cells.get(cell_index) {
-                        draw(
-                            &tone_text(&cell.text, cell.tone),
-                            tone_color(p, cell.tone),
-                            widths[column],
-                        );
-                    }
-                    column += 1;
-                }
-                if has_age {
-                    draw(&row.age, p.text_primary, widths[column]);
-                }
-                if response.clicked() {
-                    clicked = Some((row.namespace.clone(), row.name.clone()));
-                }
-            }
-        });
-    clicked
+    let table = Table {
+        page,
+        columns: &columns,
+        // Helm pages have no objects to act on.
+        selectable: custom::is_page(page) || resource_def(page).is_some(),
+        empty: (emoji::SEARCH, t("no-resources")),
+    };
+    let clicked = tables.show(ui, p, &table, |index| {
+        let row = &list.rows[index];
+        let mut cells = vec![(row.name.as_str().into(), p.text_accent)];
+        if list.namespaced {
+            let namespace = row.namespace.as_deref().unwrap_or("—");
+            cells.push((namespace.into(), p.text_primary));
+        }
+        for (index, label) in list.columns.iter().enumerate() {
+            cells.push(row.cells.get(index).map_or_else(
+                || ("".into(), p.text_primary),
+                |cell| {
+                    (
+                        tone_text(&cell_text(label, cell), cell.tone).into(),
+                        tone_color(p, cell.tone),
+                    )
+                },
+            ));
+        }
+        if list.has_age {
+            cells.push((row.age.as_str().into(), p.text_primary));
+        }
+        Row {
+            label: row.name.clone(),
+            open: selected
+                .is_some_and(|(namespace, name)| namespace == &row.namespace && name == &row.name),
+            cells,
+        }
+    })?;
+    let row = list.rows.get(clicked)?;
+    Some((row.namespace.clone(), row.name.clone()))
 }
 
-fn filtered_pods<'a>(pods: &'a [PodRow], namespace: Option<&str>, filter: &str) -> Vec<&'a PodRow> {
+fn filtered_pods(pods: &[PodRow], namespace: Option<&str>, filter: &str) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
     pods.iter()
-        .filter(|pod| namespace.is_none_or(|wanted| pod.namespace == wanted))
-        .filter(|pod| {
+        .enumerate()
+        .filter(|(_, pod)| namespace.is_none_or(|wanted| pod.namespace == wanted))
+        .filter(|(_, pod)| {
             query.is_empty()
                 || pod.name.to_lowercase().contains(&query)
                 || pod.namespace.to_lowercase().contains(&query)
                 || pod.phase.to_lowercase().contains(&query)
                 || pod.node.to_lowercase().contains(&query)
         })
+        .map(|(index, _)| index)
         .collect()
 }
 
 fn pods_table(
     ui: &mut egui::Ui,
     p: &Palette,
-    pods: &[&PodRow],
+    pods: &[PodRow],
+    tables: &mut Tables,
     selected: Option<&PodKey>,
 ) -> Option<PodKey> {
-    const PAD: f32 = 16.0;
-    const MIN_TABLE_WIDTH: f32 = 900.0;
-    let widths = [170.0_f32, 70.0, 110.0, 80.0, 170.0, 70.0];
-    let table_width = ui.available_width().max(MIN_TABLE_WIDTH);
-    let name_width = (table_width - PAD * 2.0 - widths.iter().sum::<f32>()).max(160.0);
-    let column_widths = [
-        name_width, widths[0], widths[1], widths[2], widths[3], widths[4], widths[5],
+    let kind = |key| SortColumn::Kind(DetailLabel::Key(key));
+    let columns = [
+        Column::new(SortColumn::Name, t("pod-name"), 160.0),
+        Column::new(SortColumn::Namespace, t("pod-namespace"), 150.0),
+        Column::new(kind("pod-ready"), t("pod-ready"), 70.0),
+        Column::new(kind("pod-status"), t("pod-status"), 110.0),
+        Column::new(kind("pod-restarts"), t("pod-restarts"), 100.0),
+        Column::new(kind("pod-node"), t("pod-node"), 170.0),
+        Column::new(SortColumn::Age, t("pod-age"), 70.0),
     ];
-    let headings = [
-        t("pod-name"),
-        t("pod-namespace"),
-        t("pod-ready"),
-        t("pod-status"),
-        t("pod-restarts"),
-        t("pod-node"),
-        t("pod-age"),
-    ];
-
-    let mut clicked = None;
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(table_width);
-            ui.set_max_width(table_width);
-
-            let header_rect = widgets::table_header(ui, p, table_width);
-            {
-                let mut x = header_rect.left() + PAD;
-                for (heading, width) in headings.iter().zip(column_widths) {
-                    let cell = Rect::from_min_size(
-                        pos2(x, header_rect.top()),
-                        vec2(width, header_rect.height()),
-                    );
-                    widgets::cell(ui, header_rect, cell, heading, p.table_header_color);
-                    x += width;
-                }
-            }
-
-            if pods.is_empty() {
-                widgets::empty_state(ui, p, crate::nav::emoji("nav-pods"), &t("no-pods"));
-                return;
-            }
-
-            for (index, pod) in pods.iter().enumerate() {
-                let is_selected = selected.is_some_and(|(namespace, name)| {
-                    namespace == &pod.namespace && name == &pod.name
-                });
-                let pod_label = format!("{}/{}, {}", pod.namespace, pod.name, pod.phase);
-                let (rect, response) =
-                    widgets::table_row(ui, p, table_width, index, is_selected, &pod_label);
-                let name_color = p.text_accent;
-                let mut x = rect.left() + PAD;
-                let restarts = pod.restarts.to_string();
-                let cells = [
-                    pod.name.as_str(),
-                    pod.namespace.as_str(),
-                    pod.ready.as_str(),
-                    pod.phase.as_str(),
-                    restarts.as_str(),
-                    pod.node.as_str(),
-                    pod.age.as_str(),
-                ];
-                for (column, cell_text) in cells.iter().enumerate() {
-                    let width = column_widths[column];
-                    let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
-                    if column == 3 {
-                        let color = p.phase_color(&pod.phase);
-                        let status =
-                            widgets::with_emoji(widgets::phase_emoji(cell_text), cell_text);
-                        widgets::cell(ui, rect, cell, &status, color);
-                    } else {
-                        let color = if column == 0 {
-                            name_color
-                        } else {
-                            p.text_primary
-                        };
-                        widgets::cell(ui, rect, cell, cell_text, color);
-                    }
-                    x += width;
-                }
-                if response.clicked() {
-                    clicked = Some((pod.namespace.clone(), pod.name.clone()));
-                }
-            }
-        });
-    clicked
+    let table = Table {
+        page: "nav-pods",
+        columns: &columns,
+        selectable: true,
+        empty: (crate::nav::emoji("nav-pods"), t("no-pods")),
+    };
+    let clicked = tables.show(ui, p, &table, |index| {
+        let pod = &pods[index];
+        let status = widgets::with_emoji(widgets::phase_emoji(&pod.phase), &pod.phase);
+        Row {
+            label: format!("{}/{}, {}", pod.namespace, pod.name, pod.phase),
+            open: selected
+                .is_some_and(|(namespace, name)| namespace == &pod.namespace && name == &pod.name),
+            cells: vec![
+                (pod.name.as_str().into(), p.text_accent),
+                (pod.namespace.as_str().into(), p.text_primary),
+                (pod.ready.as_str().into(), p.text_primary),
+                (status.into(), p.phase_color(&pod.phase)),
+                (pod.restarts.to_string().into(), p.text_primary),
+                (pod.node.as_str().into(), p.text_primary),
+                (pod.age.as_str().into(), p.text_primary),
+            ],
+        }
+    })?;
+    let pod = pods.get(clicked)?;
+    Some((pod.namespace.clone(), pod.name.clone()))
 }
 
 fn forward_button(p: &Palette, existing: bool) -> egui::Button<'static> {
@@ -14594,16 +15168,379 @@ fn detail_section(
 mod tests {
     use super::*;
 
+    /// Runs the test `name` again in a process without the configuration of the user, and
+    /// returns whether this is that process.
+    #[cfg(unix)]
+    fn isolated(name: &str) -> bool {
+        const MARK: &str = "KUBECRAFT_ISOLATED_TEST";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let home = std::env::temp_dir().join(format!("kubecraft-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("temp dir");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &format!("app::tests::{name}"), "--nocapture"])
+            .env_clear()
+            .env("HOME", &home)
+            .env("KUBECONFIG", home.join("none"))
+            .env(MARK, "1")
+            .output();
+        let _ = std::fs::remove_dir_all(&home);
+        let output = output.expect("run the test");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// An application with a context that no cluster answers for, showing `page`.
+    #[cfg(unix)]
+    fn offline_app(ctx: &egui::Context, page: &'static str) -> KubecraftApp {
+        let options = StartOptions {
+            kubeconfig_path: None,
+            language: None,
+            page: None,
+            theme_override: None,
+            preferences: Preferences::default(),
+            preferences_error: None,
+            restart: RestartSlot::default(),
+        };
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = KubecraftApp::new(&cc, options);
+        assert!(app.contexts.is_empty() && app.selected.is_none());
+        app.selected = Some(ActiveContext {
+            name: "test".to_owned(),
+            source: ContextSource::File(PathBuf::from("/nonexistent/kubeconfig")),
+        });
+        app.page = Page::Resource(page);
+        app.namespace_filter = Some("shop".to_owned());
+        app
+    }
+
+    #[cfg(unix)]
+    fn link_to(title_key: &'static str, namespace: &str, name: &str) -> ResourceLink {
+        ResourceLink {
+            title_key,
+            namespace: Some(namespace.to_owned()),
+            name: name.to_owned(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_pod_list_does_not_close_the_opened_pod() {
+        if !isolated("a_late_pod_list_does_not_close_the_opened_pod") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = offline_app(&ctx, "nav-pods");
+        app.start_load(&ctx);
+        let (request, generation) = (app.load_request, app.watch_generation);
+        let shop = || vec![row("api", "shop", "Running")];
+        let listed = |request, pods, namespace: &str| WorkerEvent::Loaded {
+            request,
+            pods: Scoped {
+                value: pods,
+                scope: ListScope::Namespace(namespace.to_owned()),
+                fell_back: false,
+            },
+        };
+
+        app.open_object(link_to("nav-pods", "dev", "api"), true);
+        let opened = Some(("dev".to_owned(), "api".to_owned()));
+        app.tx.send(listed(request, shop(), "shop")).expect("open");
+        let watched = WorkerEvent::PodsWatched {
+            generation,
+            pods: shop(),
+        };
+        app.tx.send(watched).expect("open");
+        app.drain_events(&ctx);
+        assert_eq!(app.selected_pod, opened);
+
+        app.ensure_pods_scope(&ctx);
+        let pods = vec![row("api", "dev", "Running")];
+        let answer = listed(app.load_request, pods, "dev");
+        app.tx.send(answer).expect("open");
+        app.drain_events(&ctx);
+        assert!(matches!(&app.connection, LoadState::Ready(pods) if pods.len() == 1));
+        assert_eq!(app.selected_pod, opened);
+
+        // Nothing is thrown away when the pods already cover the object.
+        let request = app.load_request;
+        app.open_object(link_to("nav-pods", "dev", "api"), true);
+        assert_eq!(app.load_request, request);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_or_old_list_does_not_close_the_opened_resource() {
+        if !isolated("a_late_or_old_list_does_not_close_the_opened_resource") {
+            return;
+        }
+        const KEY: &str = "nav-deployments";
+        let ctx = egui::Context::default();
+        let mut app = offline_app(&ctx, KEY);
+        app.ensure_resource_load(&ctx);
+        let list = |objects: &[(&str, &str)]| ResourceList {
+            columns: Vec::new(),
+            namespaced: true,
+            has_age: true,
+            rows: objects
+                .iter()
+                .map(|(namespace, name)| ResourceRow {
+                    name: (*name).to_owned(),
+                    namespace: Some((*namespace).to_owned()),
+                    age: String::new(),
+                    cells: Vec::new(),
+                    raw: serde_json::Value::Null,
+                })
+                .collect(),
+        };
+        let listed = |app: &KubecraftApp, request, list, namespace: &str| {
+            let event = WorkerEvent::ResourcesLoaded {
+                context: app.selected.clone().expect("a context"),
+                title_key: KEY,
+                request,
+                list: Scoped {
+                    value: list,
+                    scope: ListScope::Namespace(namespace.to_owned()),
+                    fell_back: false,
+                },
+            };
+            app.tx.send(event).expect("open");
+        };
+        let key = |namespace: &str, name: &str| Some((Some(namespace.to_owned()), name.to_owned()));
+
+        // The list of the previous namespace answers after the object was picked.
+        let (request, generation) = (app.resource_request, app.watch_generation);
+        app.open_object(link_to(KEY, "dev", "api"), true);
+        listed(&app, request, list(&[("shop", "api")]), "shop");
+        let watched = WorkerEvent::ResourceWatched {
+            generation,
+            title_key: KEY,
+            list: list(&[("shop", "api")]),
+        };
+        app.tx.send(watched).expect("open");
+        app.drain_events(&ctx);
+        app.ensure_resource_load(&ctx);
+        let request = app.resource_request;
+        listed(&app, request, list(&[("dev", "api")]), "dev");
+        app.drain_events(&ctx);
+        assert_eq!(app.selected_resource, key("dev", "api"));
+
+        // The list on screen is used when it has the object, and read again when it has not.
+        app.open_object(link_to(KEY, "dev", "api"), true);
+        assert_eq!(app.resource_request, request);
+        app.open_object(link_to(KEY, "dev", "new"), true);
+        assert_eq!(app.selected_resource, None);
+        app.ensure_resource_load(&ctx);
+        assert!(matches!(app.resource_load, ResourceLoad::Loading));
+        let both = list(&[("dev", "api"), ("dev", "new")]);
+        listed(&app, app.resource_request, both, "dev");
+        app.drain_events(&ctx);
+        assert_eq!(app.selected_resource, key("dev", "new"));
+    }
+
+    /// An application with unsaved edits on the Config Map `shop/cfg`.
+    #[cfg(unix)]
+    fn editing_app(ctx: &egui::Context) -> KubecraftApp {
+        const KEY: &str = "nav-configmaps";
+        let mut app = offline_app(ctx, KEY);
+        app.namespace_filter = None;
+        app.resource_key = Some(KEY);
+        app.selected_resource = Some((Some("shop".to_owned()), "cfg".to_owned()));
+        let raw = serde_json::json!({
+            "metadata": {
+                "name": "cfg", "namespace": "shop", "uid": "uid-1", "resourceVersion": "7"
+            },
+            "data": {"key": "old"}
+        });
+        app.yaml.sync(
+            kubecraft_core::edit::EditTarget {
+                kind: KEY.into(),
+                namespace: Some("shop".to_owned()),
+                name: "cfg".to_owned(),
+            },
+            Live::Present(&raw),
+        );
+        app.yaml.buffer = app.yaml.buffer.replace("old", "mine");
+        assert!(app.yaml.busy());
+        app
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsaved_edits_hold_every_way_out() {
+        if !isolated("unsaved_edits_hold_every_way_out") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let other = || ActiveContext {
+            name: "other".to_owned(),
+            source: ContextSource::File(PathBuf::from("/nonexistent/other")),
+        };
+        type Exit<'a> = (&'a str, Box<dyn Fn(&mut KubecraftApp) + 'a>);
+        let exits: Vec<Exit<'_>> = vec![
+            (
+                "search or link",
+                Box::new(|app| app.open_object(link_to("nav-secrets", "dev", "x"), true)),
+            ),
+            (
+                "link on the same page",
+                Box::new(|app| app.open_link(link_to("nav-configmaps", "dev", "x"))),
+            ),
+            ("page", Box::new(|app| app.open_page(Page::Overview))),
+            ("back", Box::new(|app| app.go_back())),
+            ("forward", Box::new(|app| app.go_forward())),
+            ("context", Box::new(|app| app.open_context(&ctx, other()))),
+            ("reload", Box::new(|app| app.reload_contexts(&ctx))),
+        ];
+        for (name, exit) in &exits {
+            let mut app = editing_app(&ctx);
+            app.back_stack.push(Page::Overview);
+            app.forward_stack.push(Page::Overview);
+            let (request, page) = (app.resource_request, app.page);
+            exit(&mut app);
+            assert!(app.pending_leave.is_some(), "{name}");
+            assert!(app.yaml.buffer.contains("mine"), "{name}");
+            assert!(app.selected_resource.is_some(), "{name}");
+            assert!(app.page == page && app.namespace_filter.is_none(), "{name}");
+            assert_eq!(app.resource_request, request, "{name}");
+
+            app.finish_leave(&ctx, false);
+            assert!(app.pending_leave.is_none() && app.yaml.busy(), "{name}");
+
+            exit(&mut app);
+            app.finish_leave(&ctx, true);
+            assert!(app.pending_leave.is_none(), "{name}: asked twice");
+            assert!(!app.yaml.busy(), "{name}");
+            let edited = Some((Some("shop".to_owned()), "cfg".to_owned()));
+            assert!(app.selected_resource != edited, "{name}: did not leave");
+        }
+
+        // Opening the edited object is no way out.
+        let mut app = editing_app(&ctx);
+        app.open_object(link_to("nav-configmaps", "shop", "cfg"), true);
+        assert!(app.pending_leave.is_none() && app.yaml.busy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_survive_a_deletion_and_lists_without_the_object() {
+        if !isolated("edits_survive_a_deletion_and_lists_without_the_object") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = editing_app(&ctx);
+        let selected = app.selected_resource.clone();
+        // What a bulk deletion does in the end: the list is read again without the object.
+        app.start_resource_load(&ctx, "nav-configmaps");
+        assert_eq!(app.selected_resource, selected);
+        let empty = || ResourceList {
+            columns: Vec::new(),
+            namespaced: true,
+            has_age: true,
+            rows: Vec::new(),
+        };
+        let loaded = WorkerEvent::ResourcesLoaded {
+            context: app.selected.clone().expect("a context"),
+            title_key: "nav-configmaps",
+            request: app.resource_request,
+            list: Scoped {
+                value: empty(),
+                scope: ListScope::Cluster,
+                fell_back: false,
+            },
+        };
+        app.tx.send(loaded).expect("open");
+        let watched = WorkerEvent::ResourceWatched {
+            generation: app.watch_generation,
+            title_key: "nav-configmaps",
+            list: empty(),
+        };
+        app.tx.send(watched).expect("open");
+        app.drain_events(&ctx);
+        assert!(matches!(app.resource_load, ResourceLoad::Ready(_)));
+        assert_eq!(app.selected_resource, selected);
+        assert!(app.yaml.buffer.contains("mine"));
+
+        // The kind itself may go as well.
+        app.clear_resource_list();
+        assert_eq!(app.selected_resource, selected);
+        assert!(app.yaml.buffer.contains("mine"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_creation_is_only_lost_when_the_user_agrees() {
+        if !isolated("a_creation_is_only_lost_when_the_user_agrees") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = editing_app(&ctx);
+        app.yaml.reset();
+        app.open_create();
+        assert!(app.create.is_open());
+        assert!(!app.hold_unsaved(|| Leave::Back), "nothing typed yet");
+        app.create.type_text("mine: 1\n");
+
+        assert!(app.hold_unsaved(|| Leave::CloseWindow));
+        app.finish_leave(&ctx, true);
+        // Another question may still keep the window, and the text with it.
+        assert!(app.create.dirty());
+        assert!(!app.hold_unsaved(|| Leave::CloseWindow));
+        app.create.type_text("more: 2\n");
+        assert!(app.hold_unsaved(|| Leave::CloseWindow), "newer text");
+        app.finish_leave(&ctx, false);
+        assert!(app.create.dirty());
+
+        assert!(app.hold_unsaved(|| Leave::Back));
+        app.finish_leave(&ctx, true);
+        assert!(!app.create.is_open());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_are_only_lost_when_the_window_really_closes() {
+        if !isolated("edits_are_only_lost_when_the_window_really_closes") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = editing_app(&ctx);
+        assert!(app.hold_unsaved(|| Leave::CloseWindow));
+        app.finish_leave(&ctx, true);
+        // The next close request passes on to the other questions, which may keep the window.
+        assert!(!app.hold_unsaved(|| Leave::CloseWindow));
+        assert!(app.yaml.buffer.contains("mine"));
+        assert!(
+            app.hold_unsaved(|| Leave::Back),
+            "only closing was agreed to"
+        );
+        app.finish_leave(&ctx, false);
+        app.close_cancelled();
+        assert!(app.hold_unsaved(|| Leave::CloseWindow));
+        app.finish_leave(&ctx, true);
+        app.yaml.buffer.push_str("# more\n");
+        assert!(app.hold_unsaved(|| Leave::CloseWindow), "newer edits");
+    }
+
     fn row(name: &str, namespace: &str, phase: &str) -> PodRow {
         PodRow {
             name: name.to_owned(),
             namespace: namespace.to_owned(),
+            uid: None,
             phase: phase.to_owned(),
             ready: "1/1".to_owned(),
             restarts: 0,
             node: "node-a".to_owned(),
             age: "3d".to_owned(),
+            created: None,
             ports: Vec::new(),
+            containers: Vec::new(),
+            default_container: None,
         }
     }
 
@@ -14679,10 +15616,15 @@ mod tests {
 
     #[test]
     fn resource_filter_matches_name_namespace_and_cells() {
-        let rows = vec![
-            resource_row("api", Some("payments"), "2/2"),
-            resource_row("worker", Some("batch"), "0/1"),
-        ];
+        let rows = ResourceList {
+            columns: vec![DetailLabel::Key("col-ready")],
+            namespaced: true,
+            has_age: true,
+            rows: vec![
+                resource_row("api", Some("payments"), "2/2"),
+                resource_row("worker", Some("batch"), "0/1"),
+            ],
+        };
         assert_eq!(filtered_resources(&rows, None, "api").len(), 1);
         assert_eq!(filtered_resources(&rows, None, "payments").len(), 1);
         assert_eq!(filtered_resources(&rows, None, "0/1").len(), 1);
@@ -14691,6 +15633,86 @@ mod tests {
             filtered_resources(&rows, Some("payments"), "worker").len(),
             0
         );
+    }
+
+    #[test]
+    fn the_scheduling_words_are_messages_of_every_language() {
+        let row = |node: serde_json::Value| {
+            let def = kubecraft_core::resource_def("nav-nodes").expect("nodes");
+            let columns: Vec<_> = def.columns.iter().copied().map(DetailLabel::Key).collect();
+            (columns, (def.cells)(&node))
+        };
+        for (node, expected) in [
+            (serde_json::json!({}), "scheduling-enabled"),
+            (
+                serde_json::json!({"spec": {"unschedulable": true}}),
+                "scheduling-disabled",
+            ),
+        ] {
+            let (columns, cells) = row(node);
+            let keys: Vec<_> = columns
+                .iter()
+                .zip(&cells)
+                .filter_map(|(column, cell)| cell_message(column, cell))
+                .collect();
+            assert_eq!(keys, [expected]);
+            for language in kubecraft_l10n::offered_languages() {
+                let catalog = std::fs::read_to_string(format!(
+                    "{}/../kubecraft-l10n/locales/{language}/columns.ftl",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .expect("catalog");
+                let line = format!("{expected} = ");
+                assert!(catalog.lines().any(|text| text.starts_with(&line)));
+            }
+        }
+        // The same word in another column is a value of the cluster.
+        let cell = &resource_row("a", None, "Enabled").cells[0];
+        assert_eq!(cell_message(&DetailLabel::Key("col-status"), cell), None);
+        // So is a column that a custom resource names like ours.
+        let own = DetailLabel::Name("col-scheduling".to_owned());
+        assert_eq!(cell_message(&own, cell), None);
+        assert_eq!(cell_text(&own, cell), "Enabled");
+    }
+
+    #[test]
+    fn translated_cells_sort_by_the_words_on_screen() {
+        let label = DetailLabel::Key("col-scheduling");
+        let list = ResourceList {
+            columns: vec![label.clone()],
+            namespaced: false,
+            has_age: true,
+            rows: vec![
+                resource_row("a", None, "Enabled"),
+                resource_row("b", None, "Disabled"),
+            ],
+        };
+        let words = ["scheduling-enabled", "scheduling-disabled"];
+        assert_eq!(
+            sort_values(None, &list, &SortColumn::Kind(label)),
+            Some(words.map(|key| SortValue::text(&t(key))).to_vec())
+        );
+    }
+
+    #[test]
+    fn a_node_row_is_only_replaced_by_a_later_version() {
+        let row = |version: &str, cordoned: bool| ResourceRow {
+            raw: serde_json::json!({
+                "metadata": {"uid": "a", "resourceVersion": version},
+                "spec": {"unschedulable": cordoned}
+            }),
+            ..resource_row("worker-1", None, "")
+        };
+        for (shown, answer, replaced) in [
+            ("99", "100", true),
+            ("100", "99", false),
+            ("100", "100", false),
+            ("100", "unknown", false),
+        ] {
+            let mut rows = vec![row(shown, false)];
+            replace_row(&mut rows, row(answer, true));
+            assert_eq!(rows[0].raw["spec"]["unschedulable"], replaced, "{answer}");
+        }
     }
 
     #[test]
@@ -14715,6 +15737,37 @@ mod tests {
         same_generation.raw["status"] = serde_json::json!({"readyReplicas": 0});
         replace_row(&mut rows, same_generation);
         assert!(rows[1].raw.get("status").is_none());
+    }
+
+    #[test]
+    fn links_pick_a_namespace_that_shows_the_object() {
+        let picked = || Some("shop".to_owned());
+        assert_eq!(namespace_for_link(picked(), Some("shop"), false), picked());
+        assert_eq!(namespace_for_link(picked(), Some("batch"), false), None);
+        assert_eq!(namespace_for_link(picked(), None, false), picked());
+        assert_eq!(namespace_for_link(None, Some("batch"), false), None);
+        // Going back to all namespaces would fail without cluster-wide rights.
+        assert_eq!(
+            namespace_for_link(None, Some("batch"), true).as_deref(),
+            Some("batch")
+        );
+    }
+
+    #[test]
+    fn cluster_pages_keep_using_every_namespace() {
+        assert_eq!(pods_page_is_cluster_wide(Page::Overview), Some(true));
+        assert_eq!(
+            pods_page_is_cluster_wide(Page::Resource("nav-nodes")),
+            Some(true)
+        );
+        assert_eq!(
+            pods_page_is_cluster_wide(Page::Resource("nav-pods")),
+            Some(false)
+        );
+        assert_eq!(
+            pods_page_is_cluster_wide(Page::Resource("nav-services")),
+            None
+        );
     }
 
     #[test]
@@ -14817,6 +15870,29 @@ mod tests {
         assert!(!extension_event_current(2, Some(&context_a), 1, &context_a));
         assert!(!extension_event_current(2, Some(&context_b), 2, &context_a));
         assert!(!extension_event_current(2, None, 2, &context_a));
+    }
+
+    #[test]
+    fn pods_of_one_namespace_are_not_cluster_totals() {
+        let mut snapshot = MetricsSnapshot {
+            pod_resources: vec![kubecraft_core::PodResources {
+                name: "api-1".to_owned(),
+                namespace: "shop".to_owned(),
+                node: Some("node-a".to_owned()),
+                phase: "Running".to_owned(),
+                cpu_request_millicores: 250.0,
+                cpu_limit_millicores: Some(500.0),
+                memory_request_bytes: 2000.0,
+                memory_limit_bytes: Some(4000.0),
+            }],
+            ..MetricsSnapshot::default()
+        };
+        assert_eq!(cluster_totals(&snapshot, None).cpu_requests, Some(250.0));
+        snapshot.pod_scope = ListScope::Namespace("shop".to_owned());
+        let totals = cluster_totals(&snapshot, None);
+        assert_eq!(totals.cpu_requests, None);
+        assert_eq!(totals.cpu_limits, None);
+        assert_eq!(totals.pods_usage, None);
     }
 
     #[test]

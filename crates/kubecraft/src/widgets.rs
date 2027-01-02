@@ -30,6 +30,8 @@ pub mod emoji {
     pub const RUN: &str = "▶";
     pub const PAUSE: &str = "⏸";
     pub const TRIGGER: &str = "⚡";
+    pub const CORDON: &str = "⛔";
+    pub const DRAIN: &str = "⏬";
     pub const SAVE: &str = "💾";
     pub const OPEN_FILE: &str = "📂";
     pub const UNDO: &str = "↩";
@@ -77,6 +79,8 @@ pub mod emoji {
         RUN,
         PAUSE,
         TRIGGER,
+        CORDON,
+        DRAIN,
         SAVE,
         OPEN_FILE,
         UNDO,
@@ -904,6 +908,8 @@ mod tests {
                 navigation.push((item.title_key, crate::nav::emoji(item.title_key)));
             }
         }
+        let custom = "crd/example.test/widgets";
+        navigation.push((custom, crate::nav::emoji(custom)));
         let shared = emoji::ALL.iter().map(|value| ("shared", *value));
         let mut missing = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

@@ -16,6 +16,7 @@ pub struct TerminalRequest {
     pub context: String,
     pub namespace: String,
     pub pod: String,
+    /// `None` uses the default container of the pod.
     pub container: Option<String>,
     /// Shell executable to run inside the container; empty uses `/bin/sh`.
     pub shell: String,
@@ -66,8 +67,18 @@ pub async fn run_terminal(
         .stdout(true)
         .stderr(false)
         .tty(true);
-    if let Some(container) = &request.container {
-        params = params.container(container.clone());
+    let container = match request.container.clone() {
+        Some(container) => Some(container),
+        None => match crate::containers::read_pod(&api, &request.pod).await {
+            Ok(pod) => pod.as_ref().and_then(crate::containers::default_container),
+            Err(error) => {
+                output(TerminalEvent::Closed(Some(error.to_string())));
+                return;
+            }
+        },
+    };
+    if let Some(container) = container {
+        params = params.container(container);
     }
     let shell = requested_shell(&request.shell);
     let mut process = match api.exec(&request.pod, [shell], &params).await {

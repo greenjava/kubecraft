@@ -53,12 +53,18 @@ Colour never carries a meaning alone: statuses have a mark (`widgets::phase_emoj
 | Waiting, nothing to show | `loading`, `empty_state` |
 | Modal | `dialog` and `dialog_actions`: Cancel, then the main action at the far right |
 | Navigation row, menu or list row, dock tab | `nav_row`, `list_row`, `dock_tab` |
-| Tables | `table_header`, `table_row`, `cell` |
+| Resource table with sorting and selection | `table::Tables::show` with a `Table` and one `Row` per object |
+| Other tables | `table_header`, `table_row`, `cell` |
 
 ## Keyboard and screen readers
 
 - Every control can be reached with Tab and used with Enter or Space, and shows `focus_ring`.
 - A hand-painted control reports its role and name with `widget_info`; the shared components
   already do. A target inside a row, such as a pin or a close button, is a control of its own.
-- Escape closes dialogs. A click outside does not, so forms are not lost.
-- Ctrl+K (Cmd+K on macOS) goes to the sidebar search, except in a terminal, where shells use it.
+- A sorted heading says its direction in its name, as not every platform reports the sort
+  direction of a column. Lists of more than 200 rows only expose the rows near the visible ones.
+- Escape closes dialogs, except while an action on several objects runs: that one has a Stop
+  button. A click outside does not, so forms are not lost.
+- Ctrl+K (Cmd+K on macOS) opens the search, except in a terminal, where shells use it.
+- In the search the field keeps the focus: arrows move the selected line, which is announced as
+  its active descendant.

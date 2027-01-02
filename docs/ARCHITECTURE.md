@@ -62,6 +62,84 @@ one definition and its extractor. Pods keep a typed model for their dedicated ta
 Cells carry a semantic `Tone` for status colours. Secret cells expose only type and key
 count, never values.
 
+## Custom resources
+
+`kubecraft-core::custom` covers the kinds that a cluster defines. `watch_custom_kinds` runs
+`watch_objects` over the definitions, 50 at a time, and keeps one small `CustomKind` of each
+(group, version, kind, plural, scope and columns); schemas are skipped while an answer is
+read. At most 5000 kinds and 24 columns per kind are kept. The version is the stored one if
+it is served, otherwise the one Kubernetes would prefer. When listing definitions is
+Forbidden, the kinds come from API discovery instead: every version of every group that
+Kubernetes does not own, each kind in the version its group prefers among those that have it,
+without columns, read again every five minutes. Versions that do not answer keep the kinds
+known before, and are asked again after 30 seconds, then less and less often.
+
+Pages are `&'static str` keys everywhere, so a custom page is an interned key,
+`crd/<group>/<plural>`, without the version. It is what favorites store and what the back and
+forward history holds, and it stays valid in a context without that definition: the page then
+says so and opens once the definition appears. `ResourceKind` is a built-in page key or a
+`CustomKind` and has the requests about it (`list`, `watch`, `details`, `replace` and
+`delete`), so callers do not tell them apart. `resource_def` only knows built-in kinds, and
+extensions and the MCP server remain limited to those.
+
+`kubecraft-core::printer` evaluates the printer columns with a bounded JSONPath subset.
+`details/custom.rs` in the core shows conditions as a table and flattens `spec`, `status` and
+other fields into dotted names, with a YAML block for what is nested deeper. The drawer adds
+events but no related objects, because nothing tells how a custom kind refers to others.
+
+In the app, `crates/kubecraft/src/custom.rs` starts the definition watch when something first
+shows custom kinds and stops it with the context. It compares the kind a list was requested
+with to the current one: a new version or other columns load the list again and keep the
+selection, and a removed definition closes the list, its watch and the drawer, unless that has
+unsaved edits. YAML without edits follows the new version; edited YAML stays, with a warning and
+a button to reload it.
+
+## Sorting, selection and bulk actions
+
+`kubecraft-core::sort` turns a column into one `SortValue` per row. Ages and dates are read from
+the object, since their cells are rounded; the other cells are parsed. Version and chart columns
+have a fixed type, and any other column is a number, quantity, duration, percentage, ratio or
+version only if all of its values are. Everything else is text, compared with the numbers inside
+it. A sort names its column (`SortColumn`), so it survives a custom resource definition that
+changes its columns; while the column is missing the default order is used.
+
+`crates/kubecraft/src/table.rs` draws the pod table and the generic one. `Tables::refresh`
+filters and sorts only when the list, filter, namespace or sort changed, and keeps positions in
+the list; the code that stores a new list or edits its rows has to call `list_changed`. Above 200
+rows only those near the visible ones are drawn. The selection is a set of `ObjectId`s (namespace,
+name and UID): each new list drops the ones that are gone, and another context, page or namespace
+clears it.
+
+`kubecraft-core::bulk` runs one `BulkAction` on many objects of a `ResourceKind`, eight at a time
+with 30 seconds each, and reports every result by position. Requests carry the UID, so an object
+recreated under the same name is reported as replaced and not touched; an object without a UID is
+refused. Stopping, or opening another context, starts no further request but waits for those
+already sent.
+`crates/kubecraft/src/bulk.rs` has the bar below the table and the dialog. To add an action, such
+as a restart, add a `BulkAction` variant, its kinds in `offered`, its request in `apply` and its
+wording in `wording`; confirmation, progress, results and retry follow.
+
+## Search
+
+`kubecraft-core::search` finds objects of any `ResourceKind`. `search_kinds` lists kinds sent
+to it through a channel, six at a time and 250 objects per request, and reports the names page
+by page. It asks for `PartialObjectMetadataList` only, so the API server never sends contents
+such as the data of a Secret. Metadata still holds annotations, which can repeat a manifest.
+Each page is held in memory until it is parsed; only names and namespaces are kept after that. An
+answer over 32 MiB or a kind that takes over 30 seconds is reported as a failure.
+
+A namespaced kind that may not be listed in all namespaces is listed in the picked namespace or
+that of the kubeconfig, in the typed ones and in those the cluster lists, 20 at most.
+`KindReport` records refusals, errors and limits (10,000 objects per kind, 100,000 in total).
+`SearchIndex` keeps the names for 60 seconds and ranks them for a `Query`, so typing sends no
+request for known kinds.
+
+In the app, `crates/kubecraft/src/search.rs` asks the cluster 300 ms after the last change of
+the text, and only then starts following the custom kinds. Closing the dialog or changing the
+context aborts the requests; a generation number rejects updates that were already queued. Kinds
+read to the end stay cached when the dialog closes, but not when the context changes. When these
+namespaces change, only the kinds that were searched one namespace at a time are read again.
+
 ## Details drawer
 
 `kubecraft-core::details` describes one object for the drawer. `describe` is a pure function
@@ -125,54 +203,123 @@ still missing on Windows and macOS.
 
 ## Actions, logs and Helm
 
-`kubecraft-core::actions` deletes pods and built-in resources, patches `spec.replicas`
-for workloads, and replaces resources from edited YAML through dynamic Kubernetes APIs.
+`kubecraft-core::actions` deletes pods and built-in resources, and patches
+`spec.replicas` for workloads through dynamic Kubernetes APIs.
 
 `kubecraft-core::object_actions` holds the one-click actions of the details drawer.
 `ObjectAction::offered` maps a page and the state of an object to its actions and `run`
-performs one within 30 seconds. Changes are JSON merge patches that carry the UID of the
-object on screen, so an object recreated under the same name is refused. A rollback reads the
+performs one within 30 seconds. Changes are JSON merge patches that carry the UID of the object
+on screen, so an object recreated under the same name is refused. A rollback reads the
 Deployment and the ReplicaSets it controls, sends the difference between the two pod templates
 without the `pod-template-hash` label, with the `resourceVersion` it read, and reads again
 after a conflict. A trigger creates a Job owned by the Cron Job with the
 `cronjob.kubernetes.io/instantiate: manual` annotation. Forbidden requests name the missing
 verb, resource and namespace. `kubecraft/src/object_actions.rs` draws the action bar and the
-dialogs, runs actions on Tokio, and drops results of a context that is no longer open. To add
-an action, for another kind too, add an `ObjectAction` variant, its arms in `offered` and
-`run_with`, and its `wording`; the bar, the confirmation and the progress come with it.
+dialogs, runs actions on Tokio, and drops results of a context that is no longer open. It keeps
+track of requests in flight across context changes, so that their object is still busy when the
+user comes back. To add an action, for another kind too, add an `ObjectAction` variant, its
+arms in `offered` and `run_with`, and its `wording`; the bar, the confirmation and the progress
+come with it.
 
-`kubecraft-core::logs` fetches pod logs with a 1000-line tail. `kubecraft-core::helm` runs
-the configured Helm binary, defaulting to `helm` from `PATH` (`list --all-namespaces --all
--o json` and `repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
+`kubecraft-core::drain` drains a node. `plan` lists its pods and sorts them with the rules of
+`kubectl drain`; unlike kubectl it does not check that the DaemonSet of a pod still exists.
+`drain` cordons the node, plans again, and stops before any eviction when a pod needs a choice
+that was not made. It then sends evictions (`pods/eviction`, at most 10 at once) with the UID
+of each pod, and lists the pods of the node every 2 seconds until they are gone. Answers 429,
+502, 503 and 504, conflicts, lost connections and namespaces being deleted are tried again
+after 5 seconds, or after the delay the server asks for, up to 60; other errors fail that pod
+and the others go on. Its client does not use the retries of `kube`, which would hide the
+refusals of a PodDisruptionBudget. The time limit covers the whole drain and each request has
+30 seconds. Before each batch of 10 evictions and at the end it reads the node again, and stops
+when the node is not cordoned or has another UID. The API server cannot refuse a late uncordon
+by resource version, because cordoning a cordoned node does not change that version, so a late
+uncordon can still meet the evictions of one batch.
+
+The drain only exists in the future that `drain` returns, and sending or dropping its `stop`
+ends it. `crates/kubecraft/src/drain.rs` owns that sender, so the drain cannot outlive what
+shows it: a dialog, or a notice on every page while the dialog is hidden. Leaving the context
+drops the sender and shows how far the drain went; closing the window is held until the user
+stops the drain or keeps it. A request in flight at that moment may still take effect, which the
+dialog shows as an unknown answer.
+
+`kubecraft-core::logs` fetches pod logs with a 1000-line tail for the MCP server and
+extensions, and streams them for the Pod logs panel. Each stream writes into its own
+`LogBuffer`, bounded to 10,000 lines and 4 MiB; `crates/kubecraft/src/pod_logs.rs` drains it
+when it draws. Choosing another pod, container or context, closing the tab or hiding the
+panel drops the stream, which closes the connection and discards late output. A panel shown
+again opens a new stream from the last 1000 lines. `kubecraft-core::containers` lists the
+containers of a pod and picks the default one for logs and terminals: the
+`kubectl.kubernetes.io/default-container` annotation, otherwise the first regular container.
+
+`kubecraft-core::helm` runs
+the configured Helm binary, defaulting to `helm` from `PATH` (`list --all -o json`
+with `--all-namespaces`, or `--namespace` for a picked or fallback namespace, and
+`repo list -o json`) on Tokio's blocking pool, with a 30-second deadline,
 bounded 4 MiB per-stream output capture and process-group/job-object tree termination on
 timeout, cancellation when a newer load replaces it, or lingering output pipes, parses the
 JSON into the same `ResourceList` rows as Kubernetes resources, and surfaces a clear error
-when helm is missing. Favorites are persisted as a JSON list of sidebar keys in the user
+when helm is missing. Helm 4 dropped `list --all`, so the list is asked again without it when
+Helm rejects the flag.
+
+`kubecraft-core::helm::release` reads and changes one release; `kubecraft/src/releases.rs`
+draws its drawer and dialogs.
+
+- **Target**: every command names the context, namespace and, when one was picked, kubeconfig
+  as attached flags (`--namespace=x`), and the `HELM_*` connection variables are removed from
+  its environment. Names, revisions, chart sources and versions are checked before Helm runs,
+  so none can be read as a flag. A repository or OCI chart needs one exact version.
+- **Upgrade**: values go to an owner-only temporary file that is deleted when the command
+  ends, and replace the earlier ones (`--reset-values`). The preview is `--dry-run=server`,
+  compared with the manifest and hooks of the revision it starts from. Repositories are only
+  searched for suggestions; the source is never guessed.
+- **Concurrent changes**: upgrade and rollback read the latest revision first and stop if it
+  is not the one on screen. Another client can still write between that check and the change.
+  Uninstall has no such check.
+- **Deadlines**: 30 seconds to read, 2 minutes to preview and 10 minutes to change, with
+  `--timeout=5m0s` for each Kubernetes operation. On Unix a stopped change gets SIGTERM and 10
+  seconds to record its failure before its process group is killed; on Windows it is killed at
+  once. Either way the result is reported as uncertain. Closing the window stops it too.
+- **Secrets**: values and manifests are never logged. `mask_secrets` hides the data of Secrets,
+  at any depth, and any document that cannot be parsed. It writes documents that hold a Secret
+  again, without their comments and with another layout; the others stay as they are. Chart URLs
+  with credentials, a query or a fragment are refused, since Helm repeats them in its errors.
+  Values, notes and Helm's own error messages are shown as they are.
+
+Favorites are persisted as a JSON list of sidebar keys in the user
 configuration directory.
 
 ## YAML review and saving
 
-`kubecraft-core::edit` turns edited YAML into a replacement. It refuses invalid YAML, duplicate
-keys and a changed API version, kind, name or namespace, then sends the object with the UID and
-resourceVersion the edit started from, so the API server rejects a stale write instead of
-overwriting someone else's. The same request is first sent as a dry run (30-second deadline;
-60 seconds for the write). A refusal by validation or admission blocks the save. When the check
-itself is denied by RBAC, unsupported by a webhook or fails, the message says so and the user
-decides. On a conflict the current object is read: the user can go back to the edits, reload, or
-reapply the edits on the current version. Reapplying merges maps key by key and takes lists
-whole; fields changed on both sides keep the edit, are listed, and go through the review again.
+`kubecraft-core::edit` turns edited YAML into a replacement, for built-in and custom kinds alike
+(`EditTarget` holds a `ResourceKind`). It refuses invalid YAML, duplicate keys and a changed API
+version, kind, name or namespace, then sends the object with the UID and resourceVersion the edit
+started from, so the API server rejects a stale write instead of overwriting someone else's. The
+same request is first sent as a dry run (30-second deadline; 60 seconds for the write). A refusal
+by validation or admission blocks the save. When the check itself is denied by RBAC, unsupported
+by a webhook or fails, the message says so and the user decides.
+
+On a conflict the current object is read. If it already holds the edits, as after a write whose
+answer got lost, the editor says so and goes on from it. Otherwise the user can go back to the
+edits, reload, or reapply the edits on the current version. Reapplying merges maps key by key and
+takes lists whole; fields changed on both sides keep the edit, are listed, and go through the
+review again. Edits are not reapplied to an object that was deleted and created again.
 
 `kubecraft-core::diff` compares two objects as YAML lines with the `similar` crate. Comments
-and key order are not part of an object, so they neither show nor get saved. Secret values are
-replaced with placeholders that still tell which keys changed; lines over 1000 characters are
-cut with a warning. The YAML editor itself still shows the encoded values.
+and key order are not part of an object, so they neither show nor get saved. In a Secret, every
+value outside `metadata`, `type` and `immutable` and the last-applied annotation are replaced with
+placeholders that still tell which keys changed. Other annotations and labels are shown as they
+are, and so are all values of other kinds. Lines over 1000 characters are cut with a warning. The
+YAML editor itself still shows the encoded values.
 
 `crates/kubecraft/src/review.rs` is the review dialog. It takes a diff (from nothing, for an
 object to create), a check result and button labels, and returns Confirm or Back.
 `crates/kubecraft/src/yaml_edit.rs` holds the state of the YAML tab without any cluster
-connection. Watch updates replace the text only while it has no unsaved edits. Leaving the
-resource, page or context, or closing the window, asks first; while edits are unsaved,
-kubeconfig changes on disk are applied later.
+connection. Watch updates replace the text only while it has no unsaved edits. Every navigation
+that would close the editor goes through `hold_unsaved` and asks first; while a write is on its
+way it waits for the result instead. Closing the window asks about the edits before a running
+drain asks its own question, and keeps them if the window stays open. Edits also outlive the
+object, its list and its kind. While edits are unsaved, kubeconfig changes on disk are applied
+later.
 
 ## Creating resources
 
@@ -240,8 +387,27 @@ a declared TCP port keep a manual custom TCP port action.
 
 `kubecraft-core::watch` lists a resource, keeps a map keyed by namespace/name, consumes
 Kubernetes watch events, pushes snapshots to the UI and reconnects after stream closure.
-The app runs at most one watch for the active context/page behind a `tokio::sync::watch`
-stop channel. `kubecraft-core::terminal` opens an interactive TTY exec through the
+Its engine, `watch_objects`, takes any `kube::Api` handle; it sends at most one snapshot every
+200 ms however many events arrive, because each one copies the whole list. It reports a
+refused request at once and other errors after three failures in a row, retries after 2 to
+30 seconds and tells when live updates work again. The app runs at most one watch for the active
+context/page/namespace behind a `tokio::sync::watch` stop channel.
+
+`kubecraft-core::scope` decides which namespaces a request covers. A `ScopeRequest` holds the
+picked namespace and a fallback (the kubeconfig context's namespace or `default`);
+`with_fallback` retries a namespaced list there only when the cluster-wide one is Forbidden,
+and returns the scope that answered so the watch and the metrics use the same one. A picked
+namespace is never replaced, and cluster-scoped kinds ignore it. `namespaced_api` builds the
+handle for any `ApiResource`, including custom resources. In the app, a change
+of page or namespace makes the loaded scope stale, which starts a new load and a new watch;
+request and watch numbers reject late answers. The Cluster, Workloads Overview and Nodes pages
+keep asking for all namespaces, and pods of one namespace are never summed into node or
+cluster totals. `kubecraft-core::namespaces` stores typed namespaces per context and
+kubeconfig in `namespaces.json`, written atomically with owner-only permissions on Unix.
+The app lists the namespaces once per context; a refused list waits for a refresh, any other
+failure is tried again after 30 seconds.
+
+`kubecraft-core::terminal` opens an interactive TTY exec through the
 Kubernetes exec WebSocket (`AttachParams::interactive_tty`) and bridges stdin/stdout and
 resize requests with async channels and output events. Each terminal dock tab owns its own
 `alacritty_terminal` grid and exec session; opening a terminal for a pod always adds a new

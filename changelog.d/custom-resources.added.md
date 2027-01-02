@@ -1,0 +1,1 @@
+Browse custom resources: the sidebar lists the kinds of the cluster by API group and follows their definitions, and each kind has a live list with its own columns, details with conditions and events, YAML editing, deletion and favorites. Without the right to list definitions, kinds are found through the API groups.

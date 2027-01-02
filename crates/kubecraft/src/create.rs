@@ -133,10 +133,12 @@ struct Session {
 }
 
 impl Session {
+    fn creating(&self) -> bool {
+        matches!(&self.stage, Stage::Objects(objects) if objects.phase == Phase::Creating)
+    }
+
     fn dirty(&self) -> bool {
-        let creating =
-            matches!(&self.stage, Stage::Objects(objects) if objects.phase == Phase::Creating);
-        creating || (!self.text.trim().is_empty() && self.text != self.clean)
+        self.creating() || (!self.text.trim().is_empty() && self.text != self.clean)
     }
 
     /// Puts a template or a file into the editor: after the user's own text, or instead of a
@@ -246,6 +248,17 @@ impl Creator {
     /// Whether closing would lose text or interrupt a creation.
     pub fn dirty(&self) -> bool {
         self.session.as_ref().is_some_and(Session::dirty)
+    }
+
+    /// What closing would lose: the text, and whether objects are being created.
+    pub fn unsaved(&self) -> Option<(String, bool)> {
+        let session = self.session.as_ref().filter(|session| session.dirty())?;
+        Some((session.text.clone(), session.creating()))
+    }
+
+    #[cfg(test)]
+    pub fn type_text(&mut self, text: &str) {
+        self.session.as_mut().expect("open").text.push_str(text);
     }
 
     /// Drops the question asked before closing, because the app is about to ask its own.

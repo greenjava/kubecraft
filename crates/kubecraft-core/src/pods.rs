@@ -1,11 +1,13 @@
-//! Cluster-wide pod listing.
+//! Pod listing.
 
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, ListParams};
 
+use crate::containers::{PodContainer, default_container, pod_containers};
 use crate::error::CoreError;
+use crate::scope::ListScope;
 
 /// A port declared by a container of a pod.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub struct PodPort {
 pub struct PodRow {
     pub name: String,
     pub namespace: String,
+    /// The unique identifier that the cluster gave to this pod.
+    pub uid: Option<String>,
     pub phase: String,
     /// Ready containers over total containers, for example `2/3`.
     pub ready: String,
@@ -28,13 +32,20 @@ pub struct PodRow {
     pub node: String,
     /// Compact age since creation, in kubectl style (`12s`, `4m`, `3h`, `8d`).
     pub age: String,
+    /// Creation time in seconds since the Unix epoch.
+    pub created: Option<i64>,
     /// Declared container ports, for port-forwarding suggestions.
     pub ports: Vec<PodPort>,
+    pub containers: Vec<PodContainer>,
+    /// The container used for logs and terminals when none was chosen.
+    pub default_container: Option<String>,
 }
 
 impl PodRow {
     /// Converts a Kubernetes pod object into the row model.
     pub fn from_pod(pod: Pod) -> Self {
+        let pod_containers = pod_containers(&pod);
+        let default_container = default_container(&pod);
         let name = pod.metadata.name.unwrap_or_default();
         let namespace = pod.metadata.namespace.unwrap_or_default();
         let age = pod
@@ -44,6 +55,12 @@ impl PodRow {
             .map_or_else(String::new, |time| {
                 format_age_secs(Timestamp::now().duration_since(time.0).as_secs())
             });
+        let uid = pod.metadata.uid;
+        let created = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0.as_second());
         let declared = pod
             .spec
             .as_ref()
@@ -99,12 +116,16 @@ impl PodRow {
         Self {
             name,
             namespace,
+            uid,
             phase: status.phase.unwrap_or_else(|| "Unknown".to_owned()),
             ready: format!("{ready}/{total}"),
             restarts,
             node,
             age,
+            created,
             ports,
+            containers: pod_containers,
+            default_container,
         }
     }
 }
@@ -125,9 +146,12 @@ pub fn format_age_secs(secs: i64) -> String {
     }
 }
 
-/// Lists pods across all namespaces, sorted by namespace and name.
-pub async fn list_pods(client: Client) -> Result<Vec<PodRow>, CoreError> {
-    let api: Api<Pod> = Api::all(client);
+/// Lists the pods of `scope`, sorted by namespace and name.
+pub async fn list_pods(client: Client, scope: &ListScope) -> Result<Vec<PodRow>, CoreError> {
+    let api: Api<Pod> = match scope.namespace() {
+        Some(namespace) => Api::namespaced(client, namespace),
+        None => Api::all(client),
+    };
     let list = api
         .list(&ListParams::default())
         .await

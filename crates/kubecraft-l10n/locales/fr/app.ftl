@@ -92,12 +92,11 @@ add-cluster-plural = Ajouter les clusters
 add-cluster-empty = Aucun contexte défini : le champ "contexts" est absent ou vide.
 add-cluster-file-error = Impossible de lire le fichier sélectionné
 add-cluster-store-error = Impossible d'enregistrer le kubeconfig
-search-placeholder = Rechercher
+sidebar-search = Filtrer le menu
 dock-new-tab = Nouvel onglet
 dock-terminal = Session terminal
 dock-pod-logs = Journaux du pod
 dock-terminal-placeholder = Les sessions terminal ne sont pas encore implémentées.
-dock-logs-placeholder = La diffusion des journaux de pod n'est pas encore implémentée.
 dock-collapse = Réduire
 dock-expand = Ouvrir
 dock-close-tab = Fermer l'onglet
@@ -221,3 +220,36 @@ extensions-logs = Journaux de l'extension
 favorite-add = Ajouter { $name } aux favoris
 favorite-remove = Retirer { $name } des favoris
 logs-hint = Sélectionnez un pod puis choisissez Journaux pour lire sa sortie.
+logs-container = Conteneur
+logs-pause = Mettre en pause
+logs-resume = Reprendre
+logs-previous = Conteneur précédent
+logs-previous-help = Journal de l'instance qui tournait avant le dernier redémarrage
+logs-no-previous = Aucun journal précédent pour le conteneur { $container } : il n'a pas redémarré, ou le journal a été supprimé du nœud.
+logs-timestamps = Horodatage
+logs-search = Rechercher dans les journaux
+logs-match-previous = Résultat précédent
+logs-match-next = Résultat suivant
+logs-matches = { $count ->
+    [one] { $current }/{ $count } ligne trouvée
+   *[other] { $current }/{ $count } lignes trouvées
+}
+logs-copy = Copier les journaux affichés
+logs-save = Enregistrer les journaux affichés
+logs-saved = Enregistré dans { $path }
+logs-save-failed = Impossible d'enregistrer les journaux : { $error }
+logs-empty = Ce conteneur n'a produit aucun journal.
+logs-status-live = En direct
+logs-status-paused = En pause
+logs-status-ended = Terminé
+logs-lines = { $count ->
+    [one] { $count } ligne
+   *[other] { $count } lignes
+}
+logs-lines-truncated = { $count ->
+    [one] dernière { $count } ligne
+   *[other] { $count } dernières lignes
+}
+container-init = { $name } (init)
+container-ephemeral = { $name } (éphémère)
+container-not-running = Ce conteneur n'est pas en cours d'exécution.

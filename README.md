@@ -78,12 +78,12 @@ subcommand when the app uses a custom kubeconfig.
 
 The window follows the Freelens workspace layout in native egui:
 
-- top bar with home, back and forward navigation and a tabbed Settings dialog for
+- top bar with home, back and forward navigation, the search and a tabbed Settings dialog for
   application (interface language, integrated title bar, maximized startup, updates,
   locale timezone), appearance (System/Dark/Light and zoom), Kubernetes (Helm binary path),
   editor (font size and line numbers), terminal (shell path, font size and scrollback)
   and extensions (folder, reload and loaded command counts);
-- cluster sidebar with the context avatar and dropdown, menu search, and the
+- cluster sidebar with the context avatar and dropdown, a menu filter, and the
   Cluster / Nodes / Workloads / Config / Network / Storage / Namespaces / Events /
   Helm / User Management / Custom Resources navigation tree;
 - cluster overview with context facts, pod summary cards and pods needing attention;
@@ -113,14 +113,69 @@ bar is kept.
   User Management (Service Accounts, Roles, Role Bindings, Cluster Roles, Cluster Role
   Bindings), Helm Releases and Charts (through the configured Helm binary, defaulting to
   `helm` from PATH when installed).
+- **Helm releases**: the drawer of a release shows its supplied and computed values, its
+  manifest with the data of Secrets hidden until asked for, its notes and its history. A
+  release can be rolled back to a chosen revision, uninstalled, or upgraded with edited values
+  and a chosen chart version after a server-side dry run that lists the resources it changes.
+  Helm does not record where a chart came from, so an upgrade asks for its source.
+  Changing a release needs write access to `secrets`, where Helm stores it, and to the
+  resources of its chart.
+- **Custom resources**: the kinds defined by the cluster are listed in the sidebar by API
+  group, follow added, changed and removed definitions, and can be searched, pinned and
+  opened from the details of their definition. Instances are listed and watched live in the
+  stored version when it is served, with the columns of the definition
+  (`additionalPrinterColumns`, except those of `-o wide`), and have details, events, YAML
+  editing and deletion. Paths of columns may use keys, indexes, `[*]` and filters on one
+  field; a column with any other path shows `?`.
+- **Sorting**: a column heading of pods, resources, custom resources and Helm releases sorts
+  ascending, then descending, then back to the default order by namespace and name. Ages,
+  counts, ready ratios, quantities such as `250m` or `1Gi`, durations and versions are compared
+  by value, missing values come last, and each page remembers its sort until the app closes.
+- **Actions on several rows**: select rows with their checkboxes, Shift for a range, Ctrl (Cmd
+  on macOS) on a row, or the heading checkbox for every row that passes the filter. The
+  selection follows the objects through live updates and ends with the context, page or
+  namespace. Delete works for every kind except Helm pages; scale for Deployments, Stateful
+  Sets, Replica Sets and Replication Controllers. The confirmation lists every object, with
+  those hidden by the filter marked, and the context and namespaces. At most eight requests
+  run at once, each object gets its own result, and failures can be retried. An object
+  recreated under the same name in the meantime is left alone. Deleting needs the `delete`
+  verb on the kind, scaling `patch`.
+- **Search**: Ctrl+K (Cmd+K on macOS) or the magnifier in the top bar finds pages, and
+  objects of any kind, custom ones included, by name and namespace. Exact names come first,
+  then names that start with the words, then names that contain them, then matches in the
+  namespace only. With `ns:`, objects in a namespace of exactly that name come before those in
+  namespaces that only start with it. Arrows and Page Up/Down select, Enter opens the page
+  with the details drawer, Escape closes.
+  - `kind:deploy` limits the kinds: a singular, plural or usual short name, `plural.group`,
+    or the start of one of them when no kind has that exact name.
+  - `ns:shop` limits the namespaces to those that start with `shop`.
+  - Each filter takes several values, as in `api kind:pod,svc ns:shop`. All words have to
+    match.
+  - The dialog says which kinds were refused, failed or were cut short. Events are only
+    searched with `kind:event`. At most 10,000 objects per kind, 100,000 in total and 500
+    kinds are read, and names are reused for a minute, so very recent objects may be missing.
+    Results are not refreshed while the dialog stays open unchanged; **Search again** reads
+    everything again.
 - **Favorites**: every sidebar page can be pinned with its star; pinned pages are stored
   in `favorites.json` in the user configuration folder and listed on the Favorites page.
-- **Logs**: pod details open the bottom dock on real pod logs (last 1000 lines) with ANSI
-  SGR color rendering and a refresh action.
+- **Namespace-limited access**: picking a namespace limits lists, watches, pod metrics and
+  Helm releases to it. Credentials without cluster-wide rights work too: when listing every
+  namespace is refused, Kubecraft shows the namespace of the kubeconfig context (or
+  `default`) and says so. When the namespaces cannot be listed, type the ones you can use in
+  the namespace menu; they are remembered per context in `namespaces.json` in the user
+  configuration folder. See [Required RBAC](#required-rbac).
+- **Logs**: pod details open the bottom dock on the pod logs, starting with the last 1000
+  lines and following new output, with ANSI SGR colors. Choose the container (init and
+  ephemeral ones included), pause, read the log of the instance before the last restart,
+  show timestamps, search, and copy or save the displayed lines. The panel keeps the last
+  10,000 lines (4 MiB at most). Hiding it closes the stream; showing it again starts over
+  from the last 1000 lines. Logs need `get` on `pods/log` in the pod namespace; `get` on
+  `pods` is optional and lets Kubecraft list the containers.
 - **Terminal**: pod details open an interactive shell TTY (default `/bin/sh`, configurable
   in Settings) in the bottom dock over the Kubernetes exec WebSocket, rendered with a VT
   emulator (colors, cursor, resize, clipboard copy/paste, configurable font size and
-  scrollback, control keys and arrows). Pod exec needs `get` and
+  scrollback, control keys and arrows). A pod with several containers asks which one to
+  use. Pod exec needs `get` and
   `create` on the `pods/exec` subresource in the pod namespace; Kubecraft reports the
   required RBAC verbs when the API returns Forbidden:
   `kubectl auth can-i get pods --subresource=exec -n <namespace>` and
@@ -207,6 +262,18 @@ bar is kept.
   YAML merge keys (`<<`) are refused, and an object whose dry run needs another new object that
   is neither its namespace nor its definition, such as a Pod with a new Service Account, has to
   be created after it. Creating needs the `create` verb, for the dry run too.
+- **Node actions**: the details drawer cordons, uncordons and drains a node, and the node list
+  has a Scheduling column. A drain works like `kubectl drain`: it cordons the node, evicts its
+  pods through the Eviction API so that PodDisruptionBudgets are respected, asks again for
+  refused evictions, and waits until the pods are gone. Static pods and Daemon Set pods stay.
+  It stops if the node is uncordoned, deleted or replaced meanwhile.
+  A preview lists what will be evicted; pods without a controller and pods with `emptyDir` data
+  each need a choice that is off by default. The grace period and the time limit (10 minutes by
+  default) can be changed. Kubecraft itself does the work, one drain at a time: leaving the
+  context stops it, closing the window asks first, and if Kubecraft is killed it ends there.
+  Ending a drain never uncordons the node, and evicted pods are not restored. Cordon and
+  uncordon need `patch` on `nodes`; a drain also needs `get` on `nodes`, `list` on `pods` in the
+  whole cluster and `create` on `pods/eviction`.
 - **MCP server**: `kubecraft mcp --stdio` exposes read and write Kubernetes tools
   (`list_contexts`, `list_resources`, `get_resource`, `get_pod_logs`, `list_pod_metrics`,
   `apply_resource`, `scale_resource`, `delete_resource`, `exec_pod`, `port_forward`,
@@ -236,6 +303,49 @@ bar is kept.
   administrator password through `pkexec`.
 - **Navigation**: back/forward history, context switcher, shared namespace and text
   filters, refresh per page, details drawer.
+
+## Required RBAC
+
+Kubecraft only uses the rights of the selected kubeconfig context. Each page needs `list`
+and `watch` on the kind it shows; without `watch` the list is read again every 30 seconds
+and a message says that live updates are interrupted.
+
+| To use | Verbs and resources | Where |
+| --- | --- | --- |
+| Pods and other namespaced pages | `list`, `watch` on the kind, such as `pods` or `deployments.apps` | A `Role` in each namespace, or a `ClusterRole` for all namespaces |
+| Current pod usage | `list` on `pods.metrics.k8s.io` and `pods` | Same as the pods |
+| Helm Releases | `list` and `get` on `secrets` | Same as the releases |
+| Namespace menu | `list` on `namespaces` | `ClusterRole`; optional, names can be typed instead |
+| Custom resources | `list`, `watch` on the kind, such as `certificates.cert-manager.io` | Same as built-in kinds of that scope |
+| Columns and live changes of custom resources | `list`, `watch` on `customresourcedefinitions.apiextensions.k8s.io` | `ClusterRole`; optional, without it the kinds are read from the API groups every few minutes |
+| Search | `list` on the kinds to find | Same as those kinds; without `ClusterRole` rights up to 20 namespaces are searched: the picked or kubeconfig one, the typed ones, then those of the cluster when they can be listed |
+| Nodes, Persistent Volumes, Cluster Roles and other cluster-scoped pages | `list`, `watch` on the kind | `ClusterRole` |
+| Node usage and cluster totals | `list` on `nodes`, `nodes.metrics.k8s.io` and, in all namespaces, `pods` | `ClusterRole` |
+
+Logs, terminals, port forwards, usage history and changes need the additional rights listed
+with each feature above. A minimal role to browse workloads in one namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubecraft-viewer
+  namespace: team-a
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, configmaps, events]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [list]
+```
+
+Bind it with a `RoleBinding`, and set `namespace: team-a` in the kubeconfig context so that
+Kubecraft opens there. Extensions still read every namespace at once, so they get no data
+for the kinds these credentials cannot list cluster-wide.
 
 ## Status
 

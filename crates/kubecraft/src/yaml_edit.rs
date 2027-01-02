@@ -2,11 +2,13 @@
 //! leads to saving it. It holds no cluster connection; the app runs the [`Command`]s.
 
 use eframe::egui::{self, RichText};
+use kubecraft_core::custom::ResourceKind;
 use kubecraft_core::diff::{ObjectDiff, diff_objects, diff_versions};
 use kubecraft_core::edit::{
-    DryRunOutcome, EditTarget, ReplaceOutcome, editable_object, is_newer, prepare_replacement,
-    reapply_edits,
+    DryRunOutcome, EditTarget, ReplaceOutcome, api_version, editable_object, is_newer,
+    prepare_replacement, reapply_edits, uid,
 };
+use kubecraft_l10n::text_with_args;
 use serde_json::Value;
 
 use crate::review::{self, Check, Choice, Review};
@@ -49,6 +51,8 @@ enum Stage {
         object: Value,
         live: Value,
         diff: ObjectDiff,
+        /// Whether it is another object, created under the same name.
+        recreated: bool,
     },
 }
 
@@ -69,7 +73,10 @@ pub struct YamlEditor {
     stage: Stage,
     request: u64,
     error: Option<String>,
-    saved: bool,
+    /// Text key that tells where the last edits went, while there are no new ones.
+    saved: Option<&'static str>,
+    /// The object to start over from once the user agrees to lose the edits.
+    reload: Option<Value>,
     /// Fields changed both here and on the server when the edits were reapplied.
     overlaps: Vec<String>,
     outdated: bool,
@@ -90,17 +97,35 @@ impl YamlEditor {
         self.buffer != self.base_text
     }
 
-    pub fn holds(&self, target: &EditTarget) -> bool {
-        self.target.as_ref() == Some(target)
+    /// Whether there is something to lose or to answer: unsaved text, a review or a conflict.
+    pub fn busy(&self) -> bool {
+        self.dirty() || !matches!(self.stage, Stage::Editing)
     }
 
-    /// Follows the watched object. Unsaved edits are never replaced, only flagged as
-    /// outdated. Returns whether another object was opened.
-    pub fn sync(&mut self, target: &EditTarget, live: Live<'_>) -> bool {
-        let opened = !self.holds(target);
+    /// Whether a confirmed write is on its way. It cannot be taken back, so its result has to
+    /// be awaited.
+    pub fn saving(&self) -> bool {
+        matches!(self.stage, Stage::Review { saving: true, .. })
+    }
+
+    /// Whether the editor is open on this object of a page.
+    pub fn shows(&self, page: &str, namespace: Option<&str>, name: &str) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            target.kind.page() == page
+                && target.namespace.as_deref() == namespace
+                && target.name == name
+        })
+    }
+
+    /// Follows the watched object and the version its kind is read in. Unsaved edits are never
+    /// replaced, only flagged as outdated. Returns whether another object was opened.
+    pub fn sync(&mut self, target: EditTarget, live: Live<'_>) -> bool {
+        let opened = !self
+            .target
+            .as_ref()
+            .is_some_and(|open| open.same_object(&target));
         if opened {
             self.reset();
-            self.target = Some(target.clone());
         }
         match live {
             Live::Unknown => {}
@@ -108,14 +133,22 @@ impl YamlEditor {
             Live::Present(raw) => {
                 self.missing = false;
                 let newer = is_newer(raw, &self.base);
-                let busy = self.dirty() || !matches!(self.stage, Stage::Editing);
+                let busy = self.busy();
                 self.outdated = newer && busy;
-                if newer && !busy {
-                    self.load(editable_object(target.title_key, raw));
+                if !busy && (newer || self.read_version(raw).is_some()) {
+                    self.load(editable_object(&target.kind, raw));
                 }
             }
         }
+        self.target = Some(target);
         opened
+    }
+
+    /// The API version of `raw`, if the edit started from another one.
+    fn read_version<'a>(&self, raw: &'a Value) -> Option<&'a str> {
+        // Lists of built-in kinds, which have one version, leave it out.
+        let version = api_version(raw);
+        (!version.is_empty() && version != api_version(&self.base)).then_some(version)
     }
 
     fn load(&mut self, object: Value) {
@@ -124,6 +157,7 @@ impl YamlEditor {
         self.base = object;
         self.stage = Stage::Editing;
         self.error = None;
+        self.reload = None;
         self.overlaps.clear();
         self.outdated = false;
     }
@@ -131,7 +165,7 @@ impl YamlEditor {
     /// Validates the text, then opens the review and asks for a server-side check.
     pub fn start_review(&mut self) -> Option<Command> {
         let target = self.target.clone()?;
-        self.saved = false;
+        self.saved = None;
         self.error = None;
         let object = match prepare_replacement(&target, &self.base, &self.buffer) {
             Ok(object) => object,
@@ -189,15 +223,33 @@ impl YamlEditor {
         self.stage = Stage::Editing;
     }
 
-    /// Starts over from the live object, dropping the edits.
-    fn reload_live(&mut self) {
-        if let Stage::Conflict { live, .. } = std::mem::take(&mut self.stage) {
-            self.load(live);
+    /// Asks to start over from the live object.
+    fn ask_reload(&mut self) {
+        if let Stage::Conflict { live, .. } = &self.stage {
+            self.reload = Some(live.clone());
+        }
+    }
+
+    fn answer_reload(&mut self, discard: bool) {
+        if let Some(object) = self.reload.take()
+            && discard
+        {
+            self.load(object);
         }
     }
 
     /// Puts the edits on top of the live object and reviews the result.
     fn reapply(&mut self) -> Option<Command> {
+        // The edits were made for an object that is gone, not for its successor.
+        if !matches!(
+            self.stage,
+            Stage::Conflict {
+                recreated: false,
+                ..
+            }
+        ) {
+            return None;
+        }
         let Stage::Conflict { object, live, .. } = std::mem::take(&mut self.stage) else {
             return None;
         };
@@ -208,11 +260,18 @@ impl YamlEditor {
         self.start_review()
     }
 
-    /// Takes the answer to the latest command; older ones are ignored.
-    pub fn answer(&mut self, request: u64, answer: Answer) {
-        if request != self.request {
-            return;
-        }
+    /// Takes the answer to the latest command; older ones are ignored. Returns whether the
+    /// object was saved.
+    pub fn answer(&mut self, request: u64, answer: Answer) -> bool {
+        let saved = matches!(&answer, Answer::Saved(ReplaceOutcome::Saved(_)));
+        request == self.request && self.take_answer(answer) && saved
+    }
+
+    /// Returns whether the answer was expected.
+    fn take_answer(&mut self, answer: Answer) -> bool {
+        let Some(kind) = self.target.as_ref().map(|target| target.kind.clone()) else {
+            return false;
+        };
         let Stage::Review {
             object,
             check,
@@ -221,54 +280,95 @@ impl YamlEditor {
             ..
         } = &mut self.stage
         else {
-            return;
+            return false;
         };
         let live = match answer {
             Answer::Checked(DryRunOutcome::Accepted) => {
                 *check = Check::Accepted;
-                return;
+                return true;
             }
             Answer::Checked(DryRunOutcome::Rejected(message)) => {
                 *check = Check::Rejected(message);
-                return;
+                return true;
             }
             Answer::Checked(DryRunOutcome::Unavailable(message)) => {
                 *check = Check::Unavailable(message);
-                return;
+                return true;
             }
             Answer::Saved(ReplaceOutcome::Failed(message)) => {
                 *saving = false;
                 *failure = Some(message);
-                return;
+                return true;
             }
             Answer::Saved(ReplaceOutcome::Saved(stored)) => {
-                let title_key = self.target.as_ref().map_or("", |target| target.title_key);
-                self.load(editable_object(title_key, &stored));
-                self.saved = true;
-                return;
+                self.load(editable_object(&kind, &stored));
+                self.saved = Some("yaml-saved");
+                return true;
             }
             Answer::Checked(DryRunOutcome::Missing) | Answer::Saved(ReplaceOutcome::Missing) => {
                 self.missing = true;
                 self.stage = Stage::Editing;
-                return;
+                return true;
             }
             Answer::Checked(DryRunOutcome::Conflict(live))
             | Answer::Saved(ReplaceOutcome::Conflict(live)) => live,
         };
-        let title_key = self.target.as_ref().map_or("", |target| target.title_key);
-        let live = editable_object(title_key, &live);
+        let live = editable_object(&kind, &live);
+        let recreated = uid(&live) != uid(&self.base);
+        // A write whose answer got lost, or someone else, may have made the same change.
+        if !recreated && reapply_edits(&self.base, object, &live).0 == live {
+            self.load(live);
+            self.saved = Some("yaml-already-saved");
+            return true;
+        }
         let diff = diff_versions(&self.base, &live, &review::secret_labels());
         self.stage = Stage::Conflict {
             object: std::mem::take(object),
             live,
             diff,
+            recreated,
         };
+        true
+    }
+
+    /// Says that the edits were made for another version of the API than `raw` is read in.
+    pub fn version_ui(&mut self, ui: &mut egui::Ui, p: &Palette, raw: &Value) {
+        let Some(version) = self.read_version(raw).filter(|_| self.dirty()) else {
+            return;
+        };
+        let args = [
+            ("edited", api_version(&self.base).to_owned()),
+            ("current", version.to_owned()),
+        ];
+        let reload = widgets::banner(
+            ui,
+            p,
+            Level::Warning,
+            &text_with_args("custom-version-title", &args),
+            &text_with_args("custom-version-body", &args),
+            |ui| {
+                ui.add_space(8.0);
+                ui.add(widgets::button(
+                    p,
+                    ButtonKind::Default,
+                    emoji::REFRESH,
+                    &t("custom-version-reload"),
+                ))
+                .clicked()
+            },
+        );
+        ui.add_space(8.0);
+        if reload {
+            self.reload = Some(raw.clone());
+        }
     }
 
     /// Save button and state of the edit, below the text. Returns whether to open the review.
     pub fn footer_ui(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let dirty = self.dirty();
-        self.saved &= !dirty;
+        if dirty {
+            self.saved = None;
+        }
         let mut save = false;
         ui.horizontal_wrapped(|ui| {
             save = ui
@@ -282,8 +382,8 @@ impl YamlEditor {
                 widgets::note(ui, p, &t("yaml-unsaved"));
             }
         });
-        if self.saved {
-            widgets::message(ui, p, Level::Success, &t("yaml-saved"));
+        if let Some(key) = self.saved {
+            widgets::message(ui, p, Level::Success, &t(key));
         }
         if self.missing {
             widgets::message(ui, p, Level::Warning, &t("yaml-missing"));
@@ -299,7 +399,16 @@ impl YamlEditor {
     /// Shows the review or the conflict, if any.
     pub fn dialogs(&mut self, ctx: &egui::Context, p: &Palette) -> Option<Command> {
         let target = self.target.as_ref()?;
-        let kind = t(target.title_key);
+        if self.reload.is_some() {
+            if let Some(discard) = discard_dialog(ctx, p, "yaml-reload-prompt") {
+                self.answer_reload(discard);
+            }
+            return None;
+        }
+        let kind = match &target.kind {
+            ResourceKind::BuiltIn(title_key) => t(title_key),
+            ResourceKind::Custom(kind) => kind.kind.clone(),
+        };
         let subject = match &target.namespace {
             Some(namespace) => format!("{kind}: {namespace}/{}", target.name),
             None => format!("{kind}: {}", target.name),
@@ -314,10 +423,7 @@ impl YamlEditor {
                 ..
             } => {
                 let warning = (!self.overlaps.is_empty()).then(|| {
-                    kubecraft_l10n::text_with_args(
-                        "yaml-overlaps",
-                        &[("fields", self.overlaps.join(", "))],
-                    )
+                    text_with_args("yaml-overlaps", &[("fields", self.overlaps.join(", "))])
                 });
                 let choice = review::dialog(
                     ctx,
@@ -344,7 +450,9 @@ impl YamlEditor {
                     None => None,
                 }
             }
-            Stage::Conflict { diff, .. } => {
+            Stage::Conflict {
+                diff, recreated, ..
+            } => {
                 let mut reload = false;
                 let mut reapply = false;
                 let mut back = false;
@@ -357,7 +465,12 @@ impl YamlEditor {
                     review::dialog_width(ctx),
                     |ui| {
                         ui.label(RichText::new(subject.as_str()).color(p.text_accent));
-                        ui.label(RichText::new(t("conflict-explain")).color(p.text_primary));
+                        let explain = if *recreated {
+                            "conflict-recreated"
+                        } else {
+                            "conflict-explain"
+                        };
+                        ui.label(RichText::new(t(explain)).color(p.text_primary));
                         ui.add_space(6.0);
                         if diff.is_empty() {
                             widgets::note(ui, p, &t("conflict-no-visible-change"));
@@ -369,14 +482,15 @@ impl YamlEditor {
                             egui::vec2(ui.available_width(), widgets::ICON_BUTTON),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                reapply = ui
-                                    .add(widgets::button(
-                                        p,
-                                        ButtonKind::Primary,
-                                        emoji::EDIT,
-                                        &t("conflict-reapply"),
-                                    ))
-                                    .clicked();
+                                reapply = !recreated
+                                    && ui
+                                        .add(widgets::button(
+                                            p,
+                                            ButtonKind::Primary,
+                                            emoji::EDIT,
+                                            &t("conflict-reapply"),
+                                        ))
+                                        .clicked();
                                 reload = ui
                                     .add(widgets::button(
                                         p,
@@ -394,7 +508,7 @@ impl YamlEditor {
                     return self.reapply();
                 }
                 if reload {
-                    self.reload_live();
+                    self.ask_reload();
                 } else if back || escape {
                     self.back_to_editing();
                 }
@@ -404,9 +518,12 @@ impl YamlEditor {
     }
 }
 
-/// Asks before dropping unsaved edits. Returns `Some(true)` to drop them, `Some(false)` to
-/// stay.
+/// Asks before leaving unsaved edits. Returns `Some(true)` to drop them, `Some(false)` to stay.
 pub fn leave_dialog(ctx: &egui::Context, p: &Palette) -> Option<bool> {
+    discard_dialog(ctx, p, "yaml-leave-prompt")
+}
+
+fn discard_dialog(ctx: &egui::Context, p: &Palette, prompt: &str) -> Option<bool> {
     let mut discard = false;
     let mut stay = false;
     let escape = widgets::dialog(
@@ -417,7 +534,7 @@ pub fn leave_dialog(ctx: &egui::Context, p: &Palette) -> Option<bool> {
         &t("yaml-leave-title"),
         420.0,
         |ui| {
-            ui.label(RichText::new(t("yaml-leave-prompt")).color(p.text_primary));
+            ui.label(RichText::new(t(prompt)).color(p.text_primary));
             (discard, stay) = widgets::dialog_actions(
                 ui,
                 widgets::button(
@@ -446,7 +563,7 @@ mod tests {
 
     fn target(name: &str) -> EditTarget {
         EditTarget {
-            title_key: "nav-configmaps",
+            kind: "nav-configmaps".into(),
             namespace: Some("app".to_owned()),
             name: name.to_owned(),
         }
@@ -454,14 +571,14 @@ mod tests {
 
     fn object(version: &str, value: &str) -> Value {
         json!({
-            "metadata": {"name": "cfg", "namespace": "app", "resourceVersion": version},
+            "metadata": {"name": "cfg", "namespace": "app", "uid": "uid-1", "resourceVersion": version},
             "data": {"key": value, "other": "x"}
         })
     }
 
     fn opened() -> YamlEditor {
         let mut editor = YamlEditor::default();
-        assert!(editor.sync(&target("cfg"), Live::Present(&object("7", "old"))));
+        assert!(editor.sync(target("cfg"), Live::Present(&object("7", "old"))));
         assert!(!editor.dirty());
         editor
     }
@@ -476,17 +593,17 @@ mod tests {
     #[test]
     fn watch_updates_refresh_untouched_text_only() {
         let mut editor = opened();
-        assert!(!editor.sync(&target("cfg"), Live::Present(&object("8", "theirs"))));
+        assert!(!editor.sync(target("cfg"), Live::Present(&object("8", "theirs"))));
         assert!(editor.buffer.contains("key: theirs"));
         assert!(!editor.dirty());
 
         let mut editor = edited();
         let text = editor.buffer.clone();
-        editor.sync(&target("cfg"), Live::Present(&object("8", "theirs")));
+        editor.sync(target("cfg"), Live::Present(&object("8", "theirs")));
         assert_eq!(editor.buffer, text);
         assert!(editor.outdated);
-        editor.sync(&target("cfg"), Live::Missing);
-        editor.sync(&target("cfg"), Live::Unknown);
+        editor.sync(target("cfg"), Live::Missing);
+        editor.sync(target("cfg"), Live::Unknown);
         assert_eq!(editor.buffer, text);
         assert!(editor.missing);
     }
@@ -501,10 +618,10 @@ mod tests {
         assert!(save.save);
         assert_eq!(save.object, check.object);
         let stored = Box::new(object("9", "mine"));
-        editor.answer(save.request, Answer::Saved(ReplaceOutcome::Saved(stored)));
+        assert!(editor.answer(save.request, Answer::Saved(ReplaceOutcome::Saved(stored))));
         assert!(!editor.dirty());
-        assert!(editor.saved);
-        editor.sync(&target("cfg"), Live::Present(&object("7", "old")));
+        assert_eq!(editor.saved, Some("yaml-saved"));
+        editor.sync(target("cfg"), Live::Present(&object("7", "old")));
         assert!(editor.buffer.contains("key: mine"));
     }
 
@@ -555,7 +672,7 @@ mod tests {
 
         let old = editor.request;
         editor.reset();
-        editor.sync(&target("other"), Live::Unknown);
+        editor.sync(target("other"), Live::Unknown);
         let live = Box::new(object("9", "theirs"));
         editor.answer(old, Answer::Checked(DryRunOutcome::Conflict(live)));
         assert!(matches!(editor.stage, Stage::Editing));
@@ -586,7 +703,12 @@ mod tests {
         assert!(editor.buffer.contains("key: mine"));
 
         let mut editor = conflicted();
-        editor.reload_live();
+        editor.ask_reload();
+        editor.answer_reload(false);
+        assert!(matches!(editor.stage, Stage::Conflict { .. }));
+        assert!(editor.dirty());
+        editor.ask_reload();
+        editor.answer_reload(true);
         assert!(!editor.dirty());
         assert!(editor.buffer.contains("key: old"));
         assert!(editor.buffer.contains("other: theirs"));
@@ -611,5 +733,122 @@ mod tests {
         editor.answer(check.request, Answer::Checked(DryRunOutcome::Missing));
         assert!(editor.missing);
         assert!(editor.buffer.contains("key: mine"));
+    }
+
+    #[test]
+    fn a_review_or_a_running_save_keeps_the_editor_busy() {
+        let mut editor = opened();
+        assert!(!editor.busy());
+        // The same object in other words leaves nothing to save, but the review is open.
+        editor.buffer.push_str("# a comment\n");
+        editor.start_review();
+        editor.buffer.clone_from(&editor.base_text);
+        assert!(!editor.dirty() && editor.busy() && !editor.saving());
+
+        let mut editor = edited();
+        let check = editor.start_review().expect("check");
+        editor.answer(check.request, Answer::Checked(DryRunOutcome::Accepted));
+        assert!(!editor.saving());
+        let save = editor.confirm().expect("save");
+        assert!(editor.saving() && editor.busy());
+        let stored = Box::new(object("9", "mine"));
+        editor.answer(save.request, Answer::Saved(ReplaceOutcome::Saved(stored)));
+        assert!(!editor.busy());
+    }
+
+    #[test]
+    fn a_save_whose_answer_got_lost_is_recognised() {
+        let mut editor = edited();
+        let check = editor.start_review().expect("check");
+        editor.answer(check.request, Answer::Checked(DryRunOutcome::Accepted));
+        let save = editor.confirm().expect("save");
+        let failed = ReplaceOutcome::Failed("no answer".to_owned());
+        assert!(!editor.answer(save.request, Answer::Saved(failed)));
+        let retry = editor.confirm().expect("retry");
+        // It was stored, and the server changed its status since.
+        let mut live = object("9", "mine");
+        live["status"] = json!({"ready": true});
+        let conflict = ReplaceOutcome::Conflict(Box::new(live));
+        editor.answer(retry.request, Answer::Saved(conflict));
+        assert!(!editor.busy());
+        assert_eq!(editor.saved, Some("yaml-already-saved"));
+        assert!(editor.buffer.contains("ready: true"));
+    }
+
+    #[test]
+    fn edits_are_not_reapplied_to_an_object_created_again() {
+        let mut editor = edited();
+        let check = editor.start_review().expect("check");
+        let mut live = object("9", "mine");
+        live["metadata"]["uid"] = json!("uid-2");
+        editor.answer(
+            check.request,
+            Answer::Checked(DryRunOutcome::Conflict(Box::new(live))),
+        );
+        assert!(matches!(
+            editor.stage,
+            Stage::Conflict {
+                recreated: true,
+                ..
+            }
+        ));
+        assert!(editor.reapply().is_none());
+        assert!(editor.buffer.contains("key: mine"));
+        editor.ask_reload();
+        editor.answer_reload(true);
+        assert!(!editor.busy());
+        assert_eq!(uid(&editor.base), Some("uid-2"));
+    }
+
+    #[test]
+    fn the_editor_follows_the_version_of_a_custom_kind_but_keeps_edits() {
+        let target = |version: &str| {
+            let definition = json!({
+                "metadata": {"name": "widgets.a.test"},
+                "spec": {
+                    "group": "a.test", "scope": "Cluster",
+                    "names": {"kind": "Widget", "plural": "widgets"},
+                    "versions": [{"name": version, "served": true, "storage": true}]
+                }
+            });
+            let kind = kubecraft_core::custom::CustomKind::from_definition(&definition);
+            EditTarget {
+                kind: ResourceKind::Custom(std::sync::Arc::new(kind.expect("served"))),
+                namespace: None,
+                name: "web".to_owned(),
+            }
+        };
+        // Reading it in another version does not change its resourceVersion.
+        let object = |version: &str| {
+            json!({ "apiVersion": format!("a.test/{version}"), "kind": "Widget",
+                    "metadata": {"name": "web", "uid": "uid-1", "resourceVersion": "7"},
+                    "spec": {version: 1} })
+        };
+        let mut editor = YamlEditor::default();
+        assert!(editor.sync(target("v1"), Live::Present(&object("v1"))));
+        assert!(!editor.sync(target("v2"), Live::Present(&object("v2"))));
+        assert!(editor.buffer.contains("a.test/v2") && editor.buffer.contains("v2: 1"));
+
+        editor.buffer = editor.buffer.replace("v2: 1", "v2: 5");
+        assert!(editor.read_version(&object("v2")).is_none());
+        assert!(!editor.sync(target("v3"), Live::Present(&object("v3"))));
+        assert!(editor.buffer.contains("a.test/v2") && editor.buffer.contains("v2: 5"));
+        assert_eq!(editor.read_version(&object("v3")), Some("a.test/v3"));
+        assert!(editor.start_review().is_none());
+        assert!(
+            editor
+                .error
+                .as_ref()
+                .is_some_and(|error| error.contains("a.test/v3"))
+        );
+
+        // Adapted to the new version, the edits can be saved.
+        editor.buffer = editor.buffer.replace("a.test/v2", "a.test/v3");
+        assert!(editor.start_review().is_some());
+        editor.back_to_editing();
+
+        editor.reload = Some(object("v3"));
+        editor.answer_reload(true);
+        assert!(!editor.dirty() && editor.buffer.contains("v3: 1"));
     }
 }

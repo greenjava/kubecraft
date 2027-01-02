@@ -22,6 +22,10 @@ use crate::resources::{
     string_list, text_at, toned, u64_at,
 };
 
+mod custom;
+
+pub(crate) use custom::fetch_custom_details;
+
 /// Longest ConfigMap entry or similar text shown in the drawer; the YAML tab has all of it.
 const MAX_BLOCK_CHARS: usize = 4_000;
 /// Most entries kept from one list of the object.
@@ -541,6 +545,9 @@ pub fn describe(title_key: &str, raw: &Value) -> Vec<DetailSection> {
             describe_admission_policy(&mut sections, raw);
         }
         "nav-crd-definitions" => describe_crd(&mut sections, raw),
+        key if crate::custom::parse_page_key(key).is_some() => {
+            custom::describe_custom(&mut sections, raw);
+        }
         _ => {}
     }
     sections.retain(|section| !section.is_empty());
@@ -2184,12 +2191,14 @@ pub async fn fetch_details(
     };
     tokio::time::timeout(DETAILS_TIMEOUT, load)
         .await
-        .unwrap_or_else(|_| {
-            Err(CoreError::Timeout(format!(
-                "no answer about {name} within {}s",
-                DETAILS_TIMEOUT.as_secs()
-            )))
-        })
+        .unwrap_or_else(|_| Err(no_answer(name)))
+}
+
+fn no_answer(name: &str) -> CoreError {
+    CoreError::Timeout(format!(
+        "no answer about {name} within {}s",
+        DETAILS_TIMEOUT.as_secs()
+    ))
 }
 
 #[cfg(test)]

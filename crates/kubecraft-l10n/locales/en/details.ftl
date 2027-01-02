@@ -159,3 +159,7 @@ detail-lines = { $count ->
 detail-state-ready = { $state }, ready
 detail-state-exit = { $state } (exit code { $code })
 detail-incomplete = None found in the first results; the search is incomplete.
+detail-spec = Spec
+detail-other-fields = Other fields
+detail-more-fields = More fields
+detail-see-yaml = See the YAML tab

@@ -1,5 +1,6 @@
 //! One-click actions on a single object: rollout restart, rollback, pause and resume of
-//! workloads, and suspend, resume and trigger of Cron Jobs.
+//! workloads, suspend, resume and trigger of Cron Jobs, and cordon and uncordon of nodes.
+//! Draining a node takes minutes and reports progress, so it lives in [`crate::drain`].
 //!
 //! [`ObjectAction::offered`] says what the details drawer shows for an object and [`run`]
 //! performs it. A new action, for another kind too, is a variant of [`ObjectAction`] and an
@@ -57,6 +58,9 @@ pub enum ObjectAction {
     ResumeCronJob,
     /// Creates a Job from the template of a Cron Job now.
     TriggerCronJob,
+    /// Keeps new pods away from a node; those it runs stay.
+    Cordon,
+    Uncordon,
 }
 
 impl ObjectAction {
@@ -81,6 +85,11 @@ impl ObjectAction {
                     Self::SuspendCronJob
                 },
             ],
+            "nav-nodes" => vec![if flag(raw, "/spec/unschedulable") {
+                Self::Uncordon
+            } else {
+                Self::Cordon
+            }],
             _ => Vec::new(),
         }
     }
@@ -165,7 +174,7 @@ pub async fn fetch_revisions(
     .await
 }
 
-async fn with_deadline<T>(
+pub(crate) async fn with_deadline<T>(
     message: &str,
     work: impl Future<Output = Result<T, CoreError>>,
 ) -> Result<T, CoreError> {
@@ -194,6 +203,7 @@ async fn run_with(
         ObjectAction::SuspendCronJob
         | ObjectAction::ResumeCronJob
         | ObjectAction::TriggerCronJob => &["nav-cronjobs"],
+        ObjectAction::Cordon | ObjectAction::Uncordon => &["nav-nodes"],
     };
     if !allowed.contains(&object.title_key) {
         return Err(CoreError::Invalid(format!(
@@ -214,7 +224,15 @@ async fn run_with(
         ObjectAction::SuspendCronJob => target.patch(json!({"spec": {"suspend": true}})).await,
         ObjectAction::ResumeCronJob => target.patch(json!({"spec": {"suspend": false}})).await,
         ObjectAction::TriggerCronJob => target.trigger().await,
+        ObjectAction::Cordon => target.patch(json!({"spec": {"unschedulable": true}})).await,
+        // The API server omits the field of a schedulable node, and so does kubectl.
+        ObjectAction::Uncordon => target.patch(json!({"spec": {"unschedulable": null}})).await,
     }
+}
+
+/// Cordons `node` with the client of a drain.
+pub(crate) async fn cordon(client: Client, node: &ObjectRef) -> Result<ActionOutcome, CoreError> {
+    run_with(client, node, ObjectAction::Cordon).await
 }
 
 /// An [`ObjectRef`] with the API that serves it.
@@ -237,7 +255,12 @@ impl<'a> Target<'a> {
     }
 
     fn error(&self, error: kube::Error, verb: &str, def: &ResourceDef) -> CoreError {
-        let message = request_error_message(&error, verb, def, self.object.namespace.as_deref());
+        let message = request_error_message(
+            &error,
+            verb,
+            &resource_name(def),
+            self.object.namespace.as_deref(),
+        );
         CoreError::from_kube_with(&error, message)
     }
 
@@ -355,11 +378,20 @@ fn to_value(object: &DynamicObject) -> Result<Value, CoreError> {
         .map_err(|error| CoreError::Invalid(format!("invalid resource object: {error}")))
 }
 
+/// The name RBAC rules and kubectl use, such as `jobs.batch`.
+fn resource_name(def: &ResourceDef) -> String {
+    if def.group.is_empty() {
+        def.plural.to_owned()
+    } else {
+        format!("{}.{}", def.plural, def.group)
+    }
+}
+
 /// Names the permission that a refused request needs; other errors keep their text.
-fn request_error_message(
+pub(crate) fn request_error_message(
     error: &kube::Error,
     verb: &str,
-    def: &ResourceDef,
+    resource: &str,
     namespace: Option<&str>,
 ) -> String {
     let kube::Error::Api(status) = error else {
@@ -368,11 +400,6 @@ fn request_error_message(
     if !status.is_forbidden() {
         return error.to_string();
     }
-    let resource = if def.group.is_empty() {
-        def.plural.to_owned()
-    } else {
-        format!("{}.{}", def.plural, def.group)
-    };
     let scope = match namespace {
         Some(namespace) => format!("in namespace \"{namespace}\""),
         None => "in the whole cluster".to_owned(),
@@ -694,6 +721,7 @@ mod tests {
         use ObjectAction::*;
         let idle = json!({"spec": {}});
         let paused = json!({"spec": {"paused": true, "suspend": true}});
+        let cordoned = json!({"spec": {"unschedulable": true}});
         let rollback = Rollback { revision: None };
         for (key, raw, expected) in [
             (
@@ -710,6 +738,8 @@ mod tests {
             ("nav-daemonsets", &idle, vec![Restart]),
             ("nav-cronjobs", &idle, vec![TriggerCronJob, SuspendCronJob]),
             ("nav-cronjobs", &paused, vec![TriggerCronJob, ResumeCronJob]),
+            ("nav-nodes", &idle, vec![Cordon]),
+            ("nav-nodes", &cordoned, vec![Uncordon]),
             ("nav-replicasets", &idle, vec![]),
         ] {
             assert_eq!(ObjectAction::offered(key, raw), expected, "{key}");
@@ -911,6 +941,18 @@ mod tests {
                 "cron-uid",
                 json!({"metadata": {"uid": "cron-uid"}, "spec": {"suspend": false}}),
             ),
+            (
+                ObjectAction::Cordon,
+                "nav-nodes",
+                "node-uid",
+                json!({"metadata": {"uid": "node-uid"}, "spec": {"unschedulable": true}}),
+            ),
+            (
+                ObjectAction::Uncordon,
+                "nav-nodes",
+                "node-uid",
+                json!({"metadata": {"uid": "node-uid"}, "spec": {"unschedulable": null}}),
+            ),
         ] {
             let (client, requests) = server(vec![(200, deployment())]);
             let outcome = run_with(client, &object(key, "web", uid), action)
@@ -980,7 +1022,7 @@ mod tests {
         let error = run_with(client, &target, ObjectAction::TriggerCronJob)
             .await
             .expect_err("forbidden");
-        assert!(matches!(error, CoreError::Api(_)));
+        assert!(matches!(error, CoreError::Forbidden(_)));
         let error = error.to_string();
         for part in [
             "\"create\"",

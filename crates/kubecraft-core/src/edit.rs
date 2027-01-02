@@ -8,30 +8,30 @@ use std::path::Path;
 use std::time::Duration;
 
 use kube::Client;
-use kube::api::{DynamicObject, PostParams};
+use kube::api::{DynamicObject, PostParams, TypeMeta};
 use kube::core::Status;
 use serde_json::Value;
 
-use crate::actions::dynamic_api;
+use crate::custom::{ResourceKind, client};
 use crate::error::CoreError;
-use crate::resources::{ResourceDef, get_raw_resource_opt, resource_def};
 
 const DRY_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The resource being edited.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The resource being edited, of a kind in the version it is read in.
+#[derive(Clone, Debug, PartialEq)]
 pub struct EditTarget {
-    pub title_key: &'static str,
+    pub kind: ResourceKind,
     pub namespace: Option<String>,
     pub name: String,
 }
 
 impl EditTarget {
-    fn def(&self) -> Result<ResourceDef, CoreError> {
-        resource_def(self.title_key).ok_or_else(|| {
-            CoreError::Invalid(format!("resource `{}` is not supported", self.title_key))
-        })
+    /// Whether both name the same object, even when its kind is read in another version.
+    pub fn same_object(&self, other: &Self) -> bool {
+        self.kind.page() == other.kind.page()
+            && self.namespace == other.namespace
+            && self.name == other.name
     }
 }
 
@@ -66,6 +66,19 @@ pub fn resource_version(object: &Value) -> Option<&str> {
     object.pointer("/metadata/resourceVersion")?.as_str()
 }
 
+/// What tells an object from another one created later under the same name.
+pub fn uid(object: &Value) -> Option<&str> {
+    object.pointer("/metadata/uid")?.as_str()
+}
+
+/// The version of the API an object was read in.
+pub fn api_version(object: &Value) -> &str {
+    object
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
 /// Whether `candidate` is a later version than `current`. Versions that are not numbers
 /// cannot be ordered, so any other version counts as later.
 pub fn is_newer(candidate: &Value, current: &Value) -> bool {
@@ -81,11 +94,14 @@ pub fn is_newer(candidate: &Value, current: &Value) -> bool {
 }
 
 /// The object to edit, with the kind and API version that list responses leave out.
-pub fn editable_object(title_key: &'static str, raw: &Value) -> Value {
+pub fn editable_object(kind: &ResourceKind, raw: &Value) -> Value {
     let mut object = raw.clone();
-    if let (Some(def), Some(fields)) = (resource_def(title_key), object.as_object_mut()) {
-        fields.insert("apiVersion".to_owned(), def.api_version.into());
-        fields.insert("kind".to_owned(), def.kind.into());
+    if let (Ok(types), Some(fields)) = (kind.type_meta(), object.as_object_mut()) {
+        // An object that names its version keeps it: the kind may be read in another one since.
+        fields
+            .entry("apiVersion")
+            .or_insert_with(|| types.api_version.into());
+        fields.entry("kind").or_insert_with(|| types.kind.into());
     }
     object
 }
@@ -113,32 +129,44 @@ pub fn prepare_replacement(
     base: &Value,
     yaml: &str,
 ) -> Result<Value, CoreError> {
-    let def = target.def()?;
+    let TypeMeta { api_version, kind } = target.kind.type_meta()?;
     let mut value = parse_manifest(yaml)?;
-    let expect = |path: &str, field: &str, expected: &str| match value.pointer(path) {
-        Some(found) if found.as_str() == Some(expected) => Ok(()),
-        found => Err(CoreError::Invalid(format!(
-            "`{field}` must stay `{expected}`, found {}",
-            found.map_or_else(|| "nothing".to_owned(), |found| format!("`{found}`"))
-        ))),
-    };
-    expect("/apiVersion", "apiVersion", def.api_version)?;
-    expect("/kind", "kind", def.kind)?;
-    expect("/metadata/name", "metadata.name", &target.name)?;
-    if let (true, Some(namespace)) = (def.namespaced, &target.namespace) {
-        expect("/metadata/namespace", "metadata.namespace", namespace)?;
+    let namespace = target
+        .namespace
+        .as_deref()
+        .filter(|_| target.kind.namespaced());
+    for (field, path, expected) in [
+        ("apiVersion", "/apiVersion", Some(api_version.as_str())),
+        ("kind", "/kind", Some(kind.as_str())),
+        ("metadata.name", "/metadata/name", Some(&*target.name)),
+        ("metadata.namespace", "/metadata/namespace", namespace),
+    ] {
+        let found = value.pointer(path).filter(|found| !found.is_null());
+        if found != expected.map(Value::from).as_ref() {
+            let quoted = |value: Option<String>| {
+                value.map_or_else(|| "empty".to_owned(), |value| format!("`{value}`"))
+            };
+            let found = found.map(|found| match found {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            });
+            return Err(CoreError::Invalid(format!(
+                "`{field}` must stay {}, found {}",
+                quoted(expected.map(str::to_owned)),
+                quoted(found)
+            )));
+        }
     }
-    if resource_version(base).is_none() {
+    if resource_version(base).is_none() || uid(base).is_none() {
         return Err(CoreError::Invalid(
             "the version of the edited object is unknown; reload it first".to_owned(),
         ));
     }
     if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
         for field in ["uid", "resourceVersion"] {
-            match base.pointer(&format!("/metadata/{field}")) {
-                Some(kept) => metadata.insert(field.to_owned(), kept.clone()),
-                None => metadata.remove(field),
-            };
+            if let Some(kept) = base.pointer(&format!("/metadata/{field}")) {
+                metadata.insert(field.to_owned(), kept.clone());
+            }
         }
     }
     serde_json::from_value::<DynamicObject>(value.clone())
@@ -206,7 +234,7 @@ pub async fn dry_run_replace(
     object: &Value,
 ) -> DryRunOutcome {
     let check = async {
-        match connect(kubeconfig, context).await {
+        match client(kubeconfig, context).await {
             Ok(client) => dry_run_replace_with(client, target, object).await,
             Err(error) => DryRunOutcome::Unavailable(error.to_string()),
         }
@@ -243,7 +271,7 @@ pub async fn replace_edited(
     object: &Value,
 ) -> ReplaceOutcome {
     let save = async {
-        match connect(kubeconfig, context).await {
+        match client(kubeconfig, context).await {
             Ok(client) => replace_edited_with(client, target, object).await,
             Err(error) => ReplaceOutcome::Failed(error.to_string()),
         }
@@ -286,20 +314,25 @@ async fn replace(
     object: &Value,
     dry_run: bool,
 ) -> Result<Value, ReplaceError> {
-    let def = target.def().map_err(ReplaceError::Local)?;
-    let namespace = target.namespace.as_deref().filter(|_| def.namespaced);
     let typed: DynamicObject = serde_json::from_value(object.clone()).map_err(|error| {
         ReplaceError::Local(CoreError::Invalid(format!(
             "invalid resource object: {error}"
         )))
     })?;
-    // Without a version the API server would overwrite whatever it holds.
-    if typed.metadata.resource_version.is_none() {
+    // Without them the API server would overwrite whatever it holds.
+    if typed.metadata.resource_version.is_none() || typed.metadata.uid.is_none() {
         return Err(ReplaceError::Local(CoreError::Invalid(
-            "the replacement has no resourceVersion".to_owned(),
+            "the replacement has no UID or resourceVersion".to_owned(),
         )));
     }
-    let api = dynamic_api(client.clone(), def, namespace).map_err(ReplaceError::Local)?;
+    let namespace = target
+        .namespace
+        .as_deref()
+        .filter(|_| target.kind.namespaced());
+    let api = target
+        .kind
+        .object_api(client, namespace)
+        .map_err(ReplaceError::Local)?;
     let params = PostParams {
         dry_run,
         ..PostParams::default()
@@ -322,9 +355,13 @@ async fn replace(
         return Err(ReplaceError::Api(error));
     }
     // Both codes have other causes, such as an admission webhook; look at the object itself.
-    match get_raw_resource_opt(client, def, namespace, &target.name).await {
-        Ok(None) => Err(ReplaceError::Missing),
-        Ok(Some(live)) if resource_version(&live) != resource_version(object) => {
+    let live = match api.get_opt(&target.name).await {
+        Ok(None) => return Err(ReplaceError::Missing),
+        Ok(Some(live)) => serde_json::to_value(&live).ok(),
+        Err(_) => None,
+    };
+    match live {
+        Some(live) if resource_version(&live) != resource_version(object) => {
             Err(ReplaceError::Conflict(Box::new(live)))
         }
         _ => Err(ReplaceError::Api(error)),
@@ -355,7 +392,8 @@ pub(crate) fn lacks_dry_run(status: &Status) -> bool {
 fn classify_dry_run_error(error: kube::Error) -> DryRunOutcome {
     let refused = match &error {
         kube::Error::Api(status) => {
-            matches!(status.code, 400 | 403 | 409 | 413 | 422)
+            // A 409 that is left here is a race or a busy quota, which another try may pass.
+            matches!(status.code, 400 | 403 | 413 | 422)
                 && !is_rbac_denial(status)
                 && !lacks_dry_run(status)
         }
@@ -369,13 +407,6 @@ fn classify_dry_run_error(error: kube::Error) -> DryRunOutcome {
     }
 }
 
-async fn connect(kubeconfig: Option<&Path>, context: &str) -> Result<Client, CoreError> {
-    match kubeconfig {
-        Some(path) => crate::session::connect_from(path, context).await,
-        None => crate::session::connect(context).await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +415,7 @@ mod tests {
 
     fn target() -> EditTarget {
         EditTarget {
-            title_key: "nav-configmaps",
+            kind: "nav-configmaps".into(),
             namespace: Some("app".to_owned()),
             name: "cfg".to_owned(),
         }
@@ -479,7 +510,14 @@ mod tests {
         let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: app\n  resourceVersion: '99'\ndata:\n  key: new\n";
         let prepared = prepare_replacement(&target(), &base, yaml).expect("prepared");
         assert_eq!(prepared, object("7", "new"));
-        assert!(prepare_replacement(&target(), &json!({}), yaml).is_err());
+        for field in ["uid", "resourceVersion"] {
+            let mut unknown = base.clone();
+            unknown["metadata"]
+                .as_object_mut()
+                .expect("metadata")
+                .remove(field);
+            assert!(prepare_replacement(&target(), &unknown, yaml).is_err());
+        }
     }
 
     #[test]
@@ -491,6 +529,8 @@ mod tests {
             ("name: cfg", "name: other"),
             ("namespace: app", "namespace: other"),
             ("kind: ConfigMap", "kind: Secret"),
+            ("kind: ConfigMap\n", ""),
+            ("  namespace: app\n", ""),
             ("apiVersion: v1", "apiVersion: v2"),
             ("  key: old", "  key: old\n  key: again"),
             ("  key: old", "  key: [old"),
@@ -511,7 +551,10 @@ mod tests {
 
     #[test]
     fn listed_objects_get_their_kind_back() {
-        let edited = editable_object("nav-configmaps", &json!({"metadata": {"name": "cfg"}}));
+        let edited = editable_object(
+            &"nav-configmaps".into(),
+            &json!({"metadata": {"name": "cfg"}}),
+        );
         assert_eq!(edited["kind"], "ConfigMap");
         assert_eq!(edited["apiVersion"], "v1");
     }
@@ -620,18 +663,134 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_object_without_a_version_is_never_sent() {
-        let (client, seen) = server(Vec::new()).await;
-        let mut unversioned = object("7", "mine");
-        unversioned["metadata"]
-            .as_object_mut()
-            .expect("metadata")
-            .remove("resourceVersion");
+    async fn an_object_without_a_version_or_uid_is_never_sent() {
+        for field in ["resourceVersion", "uid"] {
+            let (client, seen) = server(Vec::new()).await;
+            let mut incomplete = object("7", "mine");
+            incomplete["metadata"]
+                .as_object_mut()
+                .expect("metadata")
+                .remove(field);
+            assert!(matches!(
+                replace_edited_with(client, &target(), &incomplete).await,
+                ReplaceOutcome::Failed(_)
+            ));
+            assert!(seen.await.expect("server").is_empty());
+        }
+    }
+
+    fn widget(version: &str, namespaced: bool) -> ResourceKind {
+        let definition = json!({
+            "metadata": {"name": "widgets.a.test"},
+            "spec": {
+                "group": "a.test",
+                "scope": if namespaced { "Namespaced" } else { "Cluster" },
+                "names": {"kind": "Widget", "plural": "widgets"},
+                "versions": [{"name": version, "served": true, "storage": true}]
+            }
+        });
+        let kind = crate::custom::CustomKind::from_definition(&definition).expect("served");
+        ResourceKind::Custom(std::sync::Arc::new(kind))
+    }
+
+    fn widget_target(version: &str) -> EditTarget {
+        EditTarget {
+            kind: widget(version, true),
+            namespace: Some("shop".to_owned()),
+            name: "web".to_owned(),
+        }
+    }
+
+    #[test]
+    fn custom_objects_have_to_stay_the_same_in_the_version_that_is_read() {
+        let base = json!({
+            "apiVersion": "a.test/v1", "kind": "Widget",
+            "metadata": {
+                "name": "web", "namespace": "shop", "uid": "uid-1", "resourceVersion": "7"
+            },
+            "spec": {"a": 1}
+        });
+        let yaml = crate::yaml_for_raw(&base);
+        let prepare = |target: &EditTarget, yaml: &str| prepare_replacement(target, &base, yaml);
+        assert_eq!(prepare(&widget_target("v1"), &yaml), Ok(base.clone()));
+        for (from, to) in [
+            ("a.test/v1", "a.test/v2"),
+            ("kind: Widget", "kind: Gadget"),
+            ("name: web", "name: other"),
+            ("namespace: shop", "namespace: other"),
+            ("  namespace: shop\n", ""),
+        ] {
+            let edited = yaml.replacen(from, to, 1);
+            assert_ne!(edited, yaml, "{from} not found");
+            assert!(prepare(&widget_target("v1"), &edited).is_err(), "{to}");
+        }
+
+        // The kind is read in another version since: the text has to follow it.
+        let error = prepare(&widget_target("v2"), &yaml).expect_err("old version");
+        assert_eq!(
+            error.to_string(),
+            "`apiVersion` must stay `a.test/v2`, found `a.test/v1`"
+        );
+        let adapted = yaml.replacen("a.test/v1", "a.test/v2", 1);
+        assert!(prepare(&widget_target("v2"), &adapted).is_ok());
+        assert!(widget_target("v1").same_object(&widget_target("v2")));
+
+        // An object of the whole cluster does not get a namespace.
+        let cluster_wide = EditTarget {
+            kind: widget("v1", false),
+            namespace: None,
+            name: "web".to_owned(),
+        };
+        assert!(prepare(&cluster_wide, &yaml).is_err());
+        assert!(prepare(&cluster_wide, &yaml.replace("  namespace: shop\n", "")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn custom_objects_are_checked_and_saved_like_built_in_ones() {
+        let object = |version: &str| {
+            json!({
+                "apiVersion": "a.test/v1", "kind": "Widget",
+                "metadata": {
+                    "name": "web", "namespace": "shop", "uid": "uid-1",
+                    "resourceVersion": version
+                }
+            })
+        };
+        let target = widget_target("v1");
+        let (client, seen) = server(vec![
+            failure(409, "Conflict", "the object has been modified"),
+            (200, object("9")),
+        ])
+        .await;
+        assert_eq!(
+            dry_run_replace_with(client, &target, &object("7")).await,
+            DryRunOutcome::Conflict(Box::new(object("9")))
+        );
+        let seen = seen.await.expect("server");
+        let path = "/apis/a.test/v1/namespaces/shop/widgets/web";
+        assert!(seen[0].0.starts_with(&format!("PUT {path}?")));
+        assert!(seen[0].0.contains("dryRun=All"), "{}", seen[0].0);
+        assert!(seen[1].0.starts_with(&format!("GET {path} ")));
+
+        let (client, seen) = server(vec![(200, object("8"))]).await;
+        assert_eq!(
+            replace_edited_with(client, &target, &object("7")).await,
+            ReplaceOutcome::Saved(Box::new(object("8")))
+        );
+        assert!(!seen.await.expect("server")[0].0.contains("dryRun"));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_that_cannot_be_looked_at_is_not_a_refusal() {
+        let (client, _seen) = server(vec![
+            failure(409, "Conflict", "the object has been modified"),
+            failure(403, "Forbidden", "cannot get"),
+        ])
+        .await;
         assert!(matches!(
-            replace_edited_with(client, &target(), &unversioned).await,
-            ReplaceOutcome::Failed(_)
+            dry_run_replace_with(client, &target(), &object("7", "mine")).await,
+            DryRunOutcome::Unavailable(message) if message.contains("has been modified")
         ));
-        assert!(seen.await.expect("server").is_empty());
     }
 
     #[test]
