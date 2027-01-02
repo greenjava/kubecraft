@@ -190,7 +190,7 @@ impl Namespaces {
     }
 
     /// Every known namespace, with those of the `loaded` objects.
-    fn known<'a>(&'a self, loaded: impl Iterator<Item = &'a str>) -> Vec<String> {
+    pub fn known<'a>(&'a self, loaded: impl Iterator<Item = &'a str>) -> Vec<String> {
         let listed: &[String] = match &self.list {
             NamespaceList::Ready(namespaces) => namespaces,
             _ => &[],

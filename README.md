@@ -250,6 +250,18 @@ bar is kept.
   not wait for the rollout to finish. Trigger needs the `get` verb on `cronjobs` and `create`
   on `jobs`. The other actions need `patch` on the workload, plus `get` for restart and
   rollback, and `list` on `replicasets` for rollback.
+- **Create**: the plus button in the top bar opens a YAML editor for the current cluster:
+  paste, open a file, or start from a template (Deployment, Service, Config Map, Secret,
+  Ingress, Job, Cron Job, Namespace). One text holds up to 100 objects and 1 MiB, separated by
+  `---` or in a `List`. Kinds are looked up in the cluster, so custom resources work, and
+  objects without a namespace go to the one shown in the dialog. Each object is dry-run and can
+  be reviewed before anything is created; a misspelt field is refused. Namespaces and Custom
+  Resource Definitions are created first, and what depends on them can only be checked at that
+  point. Existing objects are skipped, never overwritten. Every object gets its own result, and
+  after a partial failure only the rest is retried; nothing that was created is removed. Limits:
+  YAML merge keys (`<<`) are refused, and an object whose dry run needs another new object that
+  is neither its namespace nor its definition, such as a Pod with a new Service Account, has to
+  be created after it. Creating needs the `create` verb, for the dry run too.
 - **Node actions**: the details drawer cordons, uncordons and drains a node, and the node list
   has a Scheduling column. A drain works like `kubectl drain`: it cordons the node, evicts its
   pods through the Eviction API so that PodDisruptionBudgets are respected, asks again for

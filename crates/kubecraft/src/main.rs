@@ -6,6 +6,7 @@ mod ansi;
 mod app;
 mod bulk;
 mod charts;
+mod create;
 mod custom;
 mod details;
 mod drain;

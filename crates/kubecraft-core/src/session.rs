@@ -73,6 +73,9 @@ pub async fn connect_from(path: &Path, context: &str) -> Result<Client, CoreErro
 
 /// Builds a client that reports the answers 429, 503 and 504 instead of repeating the request
 /// on its own, for callers that show a refusal and choose when to try again.
+///
+/// Creations need it too: the server may have stored an object before it answered 503 or 504,
+/// so a repeated creation could store a second one or report the first as already existing.
 pub(crate) async fn connect_without_retry(
     path: Option<&Path>,
     context: &str,

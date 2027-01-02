@@ -1,0 +1,1 @@
+Create resources from YAML with the plus button in the top bar: paste, open a file or start from a template, with several objects and custom resources in one text. Each object is checked by the API server and reviewed first, existing objects are never overwritten, and after a partial failure only the rest is retried.

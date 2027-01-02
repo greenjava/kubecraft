@@ -171,7 +171,7 @@ pub struct ApplyOutcome {
 }
 
 /// Removes server-owned fields copied from a fetched object before creating it.
-fn strip_create_fields(value: &mut serde_json::Value) {
+pub(crate) fn strip_create_fields(value: &mut serde_json::Value) {
     let Some(object) = value.as_object_mut() else {
         return;
     };

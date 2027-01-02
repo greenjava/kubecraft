@@ -52,6 +52,7 @@ use crate::charts::{
     ChartData, ChartSeries, MetricUnit, TimeAxis, UsagePoint, chart_colors, chart_legend,
     donut_chart, legend_row, time_series_chart,
 };
+use crate::create::{self, Creator};
 use crate::custom::{self, CustomResources, PageState};
 use crate::details;
 use crate::drain::CloseChoice;
@@ -1652,6 +1653,13 @@ enum ResourceLoad {
 
 type ResourceKey = (Option<String>, String);
 
+/// Text and work that closing the window would lose.
+#[derive(PartialEq)]
+struct Unsaved {
+    edits: String,
+    creation: Option<(String, bool)>,
+}
+
 /// A move away from the YAML editor, kept while the user decides about unsaved edits.
 #[derive(Clone, Debug)]
 enum Leave {
@@ -1948,6 +1956,18 @@ fn replace_row(rows: &mut [ResourceRow], row: ResourceRow) {
     }
 }
 
+/// Replaces the row of an edited object by what was saved. An edit of labels or data leaves the
+/// generation as it is, so only the resource version tells whether the watch is ahead.
+fn replace_saved_row(rows: &mut [ResourceRow], row: ResourceRow) {
+    use kubecraft_core::edit::{is_newer, uid};
+    if let Some(old) = rows
+        .iter_mut()
+        .find(|old| uid(&old.raw) == uid(&row.raw) && is_newer(&row.raw, &old.raw))
+    {
+        *old = row;
+    }
+}
+
 fn context_source_path(source: &ContextSource) -> Option<PathBuf> {
     match source {
         ContextSource::Default => None,
@@ -2126,11 +2146,12 @@ pub struct KubecraftApp {
     port_forward_start_queue: VecDeque<u64>,
     show_yaml: bool,
     yaml: YamlEditor,
+    create: Creator,
     /// Navigation waiting for the user to drop unsaved YAML edits.
     pending_leave: Option<Leave>,
-    /// The text the user agreed to lose by closing the window. Closing may still be held up by
+    /// What the user agreed to lose by closing the window. Closing may still be held up by
     /// other questions, so it is kept until then.
-    close_discards: Option<String>,
+    close_discards: Option<Unsaved>,
     terminals: HashMap<u64, TerminalSession>,
     terminal_output: Arc<Mutex<TerminalOutputQueue>>,
     watch_stop: Option<tokio::sync::watch::Sender<bool>>,
@@ -2868,6 +2889,7 @@ impl KubecraftApp {
             port_forward_start_queue: VecDeque::new(),
             show_yaml: false,
             yaml: YamlEditor::default(),
+            create: Creator::default(),
             pending_leave: None,
             close_discards: None,
             terminals: HashMap::new(),
@@ -3353,7 +3375,10 @@ impl KubecraftApp {
             self.runtime_warning = Some(warning);
         }
         // Reloading can close the edited context, so it waits for unsaved edits.
-        if !self.yaml.busy() && self.watch_fingerprint() != self.config_fingerprint {
+        if !self.yaml.busy()
+            && !self.create.is_open()
+            && self.watch_fingerprint() != self.config_fingerprint
+        {
             self.reload_contexts(ctx);
         }
         // Keep the poll chain alive even after a successful poll during idle periods.
@@ -3935,7 +3960,7 @@ impl KubecraftApp {
                             stored.and_then(|object| self.custom.kind(title_key)?.row(&object))
                         && let ResourceLoad::Ready(list) = &mut self.resource_load
                     {
-                        replace_row(&mut list.rows, row);
+                        replace_saved_row(&mut list.rows, row);
                         self.tables.list_changed();
                     }
                 }
@@ -5892,21 +5917,30 @@ impl KubecraftApp {
         }
     }
 
-    /// Whether YAML edits hold back a navigation, which then waits for the user or for the
-    /// result of a running save.
+    /// Whether YAML edits or a creation hold back a navigation, which then waits for the user or
+    /// for the result of a running save.
     fn hold_unsaved(&mut self, leave: impl FnOnce() -> Leave) -> bool {
-        if !self.yaml.busy() {
+        if !self.yaml.busy() && !self.create.dirty() {
             return false;
         }
         let leave = leave();
         if matches!(leave, Leave::CloseWindow)
             && !self.yaml.saving()
-            && self.close_discards.as_ref() == Some(&self.yaml.buffer)
+            && self.close_discards.as_ref() == Some(&self.unsaved())
         {
             return false;
         }
+        self.create.stop_asking();
         self.pending_leave = Some(leave);
         true
+    }
+
+    /// What closing the window would lose now.
+    fn unsaved(&self) -> Unsaved {
+        Unsaved {
+            edits: self.yaml.buffer.clone(),
+            creation: self.create.unsaved(),
+        }
     }
 
     /// The window stays open after all: nothing agreed to for closing it holds any longer.
@@ -5915,17 +5949,42 @@ impl KubecraftApp {
         self.close_discards = None;
     }
 
+    /// Opens the create dialog on the current cluster and namespace.
+    fn open_create(&mut self) {
+        let Some(active) = self.selected.clone() else {
+            return;
+        };
+        let namespace = self
+            .namespace_filter
+            .clone()
+            .or_else(|| self.selected_context()?.namespace.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        self.create.open(create::Target {
+            kubeconfig: context_source_path(&active.source),
+            context: active.name,
+            known_namespaces: self.namespaces.known(std::iter::once(namespace.as_str())),
+            namespace,
+        });
+    }
+
     fn yaml_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
         if let Some(command) = self.yaml.dialogs(ctx, p) {
             self.run_yaml_command(ctx, command);
         }
+        self.create.show(
+            ctx,
+            p,
+            self.runtime.as_ref(),
+            self.preferences.editor_font_pt(),
+            self.preferences.editor_line_numbers,
+        );
         // What is being saved can no longer be dropped; its result decides what to ask.
         if self.pending_leave.is_none() || self.yaml.saving() {
             return;
         }
         // The save may have finished meanwhile, and a review without changes has nothing to lose.
-        let choice = if self.yaml.dirty() {
-            yaml_edit::leave_dialog(ctx, p)
+        let choice = if self.yaml.dirty() || self.create.dirty() {
+            self.create.leave_dialog(ctx, p)
         } else {
             Some(true)
         };
@@ -5942,7 +6001,7 @@ impl KubecraftApp {
         if matches!(leave, Leave::CloseWindow) {
             if discard {
                 // A drain may still keep the window open, and the edits with it.
-                self.close_discards = Some(self.yaml.buffer.clone());
+                self.close_discards = Some(self.unsaved());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 // Closing again later must not restart into an update.
@@ -5954,6 +6013,7 @@ impl KubecraftApp {
             return;
         }
         self.yaml.reset();
+        self.create.close();
         match leave {
             Leave::Page(page) => self.open_page(page),
             Leave::Back => self.go_back(),
@@ -6459,6 +6519,7 @@ impl KubecraftApp {
         let mut go_back = false;
         let mut go_forward = false;
         let mut open_settings = false;
+        let mut open_create = false;
         let mut toggle_maximize = false;
         let mut close_requested = false;
         let integrated_titlebar = self.integrated_titlebar;
@@ -6560,6 +6621,19 @@ impl KubecraftApp {
                 {
                     open_settings = true;
                 }
+                let can_create = self.selected.is_some() && self.page != Page::Welcome;
+                if icon_button(
+                    ui,
+                    p,
+                    ph::PLUS,
+                    &t("create-tooltip"),
+                    can_create,
+                    self.create.is_open(),
+                )
+                .clicked()
+                {
+                    open_create = true;
+                }
                 let shortcut = ui.ctx().format_shortcut(&SEARCH_SHORTCUT);
                 if icon_button(
                     ui,
@@ -6577,6 +6651,9 @@ impl KubecraftApp {
         });
         if open_settings {
             self.settings_open = true;
+        }
+        if open_create {
+            self.open_create();
         }
         if close_requested {
             if self.mcp_save_blocking() {
@@ -15410,6 +15487,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_creation_is_only_lost_when_the_user_agrees() {
+        if !isolated("a_creation_is_only_lost_when_the_user_agrees") {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = editing_app(&ctx);
+        app.yaml.reset();
+        app.open_create();
+        assert!(app.create.is_open());
+        assert!(!app.hold_unsaved(|| Leave::Back), "nothing typed yet");
+        app.create.type_text("mine: 1\n");
+
+        assert!(app.hold_unsaved(|| Leave::CloseWindow));
+        app.finish_leave(&ctx, true);
+        // Another question may still keep the window, and the text with it.
+        assert!(app.create.dirty());
+        assert!(!app.hold_unsaved(|| Leave::CloseWindow));
+        app.create.type_text("more: 2\n");
+        assert!(app.hold_unsaved(|| Leave::CloseWindow), "newer text");
+        app.finish_leave(&ctx, false);
+        assert!(app.create.dirty());
+
+        assert!(app.hold_unsaved(|| Leave::Back));
+        app.finish_leave(&ctx, true);
+        assert!(!app.create.is_open());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn edits_are_only_lost_when_the_window_really_closes() {
         if !isolated("edits_are_only_lost_when_the_window_really_closes") {
             return;
@@ -15618,6 +15724,26 @@ mod tests {
             let mut rows = vec![row(shown, false)];
             replace_row(&mut rows, row(answer, true));
             assert_eq!(rows[0].raw["spec"]["unschedulable"], replaced, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_saved_edit_replaces_its_row_even_in_the_same_generation() {
+        let row = |uid: &str, version: &str, label: &str| ResourceRow {
+            raw: serde_json::json!({"metadata": {
+                "uid": uid, "generation": 2, "resourceVersion": version, "labels": {"a": label}
+            }}),
+            ..resource_row("web", Some("shop"), "")
+        };
+        for (uid, shown, replaced) in [("a", "9", true), ("a", "11", false), ("b", "9", false)] {
+            let mut rows = vec![row(uid, shown, "old")];
+            replace_saved_row(&mut rows, row("a", "10", "new"));
+            let expected = if replaced { "new" } else { "old" };
+            assert_eq!(rows[0].raw["metadata"]["labels"]["a"], expected, "{shown}");
+            // An action result of the same generation keeps the row of the watch.
+            let mut rows = vec![row(uid, shown, "old")];
+            replace_row(&mut rows, row("a", "10", "new"));
+            assert_eq!(rows[0].raw["metadata"]["labels"]["a"], "old");
         }
     }
 

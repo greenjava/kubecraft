@@ -40,6 +40,8 @@ enum Stage {
     #[default]
     Editing,
     Review {
+        /// What was checked, in the version it was checked in.
+        target: EditTarget,
         object: Value,
         diff: ObjectDiff,
         check: Check,
@@ -140,6 +142,17 @@ impl YamlEditor {
                 }
             }
         }
+        // The object was checked for the other version, and can only be saved there. The text
+        // stays, and `version_ui` explains what changed.
+        if let Stage::Review {
+            target: checked,
+            saving: false,
+            ..
+        } = &self.stage
+            && checked.kind.type_meta().ok() != target.kind.type_meta().ok()
+        {
+            self.back_to_editing();
+        }
         self.target = Some(target);
         opened
     }
@@ -177,6 +190,7 @@ impl YamlEditor {
         let diff = diff_objects(Some(&self.base), &object, &review::secret_labels());
         let unchanged = diff.is_empty();
         self.stage = Stage::Review {
+            target: target.clone(),
             object: object.clone(),
             diff,
             check: Check::Running,
@@ -197,8 +211,8 @@ impl YamlEditor {
     }
 
     fn confirm(&mut self) -> Option<Command> {
-        let target = self.target.clone()?;
         let Stage::Review {
+            target,
             object,
             diff,
             check,
@@ -213,7 +227,7 @@ impl YamlEditor {
         }
         *saving = true;
         *failure = None;
-        let object = object.clone();
+        let (target, object) = (target.clone(), object.clone());
         Some(self.command(target, object, true))
     }
 
@@ -524,6 +538,22 @@ pub fn leave_dialog(ctx: &egui::Context, p: &Palette) -> Option<bool> {
 }
 
 fn discard_dialog(ctx: &egui::Context, p: &Palette, prompt: &str) -> Option<bool> {
+    let texts = [
+        "yaml-leave-title",
+        prompt,
+        "yaml-leave-discard",
+        "yaml-leave-stay",
+    ];
+    question_dialog(ctx, p, texts.map(t))
+}
+
+/// Asks whether to go on and lose something. The texts are the title, the question and the
+/// labels to go on and to stay.
+pub fn question_dialog(
+    ctx: &egui::Context,
+    p: &Palette,
+    [title, prompt, go_on, keep]: [String; 4],
+) -> Option<bool> {
     let mut discard = false;
     let mut stay = false;
     let escape = widgets::dialog(
@@ -531,19 +561,14 @@ fn discard_dialog(ctx: &egui::Context, p: &Palette, prompt: &str) -> Option<bool
         p,
         "yaml-leave-dialog",
         emoji::WARNING,
-        &t("yaml-leave-title"),
+        &title,
         420.0,
         |ui| {
-            ui.label(RichText::new(t(prompt)).color(p.text_primary));
+            ui.label(RichText::new(prompt).color(p.text_primary));
             (discard, stay) = widgets::dialog_actions(
                 ui,
-                widgets::button(
-                    p,
-                    ButtonKind::Danger,
-                    emoji::DELETE,
-                    &t("yaml-leave-discard"),
-                ),
-                &t("yaml-leave-stay"),
+                widgets::button(p, ButtonKind::Danger, emoji::DELETE, &go_on),
+                &keep,
             );
         },
     );
@@ -844,8 +869,28 @@ mod tests {
 
         // Adapted to the new version, the edits can be saved.
         editor.buffer = editor.buffer.replace("a.test/v2", "a.test/v3");
-        assert!(editor.start_review().is_some());
-        editor.back_to_editing();
+        let check = editor.start_review().expect("check");
+        editor.answer(check.request, Answer::Checked(DryRunOutcome::Accepted));
+
+        // Another version before the confirmation closes the review and keeps the text.
+        editor.sync(target("v4"), Live::Present(&object("v4")));
+        assert!(matches!(editor.stage, Stage::Editing));
+        assert!(editor.confirm().is_none());
+        assert!(editor.buffer.contains("a.test/v3") && editor.buffer.contains("v2: 5"));
+
+        // A save on its way keeps the version that was checked, and its answer is awaited.
+        editor.sync(target("v3"), Live::Unknown);
+        let check = editor.start_review().expect("check");
+        editor.answer(check.request, Answer::Checked(DryRunOutcome::Accepted));
+        let save = editor.confirm().expect("save");
+        assert_eq!(save.target, target("v3"));
+        editor.sync(target("v4"), Live::Unknown);
+        assert!(editor.saving());
+        let failed = Answer::Saved(ReplaceOutcome::Failed("no".to_owned()));
+        editor.answer(save.request, failed);
+        editor.sync(target("v4"), Live::Unknown);
+        assert!(editor.confirm().is_none(), "needs a new check");
+        editor.sync(target("v3"), Live::Unknown);
 
         editor.reload = Some(object("v3"));
         editor.answer_reload(true);

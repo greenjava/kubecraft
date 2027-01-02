@@ -1,4 +1,4 @@
-//! Bounded parsing of client-supplied YAML/JSON manifests.
+//! Bounded parsing of YAML/JSON manifests.
 //!
 //! YAML aliases can expand a small document into a very large value, so the size of the
 //! result is limited while it is being built rather than after parsing. The same applies to
@@ -10,33 +10,75 @@ use std::fmt;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-/// Maximum nesting of lists and mappings, counting the document itself as one level.
-const MAX_DEPTH: usize = 32;
-/// Maximum number of scalars, lists and mappings in a parsed manifest.
-const MAX_NODES: usize = 50_000;
-/// Maximum total size of the strings and keys in a parsed manifest.
-const MAX_STRING_BYTES: usize = 1024 * 1024;
+/// Bounds of a parsed manifest.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Maximum nesting of lists and mappings, counting the document itself as one level.
+    pub depth: usize,
+    /// Maximum number of scalars, lists and mappings, over all documents.
+    pub nodes: usize,
+    /// Maximum total size of the strings and keys, over all documents.
+    pub string_bytes: usize,
+    /// Refuse a key set twice, where the last value would silently win, and merge keys
+    /// (`<<`), which would be sent as they are.
+    pub strict_keys: bool,
+}
 
 /// Parses one manifest, refusing documents that expand beyond the limits.
-pub(crate) fn parse(text: &str) -> Result<Value, String> {
-    let budget = Budget {
-        nodes: Cell::new(MAX_NODES),
-        bytes: Cell::new(MAX_STRING_BYTES),
-    };
+pub fn parse(text: &str, limits: &Limits) -> Result<Value, String> {
     BoundedValue {
-        budget: &budget,
+        budget: &Budget::new(limits),
         depth: 1,
     }
     .deserialize(serde_yaml::Deserializer::from_str(text))
     .map_err(|error| error.to_string())
 }
 
+/// Parses a stream of documents separated by `---`. Empty documents are left out, and the
+/// limits apply to the whole stream. Each value comes with its one-based position.
+pub fn parse_documents(
+    text: &str,
+    limits: &Limits,
+    max_documents: usize,
+) -> Result<Vec<(usize, Value)>, String> {
+    let budget = Budget::new(limits);
+    let mut documents = Vec::new();
+    for (index, document) in serde_yaml::Deserializer::from_str(text).enumerate() {
+        let number = index + 1;
+        let value = BoundedValue {
+            budget: &budget,
+            depth: 1,
+        }
+        .deserialize(document)
+        .map_err(|error| format!("document {number}: {error}"))?;
+        if value.is_null() {
+            continue;
+        }
+        if documents.len() == max_documents {
+            return Err(format!("more than {max_documents} documents"));
+        }
+        documents.push((number, value));
+    }
+    Ok(documents)
+}
+
 struct Budget {
+    depth: usize,
     nodes: Cell<usize>,
     bytes: Cell<usize>,
+    strict_keys: bool,
 }
 
 impl Budget {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            depth: limits.depth,
+            nodes: Cell::new(limits.nodes),
+            bytes: Cell::new(limits.string_bytes),
+            strict_keys: limits.strict_keys,
+        }
+    }
+
     fn take_node<E: Error>(&self) -> Result<(), E> {
         take(&self.nodes, 1, "manifest has too many values")
     }
@@ -74,9 +116,10 @@ impl<'de> DeserializeSeed<'de> for BoundedValue<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        if self.depth > MAX_DEPTH {
+        if self.depth > self.budget.depth {
             return Err(D::Error::custom(format!(
-                "manifest nesting exceeds {MAX_DEPTH} levels"
+                "manifest nesting exceeds {} levels",
+                self.budget.depth
             )));
         }
         self.budget.take_node()?;
@@ -138,6 +181,14 @@ impl<'de> Visitor<'de> for BoundedValue<'_> {
         let mut map = Map::new();
         while let Some(key) = access.next_key::<String>()? {
             self.budget.take_bytes(key.len())?;
+            if self.budget.strict_keys {
+                if key == "<<" {
+                    return Err(A::Error::custom("YAML merge keys (`<<`) are not supported"));
+                }
+                if map.contains_key(&key) {
+                    return Err(A::Error::custom(format!("key `{key}` is set twice")));
+                }
+            }
             map.insert(key, access.next_value_seed(self.child())?);
         }
         Ok(Value::Object(map))
@@ -147,6 +198,57 @@ impl<'de> Visitor<'de> for BoundedValue<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAX_DEPTH: usize = 32;
+    const LIMITS: Limits = Limits {
+        depth: MAX_DEPTH,
+        nodes: 50_000,
+        string_bytes: 1024 * 1024,
+        strict_keys: false,
+    };
+
+    fn parse(text: &str) -> Result<Value, String> {
+        super::parse(text, &LIMITS)
+    }
+
+    #[test]
+    fn documents_are_split_outside_of_text() {
+        let text =
+            "# only a comment\n---\na: |\n  x\n  ---\n  y\n---\n---\nb: '--- '\n...\n---\nc: 1\n";
+        let documents = parse_documents(text, &LIMITS, 3).expect("documents");
+        let values: Vec<_> = documents.iter().map(|(_, value)| value.clone()).collect();
+        assert_eq!(
+            values,
+            [
+                serde_json::json!({"a": "x\n---\ny\n"}),
+                serde_json::json!({"b": "--- "}),
+                serde_json::json!({"c": 1}),
+            ]
+        );
+        assert!(parse_documents(text, &LIMITS, 2).is_err());
+        assert!(parse_documents("", &LIMITS, 2).expect("empty").is_empty());
+        let error = parse_documents("a: 1\n---\nb: [\n", &LIMITS, 5).expect_err("invalid");
+        assert!(error.starts_with("document 2:"), "{error}");
+    }
+
+    #[test]
+    fn documents_share_one_budget() {
+        let limits = Limits { nodes: 5, ..LIMITS };
+        assert!(parse_documents("[1, 2]\n---\n[1]\n", &limits, 5).is_ok());
+        assert!(parse_documents("[1, 2]\n---\n[1, 2]\n", &limits, 5).is_err());
+    }
+
+    #[test]
+    fn strict_keys_refuse_duplicates_and_merges() {
+        let strict = Limits {
+            strict_keys: true,
+            ..LIMITS
+        };
+        for text in ["a: 1\na: 2\n", "base: &b {x: 1}\nc:\n  <<: *b\n"] {
+            assert!(parse(text).is_ok(), "{text}");
+            assert!(super::parse(text, &strict).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn manifests_parse_like_plain_yaml() {

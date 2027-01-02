@@ -152,6 +152,12 @@ fn check_ui(ui: &mut egui::Ui, p: &Palette, check: &Check) {
 
 /// Draws a diff with a summary, line numbers and `+`/`-` markers.
 pub fn diff_ui(ui: &mut egui::Ui, p: &Palette, diff: &ObjectDiff) {
+    let half = ui.ctx().content_rect().height() * 0.5;
+    diff_ui_within(ui, p, diff, half);
+}
+
+/// [`diff_ui`] for a dialog that shows more than the diff.
+pub fn diff_ui_within(ui: &mut egui::Ui, p: &Palette, diff: &ObjectDiff, max_height: f32) {
     widgets::note(
         ui,
         p,
@@ -178,7 +184,7 @@ pub fn diff_ui(ui: &mut egui::Ui, p: &Palette, diff: &ObjectDiff) {
         .unwrap_or(0)
         .to_string()
         .len();
-    let max_height = (ui.ctx().content_rect().height() * 0.5).max(120.0);
+    let max_height = max_height.max(120.0);
     widgets::field_frame(p).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::both()
