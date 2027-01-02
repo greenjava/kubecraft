@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
+### Added
+
+- Get told about new Kubecraft versions, read their notes, and install them from the app after their signature is verified. Settings can turn the daily check off.
+- Create resources from YAML with the plus button in the top bar: paste, open a file or start from a template, with several objects and custom resources in one text. Each object is checked by the API server and reviewed first, existing objects are never overwritten, and after a partial failure only the rest is retried.
+- Browse custom resources: the sidebar lists the kinds of the cluster by API group and follows their definitions, and each kind has a live list with its own columns, details with conditions and events, YAML editing, deletion and favorites. Without the right to list definitions, kinds are found through the API groups.
+- Search the whole context with Ctrl+K (Cmd+K on macOS) or the top-bar magnifier: pages and resources of any kind, custom ones included, by name and namespace, with `kind:` and `ns:` filters. The dialog says which kinds could not be searched completely.
+- Manage Helm releases from their details: read values, manifest, notes and history, upgrade with edited values after a dry-run preview, roll back to a chosen revision, and uninstall. Secret data in manifests stays hidden until asked for.
+- Use Kubecraft with credentials limited to some namespaces: picking a namespace now limits lists, live updates, pod metrics and Helm releases to it, a refused cluster-wide list falls back to the namespace of the kubeconfig context, and namespaces that cannot be listed can be typed and are remembered per context.
+- Cordon, uncordon and drain nodes from the details drawer. A drain previews the pods to evict, respects PodDisruptionBudgets, shows the progress of each pod and can be stopped. The node list shows whether scheduling is disabled.
+- Follow pod logs live: choose the container, pause, read the log from before the last restart, show timestamps, search, and copy or save the displayed lines. Terminals can also be opened in a chosen container.
+- Sort pods, resources, custom resources and Helm releases by any column, with ages, counts, ratios, quantities and versions compared by value, and select several rows to delete or scale them together: the confirmation lists every object, each one gets its own result, and failures can be retried.
+- Restart Deployments, Stateful Sets and Daemon Sets, roll a Deployment back to an earlier revision, pause or resume its rollout, and suspend, resume or trigger Cron Jobs from the details drawer.
+- Saving an edited YAML now opens a review first: a line diff of the change, with Secret values hidden, and a server-side dry run that reports validation and admission errors before you confirm.
+
+### Fixed
+
+- The Cluster page header names the namespace whose pods are shown instead of the one set in the kubeconfig.
+- List Helm releases with Helm 4, which no longer accepts `helm list --all`.
+- Keep the window responsive when many objects of a long list change at once: live updates are now grouped instead of copying the whole list for every change.
+- Interrupted live updates, such as a missing `watch` right, are now shown above the list instead of being retried silently, and access errors name the missing RBAC verbs and resource.
+- YAML edits are no longer lost when the resource changes on the server, the list reloads or you navigate away: conflicts show what changed and let you reapply your edits or reload, and leaving with unsaved edits asks first.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

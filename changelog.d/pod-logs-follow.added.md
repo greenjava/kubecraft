@@ -1,1 +1,0 @@
-Follow pod logs live: choose the container, pause, read the log from before the last restart, show timestamps, search, and copy or save the displayed lines. Terminals can also be opened in a chosen container.

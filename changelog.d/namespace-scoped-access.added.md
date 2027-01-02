@@ -1,1 +1,0 @@
-Use Kubecraft with credentials limited to some namespaces: picking a namespace now limits lists, live updates, pod metrics and Helm releases to it, a refused cluster-wide list falls back to the namespace of the kubeconfig context, and namespaces that cannot be listed can be typed and are remembered per context.
