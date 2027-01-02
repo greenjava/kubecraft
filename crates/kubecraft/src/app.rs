@@ -7554,10 +7554,8 @@ impl KubecraftApp {
                             ),
                             (
                                 "namespace-label",
-                                context
-                                    .namespace
-                                    .clone()
-                                    .unwrap_or_else(|| t("all-namespaces")),
+                                overview_namespace(&self.connection, self.namespaces.pods.scope())
+                                    .unwrap_or(none),
                             ),
                         ];
                         info_strip(ui, p, &facts);
@@ -13975,6 +13973,19 @@ fn pods_page_is_cluster_wide(page: Page) -> Option<bool> {
     }
 }
 
+/// What the pods of the overview cover, which the namespace of the kubeconfig does not tell.
+/// `None` until the cluster answered.
+fn overview_namespace(connection: &LoadState, scope: &ListScope) -> Option<String> {
+    match connection {
+        LoadState::Idle | LoadState::Loading => None,
+        LoadState::Ready(_) | LoadState::Failed(_) => Some(
+            scope
+                .namespace()
+                .map_or_else(|| t("all-namespaces"), str::to_owned),
+        ),
+    }
+}
+
 /// The namespace to pick so that a linked object shows up. Without access to all namespaces
 /// (`denied`), only its own one will do.
 fn namespace_for_link(
@@ -15902,6 +15913,23 @@ mod tests {
         assert!(!extension_event_current(2, Some(&context_a), 1, &context_a));
         assert!(!extension_event_current(2, Some(&context_b), 2, &context_a));
         assert!(!extension_event_current(2, None, 2, &context_a));
+    }
+
+    #[test]
+    fn the_overview_names_the_namespace_it_shows() {
+        let team = ListScope::Namespace("team-a".to_owned());
+        let ready = LoadState::Ready(Vec::new());
+        let failed = LoadState::Failed("forbidden".to_owned());
+        for state in [&ready, &failed] {
+            assert_eq!(overview_namespace(state, &team).as_deref(), Some("team-a"));
+            assert_eq!(
+                overview_namespace(state, &ListScope::Cluster),
+                Some(t("all-namespaces"))
+            );
+        }
+        for state in [&LoadState::Idle, &LoadState::Loading] {
+            assert_eq!(overview_namespace(state, &ListScope::Cluster), None);
+        }
     }
 
     #[test]
