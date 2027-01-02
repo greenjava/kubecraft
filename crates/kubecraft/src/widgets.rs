@@ -452,6 +452,8 @@ pub fn search_field(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
+    Success,
+    Info,
     Warning,
     Error,
 }
@@ -459,6 +461,8 @@ pub enum Level {
 impl Level {
     fn mark(self, p: &Palette) -> (&'static str, Color32) {
         match self {
+            Level::Success => (emoji::SUCCESS, p.color_success),
+            Level::Info => (emoji::DETAILS, p.color_info),
             Level::Warning => (emoji::WARNING, p.color_warning),
             Level::Error => (emoji::ERROR, p.color_error),
         }

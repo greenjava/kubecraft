@@ -90,8 +90,9 @@ events but no related objects, because nothing tells how a custom kind refers to
 In the app, `crates/kubecraft/src/custom.rs` starts the definition watch when something first
 shows custom kinds and stops it with the context. It compares the kind a list was requested
 with to the current one: a new version or other columns load the list again and keep the
-selection, and a removed definition closes the list, its watch and the drawer. YAML without
-edits follows the new version; edited YAML stays, with a warning and a button to reload it.
+selection, and a removed definition closes the list, its watch and the drawer, unless that has
+unsaved edits. YAML without edits follows the new version; edited YAML stays, with a warning and
+a button to reload it.
 
 ## Sorting, selection and bulk actions
 
@@ -202,8 +203,8 @@ still missing on Windows and macOS.
 
 ## Actions, logs and Helm
 
-`kubecraft-core::actions` deletes pods and built-in resources, patches `spec.replicas`
-for workloads, and replaces resources from edited YAML through dynamic Kubernetes APIs.
+`kubecraft-core::actions` deletes pods and built-in resources, and patches
+`spec.replicas` for workloads through dynamic Kubernetes APIs.
 
 `kubecraft-core::object_actions` holds the one-click actions of the details drawer.
 `ObjectAction::offered` maps a page and the state of an object to its actions and `run`
@@ -286,6 +287,39 @@ draws its drawer and dialogs.
 
 Favorites are persisted as a JSON list of sidebar keys in the user
 configuration directory.
+
+## YAML review and saving
+
+`kubecraft-core::edit` turns edited YAML into a replacement, for built-in and custom kinds alike
+(`EditTarget` holds a `ResourceKind`). It refuses invalid YAML, duplicate keys and a changed API
+version, kind, name or namespace, then sends the object with the UID and resourceVersion the edit
+started from, so the API server rejects a stale write instead of overwriting someone else's. The
+same request is first sent as a dry run (30-second deadline; 60 seconds for the write). A refusal
+by validation or admission blocks the save. When the check itself is denied by RBAC, unsupported
+by a webhook or fails, the message says so and the user decides.
+
+On a conflict the current object is read. If it already holds the edits, as after a write whose
+answer got lost, the editor says so and goes on from it. Otherwise the user can go back to the
+edits, reload, or reapply the edits on the current version. Reapplying merges maps key by key and
+takes lists whole; fields changed on both sides keep the edit, are listed, and go through the
+review again. Edits are not reapplied to an object that was deleted and created again.
+
+`kubecraft-core::diff` compares two objects as YAML lines with the `similar` crate. Comments
+and key order are not part of an object, so they neither show nor get saved. In a Secret, every
+value outside `metadata`, `type` and `immutable` and the last-applied annotation are replaced with
+placeholders that still tell which keys changed. Other annotations and labels are shown as they
+are, and so are all values of other kinds. Lines over 1000 characters are cut with a warning. The
+YAML editor itself still shows the encoded values.
+
+`crates/kubecraft/src/review.rs` is the review dialog. It takes a diff (from nothing, for an
+object to create), a check result and button labels, and returns Confirm or Back.
+`crates/kubecraft/src/yaml_edit.rs` holds the state of the YAML tab without any cluster
+connection. Watch updates replace the text only while it has no unsaved edits. Every navigation
+that would close the editor goes through `hold_unsaved` and asks first; while a write is on its
+way it waits for the result instead. Closing the window asks about the edits before a running
+drain asks its own question, and keeps them if the window stays open. Edits also outlive the
+object, its list and its kind. While edits are unsaved, kubeconfig changes on disk are applied
+later.
 
 ## Port forwarding
 
