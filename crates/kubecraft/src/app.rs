@@ -3773,6 +3773,8 @@ impl KubecraftApp {
         let Some(active) = self.selected.clone() else {
             return;
         };
+        // A list the watch already sent covers the previous scope.
+        self.stop_watch();
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
@@ -7554,8 +7556,12 @@ impl KubecraftApp {
                             ),
                             (
                                 "namespace-label",
-                                overview_namespace(&self.connection, self.namespaces.pods.scope())
-                                    .unwrap_or(none),
+                                overview_namespace(
+                                    &self.connection,
+                                    self.connection_reachable,
+                                    self.namespaces.pods.scope(),
+                                )
+                                .unwrap_or(none),
                             ),
                         ];
                         info_strip(ui, p, &facts);
@@ -13974,16 +13980,22 @@ fn pods_page_is_cluster_wide(page: Page) -> Option<bool> {
 }
 
 /// What the pods of the overview cover, which the namespace of the kubeconfig does not tell.
-/// `None` until the cluster answered.
-fn overview_namespace(connection: &LoadState, scope: &ListScope) -> Option<String> {
-    match connection {
-        LoadState::Idle | LoadState::Loading => None,
-        LoadState::Ready(_) | LoadState::Failed(_) => Some(
-            scope
-                .namespace()
-                .map_or_else(|| t("all-namespaces"), str::to_owned),
-        ),
-    }
+/// `None` unless the cluster answered, if only to refuse the list.
+fn overview_namespace(
+    connection: &LoadState,
+    reachable: bool,
+    scope: &ListScope,
+) -> Option<String> {
+    let answered = match connection {
+        LoadState::Idle | LoadState::Loading => false,
+        LoadState::Ready(_) => true,
+        LoadState::Failed(_) => reachable,
+    };
+    answered.then(|| {
+        scope
+            .namespace()
+            .map_or_else(|| t("all-namespaces"), str::to_owned)
+    })
 }
 
 /// The namespace to pick so that a linked object shows up. Without access to all namespaces
@@ -15260,7 +15272,11 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut app = offline_app(&ctx, "nav-pods");
+        let generation = app.watch_generation;
         app.start_load(&ctx);
+        assert_ne!(app.watch_generation, generation, "the old watch is ignored");
+        // The real requests fail at once; their answers must not count as the ones sent here.
+        app.load_request += 1;
         let (request, generation) = (app.load_request, app.watch_generation);
         let shop = || vec![row("api", "shop", "Running")];
         let listed = |request, pods, namespace: &str| WorkerEvent::Loaded {
@@ -15284,6 +15300,7 @@ mod tests {
         assert_eq!(app.selected_pod, opened);
 
         app.ensure_pods_scope(&ctx);
+        app.load_request += 1;
         let pods = vec![row("api", "dev", "Running")];
         let answer = listed(app.load_request, pods, "dev");
         app.tx.send(answer).expect("open");
@@ -15307,6 +15324,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = offline_app(&ctx, KEY);
         app.ensure_resource_load(&ctx);
+        // The real requests fail at once; their answers must not count as the ones sent here.
+        app.resource_request += 1;
         let list = |objects: &[(&str, &str)]| ResourceList {
             columns: Vec::new(),
             namespaced: true,
@@ -15349,6 +15368,7 @@ mod tests {
         app.tx.send(watched).expect("open");
         app.drain_events(&ctx);
         app.ensure_resource_load(&ctx);
+        app.resource_request += 1;
         let request = app.resource_request;
         listed(&app, request, list(&[("dev", "api")]), "dev");
         app.drain_events(&ctx);
@@ -15360,6 +15380,7 @@ mod tests {
         app.open_object(link_to(KEY, "dev", "new"), true);
         assert_eq!(app.selected_resource, None);
         app.ensure_resource_load(&ctx);
+        app.resource_request += 1;
         assert!(matches!(app.resource_load, ResourceLoad::Loading));
         let both = list(&[("dev", "api"), ("dev", "new")]);
         listed(&app, app.resource_request, both, "dev");
@@ -15461,6 +15482,8 @@ mod tests {
         let selected = app.selected_resource.clone();
         // What a bulk deletion does in the end: the list is read again without the object.
         app.start_resource_load(&ctx, "nav-configmaps");
+        // The real request fails at once; its answer must not count as the one sent here.
+        app.resource_request += 1;
         assert_eq!(app.selected_resource, selected);
         let empty = || ResourceList {
             columns: Vec::new(),
@@ -15921,14 +15944,12 @@ mod tests {
         let ready = LoadState::Ready(Vec::new());
         let failed = LoadState::Failed("forbidden".to_owned());
         for state in [&ready, &failed] {
-            assert_eq!(overview_namespace(state, &team).as_deref(), Some("team-a"));
-            assert_eq!(
-                overview_namespace(state, &ListScope::Cluster),
-                Some(t("all-namespaces"))
-            );
+            let shown = |scope| overview_namespace(state, true, scope);
+            assert_eq!(shown(&team).as_deref(), Some("team-a"));
+            assert_eq!(shown(&ListScope::Cluster), Some(t("all-namespaces")));
         }
-        for state in [&LoadState::Idle, &LoadState::Loading] {
-            assert_eq!(overview_namespace(state, &ListScope::Cluster), None);
+        for state in [&LoadState::Idle, &LoadState::Loading, &failed] {
+            assert_eq!(overview_namespace(state, false, &ListScope::Cluster), None);
         }
     }
 
